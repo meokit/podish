@@ -1,0 +1,3576 @@
+//! Versioned bounded-CPU slice ABI and Native owner dispatch bridge.
+//!
+//! The C layout mirrors `libfibercpu/src/cpu_slice.h` and is shared with both
+//! Native and wasm32 builds. The C++ entry pointer is supplied by the managed
+//! owner; Rust never links the CPU library or stores a request pointer beyond
+//! the synchronous owner call. Every lane calls the validated entry directly
+//! through the shared resident worker step engine, with lane zero executed
+//! inline on the owner and the remaining lanes hosted by named Rust threads.
+
+/// Shared ABI version for `FiberCpuSliceRequestV1` and
+/// `FiberCpuSliceResultV1`.
+pub const CPU_SLICE_ABI_VERSION: u32 = 1;
+pub const CPU_SLICE_REQUEST_SIZE: usize = 112;
+pub const CPU_SLICE_RESULT_SIZE: usize = 144;
+
+/// Typed outcomes written by the CPU entry into `SliceResult::exit`.
+/// BUDGET through STOP are accepted outcomes (entry return 1); FAILURE is
+/// written on rejection (entry return 0). An accepted entry must return an
+/// exit in `BUDGET..=STOP`; FAILURE and unknown values are rejected by Rust.
+pub const CPU_SLICE_EXIT_BUDGET: u32 = 0;
+pub const CPU_SLICE_EXIT_YIELD: u32 = 1;
+pub const CPU_SLICE_EXIT_FAULT: u32 = 2;
+pub const CPU_SLICE_EXIT_SERVICE: u32 = 3;
+pub const CPU_SLICE_EXIT_WAIT: u32 = 4;
+pub const CPU_SLICE_EXIT_STOP: u32 = 5;
+pub const CPU_SLICE_EXIT_FAILURE: u32 = 6;
+
+pub const CPU_SLICE_FLAG_STEPPING: u32 = 1 << 0;
+pub const CPU_SLICE_FLAG_SHARED_MEMORY: u32 = 1 << 1;
+pub const CPU_SLICE_FLAG_MIXED_OWNER: u32 = 1 << 2;
+pub const CPU_SLICE_FLAG_EXCLUSIVE_DATA: u32 = 1 << 3;
+pub const CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME: u32 = 1 << 4;
+pub const CPU_SLICE_FLAG_NATIVE_SERVICES: u32 = 1 << 5;
+
+pub const CPU_SLICE_KIND_AARCH64_COOPERATIVE: u32 = 1;
+
+pub const FK_CPU_FOLLOWUP_READY_LEASE: u32 = 1;
+pub const FK_CPU_FOLLOWUP_LOCAL_FUTEX: u32 = 2;
+
+pub const FK_CPU_FOLLOWUP_STOP_NONE: u32 = 0;
+pub const FK_CPU_FOLLOWUP_STOP_LIMIT: u32 = 1;
+pub const FK_CPU_FOLLOWUP_STOP_URGENT: u32 = 2;
+pub const FK_CPU_FOLLOWUP_STOP_DEFERRED: u32 = 3;
+pub const FK_CPU_FOLLOWUP_STOP_FAILURE: u32 = 4;
+pub const FK_CPU_FOLLOWUP_STOP_EMPTY: u32 = 5;
+
+pub const LANE_TIMING_SIZE: usize = 32;
+pub const BORROWED_RUN_SIZE: usize = 40;
+pub const POOL_FOLLOWUP_SIZE: usize = 96;
+
+const ACCEPTED_EXITS: [u32; 6] = [
+    CPU_SLICE_EXIT_BUDGET,
+    CPU_SLICE_EXIT_YIELD,
+    CPU_SLICE_EXIT_FAULT,
+    CPU_SLICE_EXIT_SERVICE,
+    CPU_SLICE_EXIT_WAIT,
+    CPU_SLICE_EXIT_STOP,
+];
+
+/// Opaque handles and borrowed kernel objects are pointer values encoded as
+/// `u64`. All handles are valid only for the synchronous slice call.
+///
+/// In a round, active slots (`cpu != 0`) must have distinct nonzero `cpu`
+/// state pointers, distinct `task` identities, `lane_count` equal to the pool
+/// lane count, and `lane` equal to the buffer index. A nonzero mutable
+/// `kernel_round` pointer must be unique to its lane and must not alias any
+/// other lane's mutable handle or another field of the same request. A slot
+/// with `cpu == 0` is an inactive hole.
+///
+/// A nonzero candidate `kernel_task` is a live Rust `Task*` held by the caller
+/// until end. Rust claims its lane status immediately before candidate entry:
+/// `Ready -> Running` for READY_LEASE or `Waiting -> Running` for
+/// LOCAL_FUTEX, rejecting stale/terminal states without execution. A zero
+/// candidate `kernel_task` is opaque and never dereferenced. Primary
+/// `kernel_task` is already Running and is left unchanged.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SliceRequest {
+    pub size: u32,
+    pub version: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub cpu: u64,
+    pub stop: u64,
+    pub task: u64,
+    pub dispatch_generation: u64,
+    pub address_space_generation: u64,
+    pub budget: u64,
+    pub lane: u32,
+    pub lane_count: u32,
+    pub cache_lane: u32,
+    pub pinned_cpu: u32,
+    pub kernel_enter: u64,
+    pub kernel_task: u64,
+    pub kernel_futex: u64,
+    pub kernel_round: u64,
+}
+
+/// Result returned per lane. Size and version are written by the CPU entry;
+/// scheduler identity fields must echo the request. `exit` carries the typed
+/// `CPU_SLICE_EXIT_*` outcome. An accepted entry returns 1 for every typed
+/// exit (BUDGET, YIELD, FAULT, SERVICE, WAIT, STOP); it returns 0 with
+/// `exit == FAILURE` when the request is rejected or cannot run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SliceResult {
+    pub size: u32,
+    pub version: u32,
+    pub exit: u32,
+    pub status: u32,
+    pub flags: u32,
+    pub fault_vector: i32,
+    pub pc: u64,
+    pub fault_address: u64,
+    pub task: u64,
+    pub dispatch_generation: u64,
+    pub address_space_generation: u64,
+    pub lane: u32,
+    pub pinned_cpu: u32,
+    pub stop_requested: u32,
+    pub consumed_work: u32,
+    pub interrupt_vector: i32,
+    pub fault_access: u32,
+    pub fault_pc: u64,
+    pub interrupt_pc: u64,
+    pub deferred_interrupts: u64,
+    pub deferred_faults: u64,
+    pub deferred_mem_hooks: u64,
+    pub deferred_logs: u64,
+    pub i386_claim_request: u64,
+}
+
+/// Function pointer returned by `FiberCpu_SliceEntryV1`. Rust calls it
+/// directly for each active lane; it is valid for the lifetime of the owning
+/// pool.
+///
+/// # Safety
+/// The caller must pass non-null request/result pointers valid for the call.
+/// The entry must be safe for concurrent calls on distinct per-lane `cpu` and
+/// `kernel_round` objects, must not retain borrowed handles or kernel objects
+/// after returning, and must not unwind through this C ABI. No panic may cross
+/// the call boundary; the worker's existing panic handling is outside this
+/// entry contract.
+pub type SliceEntry = unsafe extern "C" fn(*const SliceRequest, *mut SliceResult) -> i32;
+
+/// Per-lane timing and physical host-thread identity for one split round.
+/// Lane 0 preserves the caller-provided managed owner id (0 if left zero);
+/// peer lanes use stable nonzero opaque per-lane ids from the pool.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FkCpuLaneTimingV1 {
+    pub size: u32,
+    pub lane: u32,
+    pub host_thread_id: u32,
+    pub reserved: u32,
+    pub elapsed_ns: u64,
+    pub reserved2: u64,
+}
+
+/// One borrowed follow-up slice executed on a worker lane after its primary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FkCpuBorrowedRunV1 {
+    pub size: u32,
+    pub lane: u32,
+    pub slot: u32,
+    pub kind: u32,
+    pub host_thread_id: u32,
+    pub reserved: u32,
+    pub ticket: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Per-round follow-up plan and output storage supplied by the owner.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FkCpuPoolFollowupV1 {
+    pub size: u32,
+    pub version: u32,
+    pub mode: u32,
+    pub candidate_count: u32,
+    pub requests: u64,
+    pub results: u64,
+    pub leases_generation: u64,
+    pub max_runs: u32,
+    pub run_capacity: u32,
+    pub runs: u64,
+    pub lane_count: u32,
+    pub cache_lane: u32,
+    pub stop: u64,
+    pub source: u64,
+    pub tickets: u64,
+    pub run_counts: u64,
+}
+
+const _: () = {
+    let _: Option<SliceEntry> = None;
+    assert!(CPU_SLICE_ABI_VERSION == 1);
+    assert!(CPU_SLICE_FLAG_STEPPING == 1);
+    assert!(CPU_SLICE_FLAG_SHARED_MEMORY == 2);
+    assert!(CPU_SLICE_FLAG_MIXED_OWNER == 4);
+    assert!(CPU_SLICE_FLAG_EXCLUSIVE_DATA == 8);
+    assert!(CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME == 16);
+    assert!(CPU_SLICE_FLAG_NATIVE_SERVICES == 32);
+    assert!(CPU_SLICE_KIND_AARCH64_COOPERATIVE == 1);
+    assert!(FK_CPU_FOLLOWUP_READY_LEASE == 1);
+    assert!(FK_CPU_FOLLOWUP_LOCAL_FUTEX == 2);
+    assert!(FK_CPU_FOLLOWUP_STOP_NONE == 0);
+    assert!(FK_CPU_FOLLOWUP_STOP_LIMIT == 1);
+    assert!(FK_CPU_FOLLOWUP_STOP_URGENT == 2);
+    assert!(FK_CPU_FOLLOWUP_STOP_DEFERRED == 3);
+    assert!(FK_CPU_FOLLOWUP_STOP_FAILURE == 4);
+    assert!(FK_CPU_FOLLOWUP_STOP_EMPTY == 5);
+    assert!(std::mem::size_of::<FkCpuLaneTimingV1>() == LANE_TIMING_SIZE);
+    assert!(std::mem::offset_of!(FkCpuLaneTimingV1, size) == 0);
+    assert!(std::mem::offset_of!(FkCpuLaneTimingV1, lane) == 4);
+    assert!(std::mem::offset_of!(FkCpuLaneTimingV1, host_thread_id) == 8);
+    assert!(std::mem::offset_of!(FkCpuLaneTimingV1, reserved) == 12);
+    assert!(std::mem::offset_of!(FkCpuLaneTimingV1, elapsed_ns) == 16);
+    assert!(std::mem::offset_of!(FkCpuLaneTimingV1, reserved2) == 24);
+    assert!(std::mem::size_of::<FkCpuBorrowedRunV1>() == BORROWED_RUN_SIZE);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, size) == 0);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, lane) == 4);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, slot) == 8);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, kind) == 12);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, host_thread_id) == 16);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, reserved) == 20);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, ticket) == 24);
+    assert!(std::mem::offset_of!(FkCpuBorrowedRunV1, elapsed_ns) == 32);
+    assert!(std::mem::size_of::<FkCpuPoolFollowupV1>() == POOL_FOLLOWUP_SIZE);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, size) == 0);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, version) == 4);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, mode) == 8);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, candidate_count) == 12);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, requests) == 16);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, results) == 24);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, leases_generation) == 32);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, max_runs) == 40);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, run_capacity) == 44);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, runs) == 48);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, lane_count) == 56);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, cache_lane) == 60);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, stop) == 64);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, source) == 72);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, tickets) == 80);
+    assert!(std::mem::offset_of!(FkCpuPoolFollowupV1, run_counts) == 88);
+    let _: Option<SliceEntry> = None;
+    assert!(CPU_SLICE_ABI_VERSION == 1);
+    assert!(ACCEPTED_EXITS[0] == CPU_SLICE_EXIT_BUDGET);
+    assert!(ACCEPTED_EXITS[5] == CPU_SLICE_EXIT_STOP);
+    assert!(CPU_SLICE_EXIT_FAILURE == CPU_SLICE_EXIT_STOP + 1);
+    assert!(std::mem::size_of::<SliceRequest>() == CPU_SLICE_REQUEST_SIZE);
+    assert!(std::mem::offset_of!(SliceRequest, size) == 0);
+    assert!(std::mem::offset_of!(SliceRequest, version) == 4);
+    assert!(std::mem::offset_of!(SliceRequest, kind) == 8);
+    assert!(std::mem::offset_of!(SliceRequest, flags) == 12);
+    assert!(std::mem::offset_of!(SliceRequest, cpu) == 16);
+    assert!(std::mem::offset_of!(SliceRequest, stop) == 24);
+    assert!(std::mem::offset_of!(SliceRequest, task) == 32);
+    assert!(std::mem::offset_of!(SliceRequest, dispatch_generation) == 40);
+    assert!(std::mem::offset_of!(SliceRequest, address_space_generation) == 48);
+    assert!(std::mem::offset_of!(SliceRequest, budget) == 56);
+    assert!(std::mem::offset_of!(SliceRequest, lane) == 64);
+    assert!(std::mem::offset_of!(SliceRequest, lane_count) == 68);
+    assert!(std::mem::offset_of!(SliceRequest, cache_lane) == 72);
+    assert!(std::mem::offset_of!(SliceRequest, pinned_cpu) == 76);
+    assert!(std::mem::offset_of!(SliceRequest, kernel_enter) == 80);
+    assert!(std::mem::offset_of!(SliceRequest, kernel_task) == 88);
+    assert!(std::mem::offset_of!(SliceRequest, kernel_futex) == 96);
+    assert!(std::mem::offset_of!(SliceRequest, kernel_round) == 104);
+    assert!(std::mem::size_of::<SliceResult>() == CPU_SLICE_RESULT_SIZE);
+    assert!(std::mem::offset_of!(SliceResult, size) == 0);
+    assert!(std::mem::offset_of!(SliceResult, version) == 4);
+    assert!(std::mem::offset_of!(SliceResult, exit) == 8);
+    assert!(std::mem::offset_of!(SliceResult, status) == 12);
+    assert!(std::mem::offset_of!(SliceResult, flags) == 16);
+    assert!(std::mem::offset_of!(SliceResult, fault_vector) == 20);
+    assert!(std::mem::offset_of!(SliceResult, pc) == 24);
+    assert!(std::mem::offset_of!(SliceResult, fault_address) == 32);
+    assert!(std::mem::offset_of!(SliceResult, task) == 40);
+    assert!(std::mem::offset_of!(SliceResult, dispatch_generation) == 48);
+    assert!(std::mem::offset_of!(SliceResult, address_space_generation) == 56);
+    assert!(std::mem::offset_of!(SliceResult, lane) == 64);
+    assert!(std::mem::offset_of!(SliceResult, pinned_cpu) == 68);
+    assert!(std::mem::offset_of!(SliceResult, stop_requested) == 72);
+    assert!(std::mem::offset_of!(SliceResult, consumed_work) == 76);
+    assert!(std::mem::offset_of!(SliceResult, interrupt_vector) == 80);
+    assert!(std::mem::offset_of!(SliceResult, fault_access) == 84);
+    assert!(std::mem::offset_of!(SliceResult, fault_pc) == 88);
+    assert!(std::mem::offset_of!(SliceResult, interrupt_pc) == 96);
+    assert!(std::mem::offset_of!(SliceResult, deferred_interrupts) == 104);
+    assert!(std::mem::offset_of!(SliceResult, deferred_faults) == 112);
+    assert!(std::mem::offset_of!(SliceResult, deferred_mem_hooks) == 120);
+    assert!(std::mem::offset_of!(SliceResult, deferred_logs) == 128);
+    assert!(std::mem::offset_of!(SliceResult, i386_claim_request) == 136);
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::*;
+    use crate::resident::threads::{InlineOutcome, NativePool, StepHandler};
+    use crate::resident::worker::WorkerPhase;
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const MAX_LANES: u32 = 64;
+    const MAX_CANDIDATES: u32 = 65536;
+    const SERVICE_STOP: u32 = 1;
+    const URGENT_INGRESS: u32 = 2;
+    const THREAD_NAME: &str = "Podish vCPU";
+
+    fn stop_requested_bits(handle: u64) -> u32 {
+        if handle == 0 {
+            return 0;
+        }
+        // SAFETY: nonzero stop handles are borrowed AArch64_RoundStop objects
+        // whose first field is an atomic uint32 requested bitmask.
+        unsafe { (&*(handle as usize as *const AtomicU32)).load(Ordering::Acquire) }
+    }
+
+    fn post_stop_bits(handle: u64, bits: u32) {
+        if handle != 0 {
+            // SAFETY: same live stop object contract as stop_requested_bits.
+            unsafe {
+                (&*(handle as usize as *const AtomicU32)).fetch_or(bits, Ordering::AcqRel);
+            }
+        }
+    }
+
+    static NEXT_LANE_TOKEN: AtomicU32 = AtomicU32::new(0x1000_0000);
+
+    fn next_lane_token() -> u32 {
+        loop {
+            let token = NEXT_LANE_TOKEN.fetch_add(1, Ordering::Relaxed);
+            if token != 0 && token <= i32::MAX as u32 {
+                return token;
+            }
+        }
+    }
+
+    fn elapsed_since(start: Instant) -> u64 {
+        let nanos = start.elapsed().as_nanos();
+        if nanos > u128::from(u64::MAX) {
+            u64::MAX
+        } else {
+            nanos as u64
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PlanState {
+        mode: u32,
+        candidate_count: u32,
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        leases_generation: u64,
+        max_runs: u32,
+        runs: *mut FkCpuBorrowedRunV1,
+        lane_count: u32,
+        stop: u64,
+        source: u64,
+        tickets: *const u64,
+        run_counts: *mut u32,
+    }
+
+    struct Invocation {
+        entry: SliceEntry,
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        timings: *mut FkCpuLaneTimingV1,
+        count: u32,
+        active_mask: u64,
+        plan: Option<PlanState>,
+        live_stop: u64,
+        service_stop: AtomicBool,
+        urgent_stop: AtomicBool,
+        failed_mask: AtomicU64,
+    }
+
+    #[derive(Default)]
+    struct ValidationScratch {
+        tasks: Vec<u64>,
+        cpus: Vec<u64>,
+        kernel_tasks: Vec<u64>,
+        primary_kernel_tasks: Vec<u64>,
+        rounds: Vec<u64>,
+        handles: Vec<u64>,
+    }
+
+    impl ValidationScratch {
+        fn clear(&mut self) {
+            self.tasks.clear();
+            self.cpus.clear();
+            self.kernel_tasks.clear();
+            self.primary_kernel_tasks.clear();
+            self.rounds.clear();
+            self.handles.clear();
+        }
+    }
+
+    pub struct CpuPool {
+        pool: NativePool,
+        lanes: u32,
+        entry: SliceEntry,
+        lane_tokens: [u32; MAX_LANES as usize],
+        next_generation: AtomicU64,
+        active_generation: AtomicU64,
+        inline_started: AtomicBool,
+        submitted_peers: AtomicU64,
+        invocation: UnsafeCell<Invocation>,
+        validation: UnsafeCell<ValidationScratch>,
+    }
+
+    fn result_valid(request: &SliceRequest, result: &SliceResult) -> bool {
+        result.size == CPU_SLICE_RESULT_SIZE as u32
+            && result.version == CPU_SLICE_ABI_VERSION
+            && ACCEPTED_EXITS.contains(&result.exit)
+            && result.lane == request.lane
+            && result.pinned_cpu == request.pinned_cpu
+            && result.task == request.task
+            && result.dispatch_generation == request.dispatch_generation
+            && result.address_space_generation == request.address_space_generation
+    }
+
+    fn write_failure_result(request: &SliceRequest, result: *mut SliceResult) {
+        // SAFETY: the owner lends one writable result slot per indexed lane.
+        unsafe {
+            *result = SliceResult {
+                size: CPU_SLICE_RESULT_SIZE as u32,
+                version: CPU_SLICE_ABI_VERSION,
+                exit: CPU_SLICE_EXIT_FAILURE,
+                status: 0,
+                flags: 0,
+                fault_vector: -1,
+                pc: 0,
+                fault_address: 0,
+                task: request.task,
+                dispatch_generation: request.dispatch_generation,
+                address_space_generation: request.address_space_generation,
+                lane: request.lane,
+                pinned_cpu: request.pinned_cpu,
+                stop_requested: 0,
+                consumed_work: 0,
+                interrupt_vector: -1,
+                fault_access: 0,
+                fault_pc: 0,
+                interrupt_pc: 0,
+                deferred_interrupts: 0,
+                deferred_faults: 0,
+                deferred_mem_hooks: 0,
+                deferred_logs: 0,
+                i386_claim_request: u64::MAX,
+            };
+        }
+    }
+
+    fn round_pointer_aliases(
+        round: u64,
+        cpu: u64,
+        stop: u64,
+        kernel_task: u64,
+        kernel_futex: u64,
+    ) -> bool {
+        round != 0
+            && (round == cpu || round == stop || round == kernel_task || round == kernel_futex)
+    }
+
+    fn validate_primary_requests(requests: *const SliceRequest, count: u32) -> Option<u64> {
+        let mut active = 0u64;
+        for lane in 0..count as usize {
+            // SAFETY: caller provides `count` request slots.
+            let request = unsafe { &*requests.add(lane) };
+            if request.cpu == 0 {
+                continue;
+            }
+            if request.lane as usize != lane
+                || request.lane_count != count
+                || request.size != CPU_SLICE_REQUEST_SIZE as u32
+                || request.version != CPU_SLICE_ABI_VERSION
+            {
+                return None;
+            }
+            if round_pointer_aliases(
+                request.kernel_round,
+                request.cpu,
+                request.stop,
+                request.kernel_task,
+                request.kernel_futex,
+            ) {
+                return None;
+            }
+            for earlier in 0..lane {
+                if active & (1u64 << earlier) == 0 {
+                    continue;
+                }
+                // SAFETY: earlier is an active slot in the same request buffer.
+                let previous = unsafe { &*requests.add(earlier) };
+                if previous.task == request.task || previous.cpu == request.cpu {
+                    return None;
+                }
+                if request.kernel_round != 0
+                    && (request.kernel_round == previous.kernel_round
+                        || request.kernel_round == previous.cpu
+                        || request.kernel_round == previous.stop
+                        || request.kernel_round == previous.kernel_task
+                        || request.kernel_round == previous.kernel_futex)
+                {
+                    return None;
+                }
+                if previous.kernel_round != 0
+                    && (previous.kernel_round == request.cpu
+                        || previous.kernel_round == request.stop
+                        || previous.kernel_round == request.kernel_task
+                        || previous.kernel_round == request.kernel_futex)
+                {
+                    return None;
+                }
+            }
+            active |= 1u64 << lane;
+        }
+        Some(active)
+    }
+
+    fn primary_live_identity(
+        requests: *const SliceRequest,
+        active_mask: u64,
+        count: u32,
+    ) -> Result<Option<(u64, u64)>, ()> {
+        let mut live = None;
+        for lane in 0..count as usize {
+            if active_mask & (1u64 << lane) == 0 {
+                continue;
+            }
+            // SAFETY: lane is an active slot in the primary request buffer.
+            let request = unsafe { &*requests.add(lane) };
+            match live {
+                None => live = Some((request.stop, request.dispatch_generation)),
+                Some((stop, generation))
+                    if stop == request.stop && generation == request.dispatch_generation => {}
+                Some(_) => return Err(()),
+            }
+        }
+        Ok(live)
+    }
+
+    const SMALL_CANDIDATES: u32 = 64;
+
+    #[derive(Clone, Copy)]
+    struct CandidateValidation {
+        requests: *const SliceRequest,
+        count: u32,
+        stop: u64,
+        primary_requests: *const SliceRequest,
+        primary_active: u64,
+        primary_count: u32,
+        live_dispatch: Option<u64>,
+    }
+
+    fn validate_candidates(
+        validation: CandidateValidation,
+        scratch: &mut ValidationScratch,
+    ) -> bool {
+        if validation.count <= SMALL_CANDIDATES {
+            validate_candidates_small(validation)
+        } else {
+            validate_candidates_large(validation, scratch)
+        }
+    }
+
+    fn validate_candidates_small(validation: CandidateValidation) -> bool {
+        let CandidateValidation {
+            requests,
+            count,
+            stop,
+            primary_requests,
+            primary_active,
+            primary_count,
+            live_dispatch,
+        } = validation;
+        for slot in 0..count as usize {
+            // SAFETY: caller provides `count` candidate request slots.
+            let request = unsafe { &*requests.add(slot) };
+            if request.size != CPU_SLICE_REQUEST_SIZE as u32
+                || request.version != CPU_SLICE_ABI_VERSION
+                || request.kind != CPU_SLICE_KIND_AARCH64_COOPERATIVE
+                || request.cpu == 0
+                || request.task == 0
+                || request.stop != stop
+            {
+                return false;
+            }
+            if let Some(generation) = live_dispatch {
+                if request.dispatch_generation != generation {
+                    return false;
+                }
+            }
+            if round_pointer_aliases(
+                request.kernel_round,
+                request.cpu,
+                stop,
+                request.kernel_task,
+                request.kernel_futex,
+            ) {
+                return false;
+            }
+            for earlier in 0..slot {
+                // SAFETY: earlier is in the same candidate buffer.
+                let previous = unsafe { &*requests.add(earlier) };
+                if previous.task == request.task
+                    || previous.cpu == request.cpu
+                    || (request.kernel_task != 0 && request.kernel_task == previous.kernel_task)
+                {
+                    return false;
+                }
+                if request.kernel_round != 0
+                    && (request.kernel_round == previous.kernel_round
+                        || request.kernel_round == previous.cpu
+                        || request.kernel_round == previous.kernel_task
+                        || request.kernel_round == previous.kernel_futex)
+                {
+                    return false;
+                }
+                if previous.kernel_round != 0
+                    && (previous.kernel_round == request.cpu
+                        || previous.kernel_round == request.kernel_task
+                        || previous.kernel_round == request.kernel_futex)
+                {
+                    return false;
+                }
+            }
+            for lane in 0..primary_count as usize {
+                if primary_active & (1u64 << lane) == 0 {
+                    continue;
+                }
+                // SAFETY: lane is an active primary slot.
+                let primary = unsafe { &*primary_requests.add(lane) };
+                if primary.task == request.task
+                    || primary.cpu == request.cpu
+                    || (request.kernel_task != 0 && request.kernel_task == primary.kernel_task)
+                {
+                    return false;
+                }
+                if request.kernel_round != 0
+                    && (request.kernel_round == primary.kernel_round
+                        || request.kernel_round == primary.cpu
+                        || request.kernel_round == primary.stop
+                        || request.kernel_round == primary.kernel_task
+                        || request.kernel_round == primary.kernel_futex)
+                {
+                    return false;
+                }
+                if primary.kernel_round != 0
+                    && (primary.kernel_round == request.cpu
+                        || primary.kernel_round == request.stop
+                        || primary.kernel_round == request.kernel_task
+                        || primary.kernel_round == request.kernel_futex
+                        || primary.kernel_round == request.kernel_round)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn sorted_duplicates(values: &mut [u64]) -> bool {
+        values.sort_unstable();
+        values.windows(2).any(|pair| pair[0] == pair[1])
+    }
+
+    fn validate_candidates_large(
+        validation: CandidateValidation,
+        scratch: &mut ValidationScratch,
+    ) -> bool {
+        let CandidateValidation {
+            requests,
+            count,
+            stop,
+            primary_requests,
+            primary_active,
+            primary_count,
+            live_dispatch,
+        } = validation;
+        scratch.clear();
+        if stop != 0 {
+            scratch.handles.push(stop);
+        }
+        for lane in 0..primary_count as usize {
+            if primary_active & (1u64 << lane) == 0 {
+                continue;
+            }
+            // SAFETY: lane is an active primary slot.
+            let primary = unsafe { &*primary_requests.add(lane) };
+            scratch.tasks.push(primary.task);
+            scratch.cpus.push(primary.cpu);
+            scratch.handles.push(primary.cpu);
+            if primary.stop != 0 {
+                scratch.handles.push(primary.stop);
+            }
+            if primary.kernel_task != 0 {
+                scratch.primary_kernel_tasks.push(primary.kernel_task);
+                scratch.handles.push(primary.kernel_task);
+            }
+            if primary.kernel_futex != 0 {
+                scratch.handles.push(primary.kernel_futex);
+            }
+            if primary.kernel_round != 0 {
+                scratch.rounds.push(primary.kernel_round);
+            }
+        }
+        scratch.primary_kernel_tasks.sort_unstable();
+        for slot in 0..count as usize {
+            // SAFETY: caller provides `count` candidate request slots.
+            let request = unsafe { &*requests.add(slot) };
+            if request.size != CPU_SLICE_REQUEST_SIZE as u32
+                || request.version != CPU_SLICE_ABI_VERSION
+                || request.kind != CPU_SLICE_KIND_AARCH64_COOPERATIVE
+                || request.cpu == 0
+                || request.task == 0
+                || request.stop != stop
+            {
+                return false;
+            }
+            if let Some(generation) = live_dispatch {
+                if request.dispatch_generation != generation {
+                    return false;
+                }
+            }
+            if request.kernel_task != 0
+                && scratch
+                    .primary_kernel_tasks
+                    .binary_search(&request.kernel_task)
+                    .is_ok()
+            {
+                return false;
+            }
+            scratch.tasks.push(request.task);
+            scratch.cpus.push(request.cpu);
+            scratch.handles.push(request.cpu);
+            if request.kernel_task != 0 {
+                scratch.kernel_tasks.push(request.kernel_task);
+                scratch.handles.push(request.kernel_task);
+            }
+            if request.kernel_futex != 0 {
+                scratch.handles.push(request.kernel_futex);
+            }
+            if request.kernel_round != 0 {
+                scratch.rounds.push(request.kernel_round);
+            }
+        }
+        if sorted_duplicates(&mut scratch.tasks)
+            || sorted_duplicates(&mut scratch.cpus)
+            || sorted_duplicates(&mut scratch.kernel_tasks)
+            || sorted_duplicates(&mut scratch.rounds)
+        {
+            return false;
+        }
+        scratch.handles.sort_unstable();
+        scratch
+            .rounds
+            .iter()
+            .all(|round| scratch.handles.binary_search(round).is_err())
+    }
+
+    fn validate_plan(
+        plan: &FkCpuPoolFollowupV1,
+        count: u32,
+        primary_requests: *const SliceRequest,
+        primary_active: u64,
+        live: Option<(u64, u64)>,
+        scratch: &mut ValidationScratch,
+    ) -> Option<PlanState> {
+        if plan.size != POOL_FOLLOWUP_SIZE as u32
+            || plan.version != CPU_SLICE_ABI_VERSION
+            || (plan.mode != FK_CPU_FOLLOWUP_READY_LEASE
+                && plan.mode != FK_CPU_FOLLOWUP_LOCAL_FUTEX)
+            || plan.lane_count != count
+            || plan.source == 0
+            || plan.run_counts == 0
+            || plan.runs == 0
+            || plan.candidate_count > MAX_CANDIDATES
+        {
+            return None;
+        }
+        if let Some((live_stop, _)) = live {
+            if plan.stop != live_stop {
+                return None;
+            }
+        }
+        let max_runs = match plan.mode {
+            FK_CPU_FOLLOWUP_READY_LEASE => {
+                if plan.max_runs != 1 || plan.tickets != 0 || plan.leases_generation == 0 {
+                    return None;
+                }
+                1
+            }
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX => {
+                if plan.max_runs == 0 || plan.max_runs > 8 {
+                    return None;
+                }
+                if plan.candidate_count > 0 && plan.tickets == 0 {
+                    return None;
+                }
+                plan.max_runs
+            }
+            _ => return None,
+        };
+        let required = (count as usize).checked_mul(max_runs as usize)?;
+        if plan.run_capacity == 0 || (plan.run_capacity as usize) < required {
+            return None;
+        }
+        if plan.candidate_count > 0 {
+            if plan.requests == 0 || plan.results == 0 {
+                return None;
+            }
+            if !validate_candidates(
+                CandidateValidation {
+                    requests: plan.requests as usize as *const SliceRequest,
+                    count: plan.candidate_count,
+                    stop: plan.stop,
+                    primary_requests,
+                    primary_active,
+                    primary_count: count,
+                    live_dispatch: live.map(|(_, generation)| generation),
+                },
+                scratch,
+            ) {
+                return None;
+            }
+        }
+        Some(PlanState {
+            mode: plan.mode,
+            candidate_count: plan.candidate_count,
+            requests: plan.requests as usize as *const SliceRequest,
+            results: plan.results as usize as *mut SliceResult,
+            leases_generation: plan.leases_generation,
+            max_runs,
+            runs: plan.runs as usize as *mut FkCpuBorrowedRunV1,
+            lane_count: plan.lane_count,
+            stop: plan.stop,
+            source: plan.source,
+            tickets: plan.tickets as usize as *const u64,
+            run_counts: plan.run_counts as usize as *mut u32,
+        })
+    }
+
+    fn init_timings(pool: &CpuPool, timings: *mut FkCpuLaneTimingV1, count: u32) {
+        // Lane zero's host_thread_id is the caller-provided managed owner id
+        // and is preserved; peer ids are stable nonzero pool lane tokens.
+        // SAFETY: caller lends `count` timing records and initializes lane 0.
+        let owner_id = unsafe { (*timings).host_thread_id };
+        for lane in 0..count as usize {
+            let host_thread_id = if lane == 0 {
+                owner_id
+            } else {
+                pool.lane_tokens[lane]
+            };
+            // SAFETY: lane is within the caller-lent timing buffer.
+            unsafe {
+                *timings.add(lane) = FkCpuLaneTimingV1 {
+                    size: LANE_TIMING_SIZE as u32,
+                    lane: lane as u32,
+                    host_thread_id,
+                    reserved: 0,
+                    elapsed_ns: 0,
+                    reserved2: 0,
+                };
+            }
+        }
+    }
+
+    fn mark_all_failure_results(
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        count: u32,
+    ) {
+        for lane in 0..count as usize {
+            // SAFETY: caller lends `count` request/result slots.
+            unsafe {
+                write_failure_result(&*requests.add(lane), results.add(lane));
+            }
+        }
+    }
+
+    struct FollowupState<'a> {
+        invocation: &'a Invocation,
+        plan: PlanState,
+        lane: u32,
+        host_thread_id: u32,
+        pinned_cpu: u32,
+        runs: u32,
+        failed: bool,
+        stop_reason: u32,
+    }
+
+    unsafe extern "C" fn lease_execute(context: usize, slot: i32) -> i32 {
+        // SAFETY: synchronous callback from leases with a live stack state.
+        let state = unsafe { &mut *(context as *mut FollowupState<'_>) };
+        if slot < 0 || slot as u32 >= state.plan.candidate_count {
+            state.failed = true;
+            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
+            return 0;
+        }
+        // READY_LEASE always dispatches at most one candidate.
+        unsafe {
+            execute_candidate(state, slot as u32, FK_CPU_FOLLOWUP_READY_LEASE, 0);
+        }
+        0
+    }
+
+    fn record_candidate_run(
+        state: &mut FollowupState<'_>,
+        slot: u32,
+        kind: u32,
+        ticket: u64,
+        elapsed_ns: u64,
+    ) {
+        let plan = state.plan;
+        let run_index = state.lane as usize * plan.max_runs as usize + state.runs as usize;
+        // SAFETY: plan validation ensured run_index is within run_capacity.
+        unsafe {
+            *plan.runs.add(run_index) = FkCpuBorrowedRunV1 {
+                size: BORROWED_RUN_SIZE as u32,
+                lane: state.lane,
+                slot,
+                kind,
+                host_thread_id: state.host_thread_id,
+                reserved: 0,
+                ticket,
+                elapsed_ns,
+            };
+        }
+        state.runs += 1;
+    }
+
+    unsafe fn execute_candidate(state: &mut FollowupState<'_>, slot: u32, kind: u32, ticket: u64) {
+        if slot >= state.plan.candidate_count {
+            state.failed = true;
+            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
+            return;
+        }
+        let plan = state.plan;
+        // SAFETY: slot was validated against the caller-owned candidate array.
+        let candidate = unsafe { &*plan.requests.add(slot as usize) };
+        if candidate.size != CPU_SLICE_REQUEST_SIZE as u32
+            || candidate.version != CPU_SLICE_ABI_VERSION
+            || candidate.cpu == 0
+        {
+            state.failed = true;
+            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
+            return;
+        }
+        let mut request = *candidate;
+        request.lane = state.lane;
+        request.lane_count = plan.lane_count;
+        request.cache_lane = state.lane;
+        request.pinned_cpu = state.pinned_cpu;
+        request.stop = plan.stop;
+        request.flags &= !CPU_SLICE_FLAG_NATIVE_SERVICES;
+        if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+            request.flags |= CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        } else {
+            request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        }
+        // SAFETY: slot indexes the caller-owned candidate result array.
+        let result_ptr = unsafe { plan.results.add(slot as usize) };
+        if request.kernel_task != 0 {
+            // SAFETY: candidate validation and the ABI safety contract require
+            // a nonzero kernel_task to point at a live Rust Task for the round.
+            let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
+            let claimed = if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+                task.status.claim_waiting()
+            } else {
+                task.status.claim_ready()
+            };
+            if !claimed {
+                write_failure_result(&request, result_ptr);
+                record_candidate_run(state, slot, kind, ticket, 0);
+                state.failed = true;
+                state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
+                return;
+            }
+        }
+        let start = Instant::now();
+        // SAFETY: the entry contract forbids unwinding across the C ABI.
+        let accepted =
+            unsafe { (state.invocation.entry)(&request as *const SliceRequest, result_ptr) };
+        let elapsed_ns = elapsed_since(start);
+        let ok = accepted == 1 && {
+            // SAFETY: the entry wrote this result slot.
+            let result = unsafe { &*result_ptr };
+            result_valid(&request, result)
+        };
+        if !ok {
+            write_failure_result(&request, result_ptr);
+        }
+        record_candidate_run(state, slot, kind, ticket, elapsed_ns);
+        if !ok {
+            state.failed = true;
+            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
+            return;
+        }
+        // SAFETY: accepted entry wrote this result slot.
+        let result = unsafe { &*result_ptr };
+        if (result.stop_requested & URGENT_INGRESS) != 0 || result.exit == CPU_SLICE_EXIT_STOP {
+            state.stop_reason = FK_CPU_FOLLOWUP_STOP_URGENT;
+        } else if result.deferred_interrupts != 0 || result.deferred_faults != 0 {
+            state.stop_reason = FK_CPU_FOLLOWUP_STOP_DEFERRED;
+        }
+    }
+
+    fn primary_blocks_ready_followup(result: &SliceResult) -> bool {
+        result.exit == CPU_SLICE_EXIT_SERVICE
+            || result.exit == CPU_SLICE_EXIT_FAULT
+            || result.exit == CPU_SLICE_EXIT_WAIT
+            || result.deferred_interrupts != 0
+            || result.deferred_faults != 0
+            || (result.stop_requested & SERVICE_STOP) != 0
+    }
+
+    fn run_followups(
+        lane: u32,
+        invocation: &Invocation,
+        plan: &PlanState,
+        primary: &SliceRequest,
+        primary_result: &SliceResult,
+        host_thread_id: u32,
+    ) {
+        let mut state = FollowupState {
+            invocation,
+            plan: *plan,
+            lane,
+            host_thread_id,
+            pinned_cpu: primary.pinned_cpu,
+            runs: 0,
+            failed: false,
+            stop_reason: FK_CPU_FOLLOWUP_STOP_NONE,
+        };
+        let live_stop = invocation.live_stop;
+        let globally_urgent = invocation.urgent_stop.load(Ordering::Acquire)
+            || (stop_requested_bits(live_stop) & URGENT_INGRESS) != 0;
+        let primary_urgent = (primary_result.stop_requested & URGENT_INGRESS) != 0
+            || primary_result.exit == CPU_SLICE_EXIT_STOP
+            || globally_urgent;
+        if !primary_urgent && plan.candidate_count > 0 {
+            match plan.mode {
+                FK_CPU_FOLLOWUP_READY_LEASE => {
+                    let globally_service = invocation.service_stop.load(Ordering::Acquire)
+                        || (stop_requested_bits(live_stop) & SERVICE_STOP) != 0;
+                    if !globally_service && !primary_blocks_ready_followup(primary_result) {
+                        // SAFETY: READY_LEASE validates a live lease handle.
+                        let leases =
+                            unsafe { &*(plan.source as usize as *const crate::leases::Leases) };
+                        let context = &mut state as *mut FollowupState<'_> as usize;
+                        // SAFETY: synchronous lease claim executes the callback
+                        // on this same worker; the context is stack-local.
+                        let claimed = unsafe {
+                            crate::leases::fk_leases_dispatch(
+                                leases,
+                                plan.leases_generation,
+                                state.pinned_cpu,
+                                1,
+                                lease_execute,
+                                context,
+                            )
+                        };
+                        if state.stop_reason == FK_CPU_FOLLOWUP_STOP_NONE {
+                            if claimed == 0 {
+                                state.stop_reason = FK_CPU_FOLLOWUP_STOP_EMPTY;
+                            } else if state.runs >= plan.max_runs {
+                                state.stop_reason = FK_CPU_FOLLOWUP_STOP_LIMIT;
+                            }
+                        }
+                    }
+                }
+                FK_CPU_FOLLOWUP_LOCAL_FUTEX => {
+                    // SAFETY: LOCAL_FUTEX validates a live futex table handle.
+                    let table = unsafe { &*(plan.source as usize as *const crate::futex::Table) };
+                    while state.runs < plan.max_runs && state.pinned_cpu < 64 {
+                        if invocation.urgent_stop.load(Ordering::Acquire)
+                            || (stop_requested_bits(live_stop) & URGENT_INGRESS) != 0
+                        {
+                            state.stop_reason = FK_CPU_FOLLOWUP_STOP_URGENT;
+                            break;
+                        }
+                        let slot = crate::lanes::take(table, state.pinned_cpu);
+                        if slot < 0 {
+                            break;
+                        }
+                        if slot as u32 >= plan.candidate_count {
+                            state.failed = true;
+                            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
+                            break;
+                        }
+                        // SAFETY: LOCAL_FUTEX validates tickets[slot] storage.
+                        let ticket = unsafe { *plan.tickets.add(slot as usize) };
+                        // SAFETY: slot is within candidate_count as checked above.
+                        unsafe {
+                            execute_candidate(
+                                &mut state,
+                                slot as u32,
+                                FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+                                ticket,
+                            );
+                        }
+                        if state.stop_reason != FK_CPU_FOLLOWUP_STOP_NONE {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if state.stop_reason == FK_CPU_FOLLOWUP_STOP_NONE && plan.candidate_count > 0 {
+            if state.runs == 0 {
+                state.stop_reason = FK_CPU_FOLLOWUP_STOP_EMPTY;
+            } else if state.runs >= plan.max_runs {
+                state.stop_reason = FK_CPU_FOLLOWUP_STOP_LIMIT;
+            }
+        }
+        // SAFETY: lane indexes caller-owned run_counts.
+        unsafe {
+            *plan.run_counts.add(lane as usize) = state.runs;
+        }
+        if state.failed {
+            invocation
+                .failed_mask
+                .fetch_or(1u64 << lane, Ordering::Release);
+        }
+    }
+
+    unsafe fn execute_lane(lane: u32, invocation: *const Invocation) {
+        // SAFETY: the pool keeps the invocation alive until every peer ends.
+        unsafe {
+            let invocation = &*invocation;
+            if lane >= invocation.count {
+                return;
+            }
+            let index = lane as usize;
+            let request_ptr = invocation.requests.add(index);
+            let result_ptr = invocation.results.add(index);
+            let timing_ptr = invocation.timings.add(index);
+            let request = &*request_ptr;
+            let start = Instant::now();
+            // No catch_unwind around the extern "C" call: the entry contract
+            // forbids panics crossing the ABI; the worker's outer panic guard
+            // remains in threads.rs.
+            let accepted = (invocation.entry)(request_ptr, result_ptr);
+            let elapsed_ns = elapsed_since(start);
+            (*timing_ptr).elapsed_ns = elapsed_ns;
+            let result = &*result_ptr;
+            let ok = accepted == 1 && result_valid(request, result);
+            if !ok {
+                write_failure_result(request, result_ptr);
+                invocation
+                    .failed_mask
+                    .fetch_or(1u64 << index, Ordering::Release);
+                if let Some(plan) = invocation.plan {
+                    *plan.run_counts.add(index) = 0;
+                }
+                return;
+            }
+            if let Some(plan) = invocation.plan {
+                let primary_urgent = (result.stop_requested & URGENT_INGRESS) != 0
+                    || result.exit == CPU_SLICE_EXIT_STOP;
+                if primary_urgent {
+                    invocation.urgent_stop.store(true, Ordering::Release);
+                    post_stop_bits(invocation.live_stop, URGENT_INGRESS);
+                }
+                if plan.mode == FK_CPU_FOLLOWUP_READY_LEASE && primary_blocks_ready_followup(result)
+                {
+                    invocation.service_stop.store(true, Ordering::Release);
+                    post_stop_bits(invocation.live_stop, SERVICE_STOP);
+                }
+                run_followups(
+                    lane,
+                    invocation,
+                    &plan,
+                    request,
+                    result,
+                    (*timing_ptr).host_thread_id,
+                );
+            }
+        }
+    }
+
+    fn lane_handler(lane: u32, step: crate::resident::StepContext) -> crate::resident::StepOutcome {
+        if step.payload == 0 {
+            return crate::resident::StepOutcome::Failed;
+        }
+        // SAFETY: only this module submits steps with a pointer to the live
+        // pool-owned Invocation for the active generation.
+        unsafe {
+            execute_lane(lane, step.payload as *const Invocation);
+        }
+        crate::resident::StepOutcome::Complete
+    }
+
+    fn wait_submitted_peers(pool: &CpuPool, submitted: u64) -> bool {
+        let mut ok = true;
+        for lane in 1..pool.lanes as usize {
+            if submitted & (1u64 << lane) == 0 {
+                continue;
+            }
+            match pool.pool.wait_job(lane) {
+                Ok(WorkerPhase::Done) => {}
+                _ => {
+                    ok = false;
+                    pool.pool.request_stop();
+                }
+            }
+        }
+        ok
+    }
+
+    fn clear_invocation(pool: &CpuPool) {
+        // SAFETY: owner clears the invocation only after all peers have ended.
+        unsafe {
+            let invocation = &mut *pool.invocation.get();
+            invocation.requests = std::ptr::null();
+            invocation.results = std::ptr::null_mut();
+            invocation.timings = std::ptr::null_mut();
+            invocation.count = 0;
+            invocation.active_mask = 0;
+            invocation.plan = None;
+            invocation.live_stop = 0;
+            invocation.service_stop.store(false, Ordering::Release);
+            invocation.urgent_stop.store(false, Ordering::Release);
+            invocation.failed_mask.store(0, Ordering::Release);
+        }
+    }
+
+    /// Create a Native CPU pool with `total_lanes` logical lanes.
+    ///
+    /// Lane zero is executed inline on the owner through the shared worker
+    /// step engine; lanes `1..total_lanes` run on named Rust peer threads.
+    /// Returns null when `entry` is null, `total_lanes` is outside `1..=64`, or
+    /// thread startup fails. Startup failure stops and joins every peer thread
+    /// already started before returning.
+    ///
+    /// `entry` must be a valid process-lifetime function pointer returned by
+    /// `FiberCpu_SliceEntryV1(1, 112, 144)`. It must be callable concurrently
+    /// for distinct per-lane objects, must not retain borrowed handles, and
+    /// must not unwind across the C ABI.
+    #[no_mangle]
+    pub extern "C" fn fk_cpu_pool_new_v1(
+        total_lanes: u32,
+        spin_us: u32,
+        entry: Option<SliceEntry>,
+    ) -> *mut CpuPool {
+        let Some(entry) = entry else {
+            return std::ptr::null_mut();
+        };
+        if total_lanes == 0 || total_lanes > MAX_LANES {
+            return std::ptr::null_mut();
+        }
+        let handler: Arc<StepHandler> = Arc::new(lane_handler);
+        let pool = match NativePool::start_with_first_thread_lane(
+            1,
+            total_lanes as usize,
+            spin_us,
+            THREAD_NAME,
+            handler,
+        ) {
+            Ok(pool) => pool,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let mut lane_tokens = [0u32; MAX_LANES as usize];
+        for token in lane_tokens
+            .iter_mut()
+            .skip(1)
+            .take(total_lanes as usize - 1)
+        {
+            *token = next_lane_token();
+        }
+        let invocation = Invocation {
+            entry,
+            requests: std::ptr::null(),
+            results: std::ptr::null_mut(),
+            timings: std::ptr::null_mut(),
+            count: 0,
+            active_mask: 0,
+            plan: None,
+            live_stop: 0,
+            service_stop: AtomicBool::new(false),
+            urgent_stop: AtomicBool::new(false),
+            failed_mask: AtomicU64::new(0),
+        };
+        Box::into_raw(Box::new(CpuPool {
+            pool,
+            lanes: total_lanes,
+            entry,
+            lane_tokens,
+            next_generation: AtomicU64::new(0),
+            active_generation: AtomicU64::new(0),
+            inline_started: AtomicBool::new(false),
+            submitted_peers: AtomicU64::new(0),
+            invocation: UnsafeCell::new(invocation),
+            validation: UnsafeCell::new(ValidationScratch::default()),
+        }))
+    }
+
+    /// Begin one split round. Validates the fixed indexed primary buffers and
+    /// optional follow-up plan, initializes per-lane timing records, starts
+    /// active peer lanes only and returns a nonzero monotonic generation.
+    /// Returns 0 on failure with no outstanding borrowed state.
+    ///
+    /// # Safety
+    /// `pool` must be a live pool from `fk_cpu_pool_new_v1` with no active
+    /// round. `requests`, `results` and `timings` must point to `count` valid
+    /// non-overlapping slots kept fixed until `fk_cpu_pool_end_v1`. Active
+    /// requests obey the same lane/count/alias rules as the CPU ABI, and the
+    /// optional plan plus all its candidate/run pointers must remain valid
+    /// until end. `timings[0].host_thread_id` may carry the managed owner id.
+    /// For a nonzero candidate `kernel_task`, the referenced Rust `Task` must
+    /// remain live until end and its status must not be concurrently mutated
+    /// by a conflicting owner; Rust performs the Ready/Waiting-to-Running CAS
+    /// only after a route is acquired and before entry.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_begin_v1(
+        pool: *mut CpuPool,
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        timings: *mut FkCpuLaneTimingV1,
+        count: u32,
+        plan: *const FkCpuPoolFollowupV1,
+    ) -> u64 {
+        if pool.is_null() || requests.is_null() || results.is_null() || timings.is_null() {
+            return 0;
+        }
+        // SAFETY: caller lends the pool and buffers for this synchronous round.
+        let pool = unsafe { &*pool };
+        if count == 0 || count != pool.lanes {
+            return 0;
+        }
+        if pool.active_generation.load(Ordering::Acquire) != 0 {
+            return 0;
+        }
+        init_timings(pool, timings, count);
+        let Some(active_mask) = validate_primary_requests(requests, count) else {
+            mark_all_failure_results(requests, results, count);
+            return 0;
+        };
+        let live = if plan.is_null() {
+            None
+        } else {
+            match primary_live_identity(requests, active_mask, count) {
+                Ok(value) => value,
+                Err(()) => {
+                    mark_all_failure_results(requests, results, count);
+                    return 0;
+                }
+            }
+        };
+        let plan_state = if plan.is_null() {
+            None
+        } else {
+            // SAFETY: caller supplies a valid plan record for this call.
+            let scratch = unsafe { &mut *pool.validation.get() };
+            match validate_plan(
+                unsafe { &*plan },
+                count,
+                requests,
+                active_mask,
+                live,
+                scratch,
+            ) {
+                Some(state) => Some(state),
+                None => {
+                    mark_all_failure_results(requests, results, count);
+                    return 0;
+                }
+            }
+        };
+        if let Some(state) = plan_state {
+            let required = count as usize * state.max_runs as usize;
+            for lane in 0..count as usize {
+                // SAFETY: validated run_counts has `count` entries.
+                unsafe {
+                    *state.run_counts.add(lane) = 0;
+                }
+            }
+            for slot in 0..required {
+                // SAFETY: validated run storage covers `count * max_runs`.
+                unsafe {
+                    *state.runs.add(slot) = FkCpuBorrowedRunV1::default();
+                }
+            }
+        }
+        for lane in 0..count as usize {
+            if active_mask & (1u64 << lane) == 0 {
+                // SAFETY: caller lends `count` request/result slots.
+                unsafe {
+                    write_failure_result(&*requests.add(lane), results.add(lane));
+                }
+            }
+        }
+        let generation = loop {
+            let next = pool
+                .next_generation
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if next != 0 {
+                break next;
+            }
+        };
+        let invocation_ptr = pool.invocation.get();
+        // SAFETY: no peer is running yet; this writes the stable pool-owned
+        // invocation context for the round.
+        unsafe {
+            std::ptr::write(
+                invocation_ptr,
+                Invocation {
+                    entry: pool.entry,
+                    requests,
+                    results,
+                    timings,
+                    count,
+                    active_mask,
+                    plan: plan_state,
+                    live_stop: plan_state.map(|state| state.stop).unwrap_or(0),
+                    service_stop: AtomicBool::new(false),
+                    urgent_stop: AtomicBool::new(false),
+                    failed_mask: AtomicU64::new(0),
+                },
+            );
+        }
+        if pool
+            .active_generation
+            .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            clear_invocation(pool);
+            return 0;
+        }
+        pool.inline_started.store(false, Ordering::Release);
+        pool.submitted_peers.store(0, Ordering::Release);
+
+        let context = invocation_ptr as usize;
+        let mut submitted = 0u64;
+        let mut failed = false;
+        for lane in 1..count as usize {
+            if active_mask & (1u64 << lane) == 0 {
+                continue;
+            }
+            if pool.pool.submit(lane, context) {
+                submitted |= 1u64 << lane;
+            } else {
+                failed = true;
+            }
+        }
+        pool.submitted_peers.store(submitted, Ordering::Release);
+        if failed {
+            pool.pool.request_stop();
+            let _ = wait_submitted_peers(pool, submitted);
+            clear_invocation(pool);
+            pool.active_generation.store(0, Ordering::Release);
+            return 0;
+        }
+        generation
+    }
+
+    /// Execute active lane zero inline on the owner exactly once. Returns 1
+    /// when lane zero is empty or its entry/result succeeded; returns 0 on
+    /// stale generation, duplicate inline call, submission failure or lane
+    /// failure. The round stays active until `fk_cpu_pool_end_v1`.
+    ///
+    /// # Safety
+    /// `pool` must be a live pool with an active round matching `generation`;
+    /// no concurrent owner calls may run.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_inline_v1(pool: *mut CpuPool, generation: u64) -> i32 {
+        if pool.is_null() || generation == 0 {
+            return 0;
+        }
+        // SAFETY: caller lends the active pool for this owner call.
+        let pool = unsafe { &*pool };
+        if pool.active_generation.load(Ordering::Acquire) != generation {
+            return 0;
+        }
+        if pool
+            .inline_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+        // SAFETY: active invocation is stable until end.
+        let invocation = unsafe { &*pool.invocation.get() };
+        if invocation.active_mask & 1 == 0 {
+            return 1;
+        }
+        let context = pool.invocation.get() as usize;
+        if !pool.pool.submit(0, context) {
+            invocation.failed_mask.fetch_or(1, Ordering::Release);
+            return 0;
+        }
+        match pool.pool.run_inline() {
+            Ok(InlineOutcome::Completed) => {
+                if invocation.failed_mask.load(Ordering::Acquire) & 1 == 0 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => {
+                invocation.failed_mask.fetch_or(1, Ordering::Release);
+                0
+            }
+        }
+    }
+
+    /// Wait for every submitted peer, validate lane zero completion and release
+    /// the invocation context. Returns 1 only when all active lanes succeeded;
+    /// always releases the context for a matching active generation.
+    ///
+    /// # Safety
+    /// `pool` must be a live pool with no concurrent owner calls; any matching
+    /// generated round still owns caller-pinned request/result/timing/plan
+    /// buffers until this call returns.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_end_v1(pool: *mut CpuPool, generation: u64) -> i32 {
+        if pool.is_null() || generation == 0 {
+            return 0;
+        }
+        // SAFETY: caller lends the active pool for this owner call.
+        let pool = unsafe { &*pool };
+        if pool.active_generation.load(Ordering::Acquire) != generation {
+            return 0;
+        }
+        // SAFETY: active invocation is stable until this call releases it.
+        let invocation = unsafe { &*pool.invocation.get() };
+        let mut ok = wait_submitted_peers(pool, pool.submitted_peers.load(Ordering::Acquire));
+        if invocation.active_mask & 1 != 0 && !pool.inline_started.load(Ordering::Acquire) {
+            ok = false;
+            // SAFETY: active lane zero owns slot zero in the fixed buffers.
+            unsafe {
+                write_failure_result(&*invocation.requests, invocation.results);
+            }
+        }
+        if invocation.failed_mask.load(Ordering::Acquire) != 0 {
+            ok = false;
+        }
+        clear_invocation(pool);
+        pool.inline_started.store(false, Ordering::Release);
+        pool.submitted_peers.store(0, Ordering::Release);
+        pool.active_generation.store(0, Ordering::Release);
+        if ok {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Test-only whole-round wrapper over begin/inline/end. Production
+    /// dispatch uses the split API directly.
+    #[cfg(test)]
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_run_v1(
+        pool: *mut CpuPool,
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        count: u32,
+    ) -> i32 {
+        if pool.is_null() {
+            return 0;
+        }
+        let mut timings = [FkCpuLaneTimingV1::default(); MAX_LANES as usize];
+        // SAFETY: all buffers live through end; plan is null for this wrapper.
+        let generation = unsafe {
+            fk_cpu_pool_begin_v1(
+                pool,
+                requests,
+                results,
+                timings.as_mut_ptr(),
+                count,
+                std::ptr::null(),
+            )
+        };
+        if generation == 0 {
+            return 0;
+        }
+        // SAFETY: split round generation is active.
+        let inline = unsafe { fk_cpu_pool_inline_v1(pool, generation) };
+        // SAFETY: end always runs after begin, even after inline failure.
+        let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
+        if inline == 1 && end == 1 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Stop, join every peer thread and release the pool.
+    ///
+    /// # Safety
+    /// `pool` must be null or a pointer returned by `fk_cpu_pool_new_v1` that
+    /// has not been dropped and has no active, concurrent or re-entrant round.
+    /// Drop joins every started peer thread before returning; no borrowed
+    /// request/result/entry state is accessed after join.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_drop_v1(pool: *mut CpuPool) {
+        if !pool.is_null() {
+            // SAFETY: the pointer originates from Box::into_raw in new_v1.
+            unsafe {
+                drop(Box::from_raw(pool));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::native::{
+        fk_cpu_pool_begin_v1, fk_cpu_pool_drop_v1, fk_cpu_pool_end_v1, fk_cpu_pool_inline_v1,
+        fk_cpu_pool_new_v1, fk_cpu_pool_run_v1, CpuPool,
+    };
+    use super::*;
+    use std::sync::atomic::{
+        AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    };
+    use std::sync::Mutex;
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CallRecord {
+        lane: u32,
+        task: u64,
+        pinned_cpu: u32,
+        cache_lane: u32,
+        lane_count: u32,
+        stop: u64,
+        flags: u32,
+        kind: u32,
+        cpu: u64,
+        budget: u64,
+        dispatch_generation: u64,
+        address_space_generation: u64,
+        kernel_enter: u64,
+        kernel_task: u64,
+        kernel_futex: u64,
+        kernel_round: u64,
+    }
+
+    const CORRUPT_TASK: u8 = 1;
+    const CORRUPT_DISPATCH: u8 = 2;
+    const CORRUPT_ADDRESS_SPACE: u8 = 3;
+    const CORRUPT_LANE: u8 = 4;
+    const CORRUPT_PINNED: u8 = 5;
+    const CORRUPT_SIZE: u8 = 6;
+    const CORRUPT_VERSION: u8 = 7;
+
+    struct TestContext {
+        total_arrivals: AtomicUsize,
+        arrived: AtomicUsize,
+        entered: AtomicU32,
+        completed: AtomicU32,
+        timed_out: AtomicBool,
+        corrupt: AtomicU8,
+        reject_lane: AtomicI32,
+        defer_lane: AtomicI32,
+        defer_until: AtomicU32,
+        kernel_check: AtomicBool,
+        kernel_ok: AtomicBool,
+        extended: AtomicBool,
+        exit_override: AtomicI32,
+        stop_requested: AtomicU32,
+        consumed_work: AtomicU32,
+        deferred_interrupts: AtomicU64,
+        deferred_faults: AtomicU64,
+        gate_lane: AtomicI32,
+        gate_open: AtomicBool,
+        observed: Mutex<Vec<CallRecord>>,
+        ids: Mutex<Vec<(u32, ThreadId)>>,
+    }
+
+    impl Default for TestContext {
+        fn default() -> Self {
+            Self {
+                total_arrivals: AtomicUsize::new(0),
+                arrived: AtomicUsize::new(0),
+                entered: AtomicU32::new(0),
+                completed: AtomicU32::new(0),
+                timed_out: AtomicBool::new(false),
+                corrupt: AtomicU8::new(0),
+                reject_lane: AtomicI32::new(-1),
+                defer_lane: AtomicI32::new(-1),
+                defer_until: AtomicU32::new(0),
+                kernel_check: AtomicBool::new(false),
+                kernel_ok: AtomicBool::new(false),
+                extended: AtomicBool::new(false),
+                exit_override: AtomicI32::new(-1),
+                stop_requested: AtomicU32::new(0),
+                consumed_work: AtomicU32::new(0),
+                deferred_interrupts: AtomicU64::new(0),
+                deferred_faults: AtomicU64::new(0),
+                gate_lane: AtomicI32::new(-1),
+                gate_open: AtomicBool::new(false),
+                observed: Mutex::new(Vec::new()),
+                ids: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    struct FakeEngine {
+        context: *const TestContext,
+    }
+
+    struct TestSetup {
+        context: Box<TestContext>,
+        engines: Vec<FakeEngine>,
+    }
+
+    impl TestSetup {
+        fn new(lanes: usize) -> Self {
+            let context = Box::new(TestContext::default());
+            let engines = (0..lanes)
+                .map(|_| FakeEngine {
+                    context: &*context as *const TestContext,
+                })
+                .collect();
+            Self { context, engines }
+        }
+
+        fn request(&self, lane: u32, lanes: u32) -> SliceRequest {
+            request(lane, lanes, &self.engines[lane as usize])
+        }
+    }
+
+    fn failure_result(request: &SliceRequest) -> SliceResult {
+        SliceResult {
+            size: CPU_SLICE_RESULT_SIZE as u32,
+            version: CPU_SLICE_ABI_VERSION,
+            exit: CPU_SLICE_EXIT_FAILURE,
+            status: 0,
+            flags: 0,
+            fault_vector: -1,
+            pc: 0,
+            fault_address: 0,
+            task: request.task,
+            dispatch_generation: request.dispatch_generation,
+            address_space_generation: request.address_space_generation,
+            lane: request.lane,
+            pinned_cpu: request.pinned_cpu,
+            stop_requested: 0,
+            consumed_work: 0,
+            interrupt_vector: -1,
+            fault_access: 0,
+            fault_pc: 0,
+            interrupt_pc: 0,
+            deferred_interrupts: 0,
+            deferred_faults: 0,
+            deferred_mem_hooks: 0,
+            deferred_logs: 0,
+            i386_claim_request: u64::MAX,
+        }
+    }
+
+    unsafe extern "C" fn fake_entry(request: *const SliceRequest, result: *mut SliceResult) -> i32 {
+        if request.is_null() || result.is_null() {
+            return 0;
+        }
+        // SAFETY: tests point request.cpu at a live per-lane FakeEngine
+        // stand-in whose context remains alive for the synchronous call.
+        let request = unsafe { &*request };
+        let result = unsafe { &mut *result };
+        let engine = unsafe { &*(request.cpu as usize as *const FakeEngine) };
+        let context = unsafe { &*engine.context };
+        let lane = request.lane;
+        context.observed.lock().unwrap().push(CallRecord {
+            lane,
+            task: request.task,
+            pinned_cpu: request.pinned_cpu,
+            cache_lane: request.cache_lane,
+            lane_count: request.lane_count,
+            stop: request.stop,
+            flags: request.flags,
+            kind: request.kind,
+            cpu: request.cpu,
+            budget: request.budget,
+            dispatch_generation: request.dispatch_generation,
+            address_space_generation: request.address_space_generation,
+            kernel_enter: request.kernel_enter,
+            kernel_task: request.kernel_task,
+            kernel_futex: request.kernel_futex,
+            kernel_round: request.kernel_round,
+        });
+        context
+            .ids
+            .lock()
+            .unwrap()
+            .push((lane, thread::current().id()));
+        context.entered.fetch_or(1u32 << lane, Ordering::SeqCst);
+        let gate_lane = context.gate_lane.load(Ordering::Acquire);
+        if gate_lane >= 0 && gate_lane == lane as i32 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !context.gate_open.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    context.timed_out.store(true, Ordering::Release);
+                    *result = failure_result(request);
+                    return 0;
+                }
+                thread::yield_now();
+            }
+        }
+
+        if context.kernel_check.load(Ordering::Acquire) {
+            let ok = request.kernel_enter == 0x1111_1111_1111_1111
+                && request.kernel_task == 0x2222_2222_2222_2222
+                && request.kernel_futex == 0x3333_3333_3333_3333
+                && request.kernel_round == 0x4444_4444_4444_4444
+                && request.kind == 1
+                && request.stop == 0x5555_5555_5555_5555
+                && request.budget == 99;
+            context.kernel_ok.store(ok, Ordering::Release);
+        }
+
+        let total = context.total_arrivals.load(Ordering::Acquire);
+        if total > 0 {
+            context.arrived.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while context.arrived.load(Ordering::SeqCst) < total {
+                if Instant::now() >= deadline {
+                    context.timed_out.store(true, Ordering::Release);
+                    *result = failure_result(request);
+                    return 0;
+                }
+                thread::yield_now();
+            }
+        }
+
+        let defer_lane = context.defer_lane.load(Ordering::Acquire);
+        if defer_lane >= 0 && defer_lane == lane as i32 {
+            let until = context.defer_until.load(Ordering::Acquire);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while context.completed.load(Ordering::SeqCst) & until != until {
+                if Instant::now() >= deadline {
+                    context.timed_out.store(true, Ordering::Release);
+                    *result = failure_result(request);
+                    return 0;
+                }
+                thread::yield_now();
+            }
+        }
+
+        let reject_lane = context.reject_lane.load(Ordering::Acquire);
+        if reject_lane >= 0 && reject_lane == lane as i32 {
+            *result = failure_result(request);
+            return 0;
+        }
+
+        *result = SliceResult {
+            size: CPU_SLICE_RESULT_SIZE as u32,
+            version: CPU_SLICE_ABI_VERSION,
+            exit: CPU_SLICE_EXIT_BUDGET,
+            status: 1,
+            flags: 0,
+            fault_vector: -1,
+            pc: 0x1000 + lane as u64,
+            fault_address: 0,
+            task: request.task,
+            dispatch_generation: request.dispatch_generation,
+            address_space_generation: request.address_space_generation,
+            lane: request.lane,
+            pinned_cpu: request.pinned_cpu,
+            stop_requested: context.stop_requested.load(Ordering::Relaxed),
+            consumed_work: context.consumed_work.load(Ordering::Relaxed),
+            interrupt_vector: -1,
+            fault_access: 0,
+            fault_pc: 0,
+            interrupt_pc: 0,
+            deferred_interrupts: context.deferred_interrupts.load(Ordering::Relaxed),
+            deferred_faults: context.deferred_faults.load(Ordering::Relaxed),
+            deferred_mem_hooks: 0,
+            deferred_logs: 0,
+            i386_claim_request: u64::MAX,
+        };
+        if context.extended.load(Ordering::Relaxed) {
+            result.interrupt_vector = 0x40 + lane as i32;
+            result.fault_access = 2;
+            result.fault_pc = 0x2000 + lane as u64;
+            result.interrupt_pc = 0x3000 + lane as u64;
+            result.deferred_interrupts = 0x10 + lane as u64;
+            result.deferred_faults = 0x20 + lane as u64;
+            result.deferred_mem_hooks = 0x30 + lane as u64;
+            result.deferred_logs = 0x40 + lane as u64;
+            result.i386_claim_request = 0x5000 + lane as u64;
+        }
+        let exit_override = context.exit_override.load(Ordering::Relaxed);
+        if exit_override >= 0 {
+            result.exit = exit_override as u32;
+        }
+        match context.corrupt.load(Ordering::Acquire) {
+            CORRUPT_TASK => result.task ^= 1,
+            CORRUPT_DISPATCH => result.dispatch_generation ^= 1,
+            CORRUPT_ADDRESS_SPACE => result.address_space_generation ^= 1,
+            CORRUPT_LANE => result.lane ^= 1,
+            CORRUPT_PINNED => result.pinned_cpu ^= 1,
+            CORRUPT_SIZE => result.size ^= 8,
+            CORRUPT_VERSION => result.version ^= 1,
+            _ => {}
+        }
+        context.completed.fetch_or(1u32 << lane, Ordering::SeqCst);
+        1
+    }
+
+    fn request(lane: u32, lanes: u32, engine: &FakeEngine) -> SliceRequest {
+        SliceRequest {
+            size: CPU_SLICE_REQUEST_SIZE as u32,
+            version: CPU_SLICE_ABI_VERSION,
+            kind: 3,
+            flags: 0,
+            cpu: engine as *const FakeEngine as usize as u64,
+            stop: 0,
+            task: 0x100 + lane as u64,
+            dispatch_generation: 0x200 + lane as u64,
+            address_space_generation: 0x300 + lane as u64,
+            budget: 32,
+            lane,
+            lane_count: lanes,
+            cache_lane: lane,
+            pinned_cpu: lane,
+            kernel_enter: 0,
+            kernel_task: 0,
+            kernel_futex: 0,
+            kernel_round: 0,
+        }
+    }
+
+    fn new_pool(lanes: u32) -> *mut CpuPool {
+        let pool = fk_cpu_pool_new_v1(lanes, 0, Some(fake_entry));
+        assert!(!pool.is_null());
+        pool
+    }
+
+    struct TestTask {
+        process: *mut crate::task::Process,
+        task: *mut crate::task::Task,
+    }
+
+    impl TestTask {
+        fn new(status: i32) -> Self {
+            let process = crate::task::fk_process_new();
+            // SAFETY: process was just created and is owned by this fixture.
+            let task = crate::task::fk_task_new(unsafe { &*process }, 1);
+            // SAFETY: task was just created and is owned by this fixture.
+            crate::task::fk_task_set_status(unsafe { &*task }, status);
+            Self { process, task }
+        }
+
+        fn handle(&self) -> u64 {
+            self.task as usize as u64
+        }
+
+        fn status(&self) -> i32 {
+            // SAFETY: the fixture owns the live Task pointer.
+            crate::task::fk_task_status(unsafe { &*self.task })
+        }
+    }
+
+    impl Drop for TestTask {
+        fn drop(&mut self) {
+            // SAFETY: the fixture owns both allocations exactly once.
+            unsafe {
+                crate::task::fk_task_drop(self.task);
+                crate::task::fk_process_drop(self.process);
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct FakeLaneRoute {
+        ticket: u64,
+        allowed: u64,
+        preferred: i32,
+        rank: i32,
+    }
+
+    macro_rules! followup_plan {
+        (
+            $mode:expr, $candidate_requests:expr, $candidate_results:expr,
+            $max_runs:expr, $run_capacity:expr, $runs:expr, $run_counts:expr,
+            $lane_count:expr, $stop:expr, $source:expr, $tickets:expr,
+            $leases_generation:expr $(,)?
+        ) => {
+            FkCpuPoolFollowupV1 {
+                size: POOL_FOLLOWUP_SIZE as u32,
+                version: CPU_SLICE_ABI_VERSION,
+                mode: $mode,
+                candidate_count: $candidate_requests.len() as u32,
+                requests: $candidate_requests.as_ptr() as usize as u64,
+                results: $candidate_results.as_mut_ptr() as usize as u64,
+                leases_generation: $leases_generation,
+                max_runs: $max_runs,
+                run_capacity: $run_capacity,
+                runs: $runs.as_mut_ptr() as usize as u64,
+                lane_count: $lane_count,
+                cache_lane: 0,
+                stop: $stop,
+                source: $source,
+                tickets: $tickets,
+                run_counts: $run_counts.as_mut_ptr() as usize as u64,
+            }
+        };
+    }
+
+    fn begin_split(
+        pool: *mut CpuPool,
+        requests: &[SliceRequest],
+        results: &mut [SliceResult],
+        timings: &mut [FkCpuLaneTimingV1],
+        plan: *const FkCpuPoolFollowupV1,
+    ) -> u64 {
+        assert_eq!(requests.len(), results.len());
+        assert_eq!(requests.len(), timings.len());
+        unsafe {
+            fk_cpu_pool_begin_v1(
+                pool,
+                requests.as_ptr(),
+                results.as_mut_ptr(),
+                timings.as_mut_ptr(),
+                requests.len() as u32,
+                plan,
+            )
+        }
+    }
+
+    fn run(pool: *mut CpuPool, requests: &[SliceRequest], results: &mut [SliceResult]) -> i32 {
+        assert_eq!(requests.len(), results.len());
+        unsafe {
+            fk_cpu_pool_run_v1(
+                pool,
+                requests.as_ptr(),
+                results.as_mut_ptr(),
+                requests.len() as u32,
+            )
+        }
+    }
+
+    #[test]
+    fn abi_layout_matches_the_c_header() {
+        assert_eq!(std::mem::size_of::<SliceRequest>(), 112);
+        assert_eq!(std::mem::size_of::<SliceResult>(), 144);
+        assert_eq!(std::mem::offset_of!(SliceRequest, kernel_round), 104);
+        assert_eq!(std::mem::offset_of!(SliceResult, stop_requested), 72);
+        assert_eq!(std::mem::offset_of!(SliceResult, interrupt_vector), 80);
+        assert_eq!(std::mem::offset_of!(SliceResult, fault_access), 84);
+        assert_eq!(std::mem::offset_of!(SliceResult, fault_pc), 88);
+        assert_eq!(std::mem::offset_of!(SliceResult, interrupt_pc), 96);
+        assert_eq!(std::mem::offset_of!(SliceResult, deferred_interrupts), 104);
+        assert_eq!(std::mem::offset_of!(SliceResult, deferred_faults), 112);
+        assert_eq!(std::mem::offset_of!(SliceResult, deferred_mem_hooks), 120);
+        assert_eq!(std::mem::offset_of!(SliceResult, deferred_logs), 128);
+        assert_eq!(std::mem::offset_of!(SliceResult, i386_claim_request), 136);
+    }
+
+    #[test]
+    fn inline_lane_zero_runs_concurrently_with_peer_threads() {
+        let lanes = 3u32;
+        let setup = TestSetup::new(lanes as usize);
+        setup
+            .context
+            .total_arrivals
+            .store(lanes as usize, Ordering::SeqCst);
+        let pool = new_pool(lanes);
+        let requests: Vec<_> = (0..lanes).map(|lane| setup.request(lane, lanes)).collect();
+        let mut results = vec![SliceResult::default(); lanes as usize];
+        assert_eq!(run(pool, &requests, &mut results), 1);
+        assert!(!setup.context.timed_out.load(Ordering::Acquire));
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b111);
+        assert_eq!(setup.context.completed.load(Ordering::SeqCst), 0b111);
+        let caller = thread::current().id();
+        let ids = setup.context.ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3);
+        for lane in 0..lanes {
+            let id = ids.iter().find(|(seen, _)| *seen == lane).unwrap().1;
+            if lane == 0 {
+                assert_eq!(id, caller);
+            } else {
+                assert_ne!(id, caller);
+            }
+        }
+        for (lane, result) in results.iter().enumerate() {
+            let request = &requests[lane];
+            assert_eq!(result.size, CPU_SLICE_RESULT_SIZE as u32);
+            assert_eq!(result.version, CPU_SLICE_ABI_VERSION);
+            assert_eq!(result.exit, CPU_SLICE_EXIT_BUDGET);
+            assert_eq!(result.fault_vector, -1);
+            assert_eq!(result.pc, 0x1000 + lane as u64);
+            assert_eq!(result.task, request.task);
+            assert_eq!(result.dispatch_generation, request.dispatch_generation);
+            assert_eq!(
+                result.address_space_generation,
+                request.address_space_generation
+            );
+            assert_eq!(result.lane, request.lane);
+            assert_eq!(result.pinned_cpu, request.pinned_cpu);
+            assert_eq!(result.interrupt_vector, -1);
+            assert_eq!(result.fault_access, 0);
+            assert_eq!(result.fault_pc, 0);
+            assert_eq!(result.interrupt_pc, 0);
+            assert_eq!(result.consumed_work, 0);
+            assert_eq!(result.i386_claim_request, u64::MAX);
+        }
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn null_arguments_holes_and_count_mismatches_are_handled() {
+        assert!(fk_cpu_pool_new_v1(0, 0, Some(fake_entry)).is_null());
+        assert!(fk_cpu_pool_new_v1(65, 0, Some(fake_entry)).is_null());
+        assert!(fk_cpu_pool_new_v1(2, 0, None).is_null());
+
+        let pool = new_pool(4);
+        let setup = TestSetup::new(4);
+        let mut requests: Vec<_> = (0..4).map(|lane| setup.request(lane, 4)).collect();
+        requests[0] = SliceRequest::default();
+        requests[2] = SliceRequest::default();
+        let mut results = vec![SliceResult::default(); 4];
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_run_v1(
+                    std::ptr::null_mut(),
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    4,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { fk_cpu_pool_run_v1(pool, std::ptr::null(), results.as_mut_ptr(), 4) },
+            0
+        );
+        assert_eq!(
+            unsafe { fk_cpu_pool_run_v1(pool, requests.as_ptr(), std::ptr::null_mut(), 4) },
+            0
+        );
+        assert_eq!(run(pool, &requests[..0], &mut results[..0]), 0);
+        assert_eq!(run(pool, &requests[..3], &mut results[..3]), 0);
+        assert_eq!(
+            unsafe { fk_cpu_pool_run_v1(pool, requests.as_ptr(), results.as_mut_ptr(), 5) },
+            0
+        );
+
+        assert_eq!(run(pool, &requests, &mut results), 1);
+        assert!(!setup.context.timed_out.load(Ordering::Acquire));
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b1010);
+        assert_eq!(setup.context.completed.load(Ordering::SeqCst), 0b1010);
+        for lane in [0usize, 2] {
+            let result = &results[lane];
+            assert_eq!(result.size, CPU_SLICE_RESULT_SIZE as u32);
+            assert_eq!(result.version, CPU_SLICE_ABI_VERSION);
+            assert_eq!(result.exit, CPU_SLICE_EXIT_FAILURE);
+            assert_eq!(result.fault_vector, -1);
+            assert_eq!(result.interrupt_vector, -1);
+            assert_eq!(result.fault_access, 0);
+            assert_eq!(result.fault_pc, 0);
+            assert_eq!(result.interrupt_pc, 0);
+            assert_eq!(result.consumed_work, 0);
+            assert_eq!(result.deferred_interrupts, 0);
+            assert_eq!(result.deferred_faults, 0);
+            assert_eq!(result.deferred_mem_hooks, 0);
+            assert_eq!(result.deferred_logs, 0);
+            assert_eq!(result.i386_claim_request, u64::MAX);
+            assert_eq!(result.task, requests[lane].task);
+            assert_eq!(
+                result.dispatch_generation,
+                requests[lane].dispatch_generation
+            );
+            assert_eq!(
+                result.address_space_generation,
+                requests[lane].address_space_generation
+            );
+            assert_eq!(result.lane, requests[lane].lane);
+            assert_eq!(result.pinned_cpu, requests[lane].pinned_cpu);
+        }
+        for lane in [1usize, 3] {
+            assert_eq!(results[lane].pc, 0x1000 + lane as u64);
+        }
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+
+        let all_holes_pool = new_pool(2);
+        let holes = [SliceRequest::default(), SliceRequest::default()];
+        let mut hole_results = [SliceResult::default(); 2];
+        assert_eq!(run(all_holes_pool, &holes, &mut hole_results), 1);
+        for result in &hole_results {
+            assert_eq!(result.exit, CPU_SLICE_EXIT_FAILURE);
+            assert_eq!(result.fault_vector, -1);
+            assert_eq!(result.interrupt_vector, -1);
+            assert_eq!(result.i386_claim_request, u64::MAX);
+        }
+        unsafe { fk_cpu_pool_drop_v1(all_holes_pool) };
+    }
+
+    #[test]
+    fn rejects_invalid_request_lane_or_abi_shape_without_dispatch() {
+        let pool = new_pool(2);
+        let setup = TestSetup::new(2);
+        let mut requests = [setup.request(0, 2), setup.request(1, 2)];
+        let mut results = [SliceResult::default(); 2];
+
+        requests[0].lane = 1;
+        assert_eq!(run(pool, &requests, &mut results), 0);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0);
+
+        requests[0] = setup.request(0, 2);
+        requests[1].size -= 8;
+        assert_eq!(run(pool, &requests, &mut results), 0);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0);
+
+        requests[1] = setup.request(1, 2);
+        requests[1].version = 2;
+        assert_eq!(run(pool, &requests, &mut results), 0);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0);
+
+        requests[1] = setup.request(1, 2);
+        assert_eq!(run(pool, &requests, &mut results), 1);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b11);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn rejects_lane_count_duplicates_and_kernel_round_aliases_before_dispatch() {
+        let lanes = 2u32;
+        let pool = new_pool(lanes);
+        let setup = TestSetup::new(lanes as usize);
+        let base = [setup.request(0, lanes), setup.request(1, lanes)];
+        macro_rules! rejected {
+            ($requests:expr, $label:expr) => {{
+                let mut results = [SliceResult::default(); 2];
+                assert_eq!(run(pool, &$requests, &mut results), 0, $label);
+                assert_eq!(
+                    setup.context.entered.load(Ordering::SeqCst),
+                    0,
+                    "{} dispatched an entry",
+                    $label
+                );
+            }};
+        }
+
+        let mut changed = base;
+        changed[0].lane_count = 3;
+        rejected!(changed, "lane_count mismatch");
+
+        let mut changed = base;
+        changed[1].task = changed[0].task;
+        rejected!(changed, "duplicate task identity");
+
+        let mut changed = base;
+        changed[1].cpu = changed[0].cpu;
+        rejected!(changed, "duplicate cpu pointer");
+
+        let mut changed = base;
+        changed[0].kernel_round = 0x4444;
+        changed[1].kernel_round = 0x4444;
+        rejected!(changed, "duplicate kernel_round");
+
+        let mut changed = base;
+        changed[1].kernel_round = changed[0].cpu;
+        rejected!(changed, "kernel_round aliases peer cpu");
+
+        let mut changed = base;
+        changed[0].kernel_round = changed[0].cpu;
+        rejected!(changed, "kernel_round aliases own cpu");
+
+        let mut changed = base;
+        changed[0].stop = 0x5555;
+        changed[1].kernel_round = 0x5555;
+        rejected!(changed, "kernel_round aliases stop");
+
+        let mut changed = base;
+        changed[0].kernel_task = 0x6666;
+        changed[1].kernel_round = 0x6666;
+        rejected!(changed, "kernel_round aliases kernel task");
+
+        let mut changed = base;
+        changed[0].kernel_futex = 0x7777;
+        changed[1].kernel_round = 0x7777;
+        rejected!(changed, "kernel_round aliases kernel futex");
+
+        let mut valid = base;
+        valid[0].kernel_round = 0x1111;
+        valid[1].kernel_round = 0x2222;
+        let mut results = [SliceResult::default(); 2];
+        assert_eq!(run(pool, &valid, &mut results), 1);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b11);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn validates_echoed_lane_task_and_generations() {
+        let pool = new_pool(2);
+        let setup = TestSetup::new(2);
+        let requests = [setup.request(0, 2), setup.request(1, 2)];
+        for corrupt in [
+            CORRUPT_TASK,
+            CORRUPT_DISPATCH,
+            CORRUPT_ADDRESS_SPACE,
+            CORRUPT_LANE,
+            CORRUPT_PINNED,
+            CORRUPT_SIZE,
+            CORRUPT_VERSION,
+        ] {
+            setup.context.corrupt.store(corrupt, Ordering::Relaxed);
+            let mut results = [SliceResult::default(); 2];
+            assert_eq!(
+                run(pool, &requests, &mut results),
+                0,
+                "corruption {corrupt}"
+            );
+        }
+        setup.context.corrupt.store(0, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 2];
+        assert_eq!(run(pool, &requests, &mut results), 1);
+        assert_eq!(results[0].pc, 0x1000);
+        assert_eq!(results[1].pc, 0x1001);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn failure_waits_for_started_peers_and_preserves_pool_reuse() {
+        let lanes = 3u32;
+        let pool = new_pool(lanes);
+        let setup = TestSetup::new(lanes as usize);
+        setup.context.reject_lane.store(1, Ordering::Relaxed);
+        setup.context.defer_lane.store(2, Ordering::Relaxed);
+        setup.context.defer_until.store(1, Ordering::Relaxed);
+        let requests: Vec<_> = (0..lanes).map(|lane| setup.request(lane, lanes)).collect();
+        let mut results = vec![SliceResult::default(); lanes as usize];
+        assert_eq!(run(pool, &requests, &mut results), 0);
+        assert!(!setup.context.timed_out.load(Ordering::Acquire));
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b111);
+        assert_eq!(
+            setup.context.completed.load(Ordering::SeqCst) & 0b101,
+            0b101
+        );
+        assert_eq!(results[2].pc, 0x1002);
+        assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
+
+        let good = TestSetup::new(lanes as usize);
+        let good_requests: Vec<_> = (0..lanes).map(|lane| good.request(lane, lanes)).collect();
+        let mut good_results = vec![SliceResult::default(); lanes as usize];
+        assert_eq!(run(pool, &good_requests, &mut good_results), 1);
+        assert_eq!(good.context.entered.load(Ordering::SeqCst), 0b111);
+        assert_eq!(good.context.completed.load(Ordering::SeqCst), 0b111);
+        for (lane, result) in good_results.iter().enumerate() {
+            assert_eq!(result.pc, 0x1000 + lane as u64);
+        }
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn accepts_typed_exits_and_forwards_extended_result_fields() {
+        let pool = new_pool(2);
+        let setup = TestSetup::new(2);
+        setup.context.extended.store(true, Ordering::Relaxed);
+        setup.context.consumed_work.store(777, Ordering::Relaxed);
+        let requests = [setup.request(0, 2), setup.request(1, 2)];
+        for exit in [
+            CPU_SLICE_EXIT_BUDGET,
+            CPU_SLICE_EXIT_YIELD,
+            CPU_SLICE_EXIT_FAULT,
+            CPU_SLICE_EXIT_SERVICE,
+            CPU_SLICE_EXIT_WAIT,
+            CPU_SLICE_EXIT_STOP,
+        ] {
+            setup
+                .context
+                .exit_override
+                .store(exit as i32, Ordering::Relaxed);
+            let mut results = [SliceResult::default(); 2];
+            assert_eq!(run(pool, &requests, &mut results), 1, "exit {exit}");
+            for (lane, result) in results.iter().enumerate() {
+                assert_eq!(result.exit, exit);
+                assert_eq!(result.interrupt_vector, 0x40 + lane as i32);
+                assert_eq!(result.fault_access, 2);
+                assert_eq!(result.fault_pc, 0x2000 + lane as u64);
+                assert_eq!(result.interrupt_pc, 0x3000 + lane as u64);
+                assert_eq!(result.deferred_interrupts, 0x10 + lane as u64);
+                assert_eq!(result.deferred_faults, 0x20 + lane as u64);
+                assert_eq!(result.deferred_mem_hooks, 0x30 + lane as u64);
+                assert_eq!(result.deferred_logs, 0x40 + lane as u64);
+                assert_eq!(result.consumed_work, 777);
+                assert_eq!(result.i386_claim_request, 0x5000 + lane as u64);
+            }
+        }
+        for invalid in [CPU_SLICE_EXIT_FAILURE, CPU_SLICE_EXIT_STOP + 1, 99, 1000] {
+            setup
+                .context
+                .exit_override
+                .store(invalid as i32, Ordering::Relaxed);
+            let mut results = [SliceResult::default(); 2];
+            assert_eq!(
+                run(pool, &requests, &mut results),
+                0,
+                "invalid exit {invalid}"
+            );
+        }
+        setup.context.exit_override.store(-1, Ordering::Relaxed);
+        setup.context.consumed_work.store(0, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 2];
+        assert_eq!(run(pool, &requests, &mut results), 1);
+        assert_eq!(results[0].exit, CPU_SLICE_EXIT_BUDGET);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn forwards_kernel_round_and_request_fields() {
+        let pool = new_pool(2);
+        let setup = TestSetup::new(2);
+        setup.context.kernel_check.store(true, Ordering::Relaxed);
+        let mut request = setup.request(0, 2);
+        request.kind = 1;
+        request.stop = 0x5555_5555_5555_5555;
+        request.budget = 99;
+        request.kernel_enter = 0x1111_1111_1111_1111;
+        request.kernel_task = 0x2222_2222_2222_2222;
+        request.kernel_futex = 0x3333_3333_3333_3333;
+        request.kernel_round = 0x4444_4444_4444_4444;
+        let requests = [request, SliceRequest::default()];
+        let mut results = [SliceResult::default(); 2];
+        assert_eq!(run(pool, &requests, &mut results), 1);
+        assert!(setup.context.kernel_ok.load(Ordering::Acquire));
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst) & 0b1, 0b1);
+        assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn split_begin_inline_end_generations_timing_and_mixed_owner() {
+        let lanes = 3u32;
+        let setup = TestSetup::new(lanes as usize);
+        let pool = new_pool(lanes);
+        let requests: Vec<_> = (0..lanes).map(|lane| setup.request(lane, lanes)).collect();
+        let mut results = vec![SliceResult::default(); lanes as usize];
+        let mut timings = [FkCpuLaneTimingV1::default(); 3];
+        timings[0].host_thread_id = 0x1234_5678;
+
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        assert_ne!(generation, 0);
+        assert_eq!(
+            begin_split(
+                pool,
+                &requests,
+                &mut results,
+                &mut timings,
+                std::ptr::null()
+            ),
+            0
+        );
+        assert_eq!(
+            unsafe { fk_cpu_pool_inline_v1(pool, generation.wrapping_add(99)) },
+            0
+        );
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 0);
+        assert_eq!(
+            unsafe { fk_cpu_pool_end_v1(pool, generation.wrapping_add(99)) },
+            0
+        );
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 0);
+
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b111);
+        assert_eq!(setup.context.completed.load(Ordering::SeqCst), 0b111);
+        for lane in 0..lanes as usize {
+            assert_eq!(timings[lane].size, LANE_TIMING_SIZE as u32);
+            assert_eq!(timings[lane].lane, lane as u32);
+            assert_eq!(timings[lane].reserved, 0);
+            assert_eq!(timings[lane].reserved2, 0);
+            assert_eq!(results[lane].exit, CPU_SLICE_EXIT_BUDGET);
+            assert_eq!(results[lane].pc, 0x1000 + lane as u64);
+            assert!(timings[lane].elapsed_ns > 0);
+        }
+        assert_eq!(timings[0].host_thread_id, 0x1234_5678);
+        for lane in 1..lanes as usize {
+            assert_ne!(timings[lane].host_thread_id, 0);
+            assert_ne!(timings[lane].host_thread_id, timings[0].host_thread_id);
+        }
+        assert_ne!(timings[1].host_thread_id, timings[2].host_thread_id);
+        let peer_tokens = [timings[1].host_thread_id, timings[2].host_thread_id];
+
+        setup.context.entered.store(0, Ordering::SeqCst);
+        setup.context.completed.store(0, Ordering::SeqCst);
+        let mut mixed_requests = requests.clone();
+        mixed_requests[0] = SliceRequest::default();
+        let mut mixed_results = vec![SliceResult::default(); lanes as usize];
+        let mut mixed_timings = [FkCpuLaneTimingV1::default(); 3];
+        mixed_timings[0].host_thread_id = 0xABCD_EF01;
+        let generation2 = begin_split(
+            pool,
+            &mixed_requests,
+            &mut mixed_results,
+            &mut mixed_timings,
+            std::ptr::null(),
+        );
+        assert!(generation2 > generation);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 0);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 0);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation2) }, 1);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b110);
+        assert_eq!(setup.context.completed.load(Ordering::SeqCst), 0b110);
+        assert_eq!(mixed_results[0].exit, CPU_SLICE_EXIT_FAILURE);
+        assert_eq!(mixed_results[1].pc, 0x1001);
+        assert_eq!(mixed_results[2].pc, 0x1002);
+        assert_eq!(mixed_timings[0].host_thread_id, 0xABCD_EF01);
+        assert_eq!(mixed_timings[0].elapsed_ns, 0);
+        assert_eq!(mixed_timings[1].host_thread_id, peer_tokens[0]);
+        assert_eq!(mixed_timings[2].host_thread_id, peer_tokens[1]);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn split_rejects_invalid_plan_without_dispatch_and_recovers() {
+        let lanes = 2u32;
+        let setup = TestSetup::new(lanes as usize);
+        let pool = new_pool(lanes);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let mut requests = [setup.request(0, lanes), setup.request(1, lanes)];
+        for request in &mut requests {
+            request.stop = stop_handle;
+            request.dispatch_generation = 0x500;
+        }
+        let candidate_setup = TestSetup::new(lanes as usize);
+        let candidate_requests: Vec<_> = (0..lanes)
+            .map(|slot| {
+                let mut request = candidate_setup.request(slot, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.stop = stop_handle;
+                request.dispatch_generation = 0x500;
+                request
+            })
+            .collect();
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 4];
+        let mut run_counts = [0u32; 2];
+        let base_plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            1,
+            2,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            0x1000,
+            0,
+            7,
+        );
+        let reject = |primary: &[SliceRequest], plan: &FkCpuPoolFollowupV1| {
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            assert_eq!(
+                begin_split(pool, primary, &mut results, &mut timings, plan),
+                0
+            );
+            assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0);
+            assert_eq!(results[0].exit, CPU_SLICE_EXIT_FAILURE);
+            assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
+            assert_eq!(timings[0].elapsed_ns, 0);
+            assert_eq!(timings[1].elapsed_ns, 0);
+        };
+        let mut bad = base_plan;
+        bad.size = 95;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.version = 2;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.mode = 3;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.lane_count = 1;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.source = 0;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.max_runs = 2;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.leases_generation = 0;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.tickets = 0x2000;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.run_capacity = 1;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.requests = 0;
+        reject(&requests, &bad);
+        bad = base_plan;
+        bad.stop = 0x9000;
+        reject(&requests, &bad);
+        let mut inconsistent_stop = requests;
+        inconsistent_stop[1].stop = 0x9000;
+        reject(&inconsistent_stop, &base_plan);
+        let mut inconsistent_generation = requests;
+        inconsistent_generation[1].dispatch_generation = 0x501;
+        reject(&inconsistent_generation, &base_plan);
+
+        let mut bad_candidates = candidate_requests.clone();
+        bad_candidates[0].size -= 8;
+        let mut bad_plan = base_plan;
+        bad_plan.requests = bad_candidates.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut duplicate_task = candidate_requests.clone();
+        duplicate_task[1].task = duplicate_task[0].task;
+        bad_plan = base_plan;
+        bad_plan.requests = duplicate_task.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut duplicate_cpu = candidate_requests.clone();
+        duplicate_cpu[1].cpu = duplicate_cpu[0].cpu;
+        bad_plan = base_plan;
+        bad_plan.requests = duplicate_cpu.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut duplicate_round = candidate_requests.clone();
+        duplicate_round[0].kernel_round = 0x9000;
+        duplicate_round[1].kernel_round = 0x9000;
+        bad_plan = base_plan;
+        bad_plan.requests = duplicate_round.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+
+        let mut bad_kind = candidate_requests.clone();
+        bad_kind[0].kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE + 2;
+        bad_plan = base_plan;
+        bad_plan.requests = bad_kind.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut zero_task = candidate_requests.clone();
+        zero_task[0].task = 0;
+        bad_plan = base_plan;
+        bad_plan.requests = zero_task.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut wrong_stop = candidate_requests.clone();
+        wrong_stop[0].stop = 0x9000;
+        bad_plan = base_plan;
+        bad_plan.requests = wrong_stop.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut wrong_generation = candidate_requests.clone();
+        wrong_generation[0].dispatch_generation = 0x501;
+        bad_plan = base_plan;
+        bad_plan.requests = wrong_generation.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut cross_cpu = candidate_requests.clone();
+        cross_cpu[0].cpu = requests[0].cpu;
+        bad_plan = base_plan;
+        bad_plan.requests = cross_cpu.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut cross_task = candidate_requests.clone();
+        cross_task[0].task = requests[0].task;
+        bad_plan = base_plan;
+        bad_plan.requests = cross_task.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut cross_round = candidate_requests.clone();
+        cross_round[0].kernel_round = requests[0].cpu;
+        bad_plan = base_plan;
+        bad_plan.requests = cross_round.as_ptr() as usize as u64;
+        reject(&requests, &bad_plan);
+        let mut primary_round_alias = requests;
+        primary_round_alias[0].kernel_task = 0x7777;
+        let mut candidate_round_alias = candidate_requests.clone();
+        candidate_round_alias[0].kernel_round = 0x7777;
+        bad_plan = base_plan;
+        bad_plan.requests = candidate_round_alias.as_ptr() as usize as u64;
+        reject(&primary_round_alias, &bad_plan);
+        let mut primary_round = requests;
+        primary_round[0].kernel_round = candidate_requests[1].cpu;
+        reject(&primary_round, &base_plan);
+
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        assert_ne!(generation, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b11);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn ready_lease_followup_runs_on_peer_and_skips_primary_service() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(lanes as usize);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let candidate_requests: Vec<_> = (0..lanes)
+            .map(|slot| {
+                let mut request = candidate.request(slot, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+                request.lane = 99;
+                request.lane_count = 1;
+                request.cache_lane = 77;
+                request.pinned_cpu = 66;
+                request.budget = 123;
+                request
+            })
+            .collect();
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 2];
+        let mut run_counts = [0u32; 2];
+        let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+        requests[1].pinned_cpu = 1;
+        requests[1].dispatch_generation = 0x900;
+        requests[1].stop = stop_handle;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        timings[0].host_thread_id = 0x2222;
+
+        // SAFETY: the lease handle lives through end and is dropped below.
+        let leases = crate::leases::fk_leases_new();
+        let routes = [crate::leases::Route {
+            allowed: 2,
+            slot: 0,
+            rank: 0,
+        }];
+        let generation =
+            unsafe { crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2) };
+        assert_ne!(generation, 0);
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            1,
+            2,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            leases as usize as u64,
+            0,
+            generation,
+        );
+        let pool = new_pool(lanes);
+        let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(split, 0);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 1);
+        assert_eq!(run_counts, [0, 1]);
+        let record = runs[1];
+        assert_eq!(record.size, BORROWED_RUN_SIZE as u32);
+        assert_eq!(record.lane, 1);
+        assert_eq!(record.slot, 0);
+        assert_eq!(record.kind, FK_CPU_FOLLOWUP_READY_LEASE);
+        assert_eq!(record.ticket, 0);
+        assert_eq!(record.host_thread_id, timings[1].host_thread_id);
+        assert_ne!(record.host_thread_id, 0);
+        assert_ne!(record.host_thread_id, timings[0].host_thread_id);
+        assert!(record.elapsed_ns > 0);
+        assert_eq!(candidate_results[0].pc, 0x1001);
+        assert_eq!(candidate_results[0].task, candidate_requests[0].task);
+        assert_eq!(candidate_results[0].lane, 1);
+        assert_eq!(candidate_results[0].pinned_cpu, 1);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0b10);
+        let observed = candidate.context.observed.lock().unwrap().clone();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].lane, 1);
+        assert_eq!(observed[0].cache_lane, 1);
+        assert_eq!(observed[0].lane_count, lanes);
+        assert_eq!(observed[0].pinned_cpu, 1);
+        assert_eq!(observed[0].stop, stop_handle);
+        assert_eq!(observed[0].flags, 0);
+        assert_eq!(observed[0].kind, CPU_SLICE_KIND_AARCH64_COOPERATIVE);
+        assert_eq!(observed[0].budget, 123);
+        assert_eq!(observed[0].task, candidate_requests[0].task);
+        assert_eq!(observed[0].cpu, candidate_requests[0].cpu);
+        assert_eq!(candidate_requests[0].lane, 99);
+        assert_eq!(candidate_requests[0].flags, CPU_SLICE_FLAG_NATIVE_SERVICES);
+        assert_eq!(
+            unsafe { crate::leases::fk_leases_end(&*leases, generation) },
+            1
+        );
+
+        // Primary service/result deferral blocks READY_LEASE followups.
+        primary
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        candidate.context.entered.store(0, Ordering::SeqCst);
+        candidate.context.observed.lock().unwrap().clear();
+        let generation2 =
+            unsafe { crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2) };
+        assert_ne!(generation2, 0);
+        let plan2 = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            1,
+            2,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            leases as usize as u64,
+            0,
+            generation2,
+        );
+        let mut results2 = [SliceResult::default(); 2];
+        let mut timings2 = [FkCpuLaneTimingV1::default(); 2];
+        let split2 = begin_split(pool, &requests, &mut results2, &mut timings2, &plan2);
+        assert_ne!(split2, 0);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split2) }, 1);
+        assert_eq!(run_counts, [0, 0]);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0);
+        assert_ne!(stop.load(Ordering::Acquire) & 1, 0);
+        assert_eq!(
+            unsafe { crate::leases::fk_leases_end(&*leases, generation2) },
+            0
+        );
+        unsafe {
+            crate::leases::fk_leases_drop(leases);
+            fk_cpu_pool_drop_v1(pool);
+        }
+    }
+
+    #[test]
+    fn local_futex_followups_use_physical_lane_and_resume_flag() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(lanes as usize);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let candidate_requests: Vec<_> = (0..lanes)
+            .map(|slot| {
+                let mut request = candidate.request(slot, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+                request.lane = 99;
+                request.lane_count = 1;
+                request.cache_lane = 77;
+                request.pinned_cpu = 66;
+                request.budget = 321;
+                request
+            })
+            .collect();
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+        let mut run_counts = [0u32; 2];
+        let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+        requests[1].pinned_cpu = 1;
+        requests[1].dispatch_generation = 0x900;
+        requests[1].stop = stop_handle;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        timings[0].host_thread_id = 0x3333;
+        let tickets = [0x111u64, 0x222u64];
+        let routes = [
+            FakeLaneRoute {
+                ticket: 0x111,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x222,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+        ];
+        let table = crate::futex::Table::default();
+        assert_eq!(
+            unsafe {
+                crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), routes.len(), 2)
+            },
+            1
+        );
+        primary.context.gate_lane.store(1, Ordering::Relaxed);
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results,
+            8,
+            16,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            &table as *const crate::futex::Table as usize as u64,
+            tickets.as_ptr() as usize as u64,
+            0,
+        );
+        let pool = new_pool(lanes);
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        table.lanes.get().unwrap().publish(0x111);
+        table.lanes.get().unwrap().publish(0x222);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(run_counts, [0, 2]);
+        let first = runs[8];
+        let second = runs[9];
+        assert_eq!(first.size, BORROWED_RUN_SIZE as u32);
+        assert_eq!(first.lane, 1);
+        assert_eq!(first.slot, 0);
+        assert_eq!(first.kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+        assert_eq!(first.ticket, 0x111);
+        assert_eq!(first.host_thread_id, timings[1].host_thread_id);
+        assert_ne!(first.host_thread_id, 0);
+        assert!(first.elapsed_ns > 0);
+        assert_eq!(second.slot, 1);
+        assert_eq!(second.ticket, 0x222);
+        assert_eq!(second.host_thread_id, first.host_thread_id);
+        for slot in 0..2 {
+            assert_eq!(candidate_results[slot].pc, 0x1001);
+            assert_eq!(candidate_results[slot].task, candidate_requests[slot].task);
+            assert_eq!(candidate_results[slot].lane, 1);
+            assert_eq!(candidate_results[slot].pinned_cpu, 1);
+        }
+        let observed = candidate.context.observed.lock().unwrap().clone();
+        assert_eq!(observed.len(), 2);
+        for record in &observed {
+            assert_eq!(record.lane, 1);
+            assert_eq!(record.cache_lane, 1);
+            assert_eq!(record.lane_count, lanes);
+            assert_eq!(record.pinned_cpu, 1);
+            assert_eq!(record.stop, stop_handle);
+            assert_eq!(record.flags, CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME);
+            assert_eq!(record.kind, CPU_SLICE_KIND_AARCH64_COOPERATIVE);
+        }
+        assert_eq!(observed[0].budget, 321);
+        assert_eq!(observed[0].cpu, candidate_requests[0].cpu);
+        assert_eq!(candidate_requests[0].lane, 99);
+        assert_eq!(candidate_requests[0].flags, CPU_SLICE_FLAG_NATIVE_SERVICES);
+        crate::lanes::fk_lanes_end(&table);
+
+        // Unlike READY_LEASE, a primary service result does not suppress
+        // LOCAL_FUTEX continuation on the same worker.
+        primary
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        candidate.context.entered.store(0, Ordering::SeqCst);
+        candidate.context.observed.lock().unwrap().clear();
+        let table2 = crate::futex::Table::default();
+        let routes2 = [FakeLaneRoute {
+            ticket: 0x333,
+            allowed: 2,
+            preferred: 1,
+            rank: 0,
+        }];
+        assert_eq!(
+            unsafe { crate::lanes::fk_lanes_begin(&table2, routes2.as_ptr().cast(), 1, 2) },
+            1
+        );
+        let tickets2 = [0x333u64];
+        let mut runs2 = [FkCpuBorrowedRunV1::default(); 16];
+        let mut run_counts2 = [0u32; 2];
+        let mut candidate_results2 = [SliceResult::default(); 2];
+        let plan2 = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results2,
+            8,
+            16,
+            &mut runs2,
+            &mut run_counts2,
+            lanes,
+            stop_handle,
+            &table2 as *const crate::futex::Table as usize as u64,
+            tickets2.as_ptr() as usize as u64,
+            0,
+        );
+        let mut results2 = [SliceResult::default(); 2];
+        let mut timings2 = [FkCpuLaneTimingV1::default(); 2];
+        primary.context.gate_open.store(false, Ordering::Release);
+        let generation2 = begin_split(pool, &requests, &mut results2, &mut timings2, &plan2);
+        assert_ne!(generation2, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation2) }, 1);
+        table2.lanes.get().unwrap().publish(0x333);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation2) }, 1);
+        assert_eq!(run_counts2[1], 1);
+        assert_eq!(runs2[8].ticket, 0x333);
+        assert_eq!(runs2[8].kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+        assert_eq!(candidate_results2[0].pc, 0x1001);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0b10);
+        candidate.context.exit_override.store(-1, Ordering::Relaxed);
+        primary.context.exit_override.store(-1, Ordering::Relaxed);
+        crate::lanes::fk_lanes_end(&table2);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn global_ready_service_and_local_urgent_suppress_peer_claims() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(lanes as usize);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let candidate_requests: Vec<_> = (0..lanes)
+            .map(|slot| {
+                let mut request = candidate.request(slot, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+                request
+            })
+            .collect();
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        for request in &mut requests {
+            request.pinned_cpu = request.lane;
+            request.dispatch_generation = 0x900;
+            request.stop = stop_handle;
+        }
+        let pool = new_pool(lanes);
+        primary.context.gate_lane.store(1, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+
+        // A service result on lane 0 blocks lane 1's ready-lease claim.
+        primary
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        let leases = crate::leases::fk_leases_new();
+        let routes = [crate::leases::Route {
+            allowed: 2,
+            slot: 0,
+            rank: 0,
+        }];
+        let lease_generation =
+            unsafe { crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2) };
+        assert_ne!(lease_generation, 0);
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 2];
+        let mut run_counts = [0u32; 2];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            1,
+            2,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            leases as usize as u64,
+            0,
+            lease_generation,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(run_counts, [0, 0]);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0);
+        assert_ne!(stop.load(Ordering::Acquire) & 1, 0);
+        assert_eq!(
+            unsafe { crate::leases::fk_leases_end(&*leases, lease_generation) },
+            0
+        );
+        unsafe { crate::leases::fk_leases_drop(leases) };
+
+        // An urgent primary result on lane 0 blocks lane 1's local claims.
+        stop.store(0, Ordering::Release);
+        primary.context.exit_override.store(-1, Ordering::Relaxed);
+        primary.context.stop_requested.store(2, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        let table = crate::futex::Table::default();
+        let routes = [
+            FakeLaneRoute {
+                ticket: 0x411,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x422,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+        ];
+        assert_eq!(
+            unsafe {
+                crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), routes.len(), 2)
+            },
+            1
+        );
+        let tickets = [0x411u64, 0x422u64];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results,
+            8,
+            16,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            &table as *const crate::futex::Table as usize as u64,
+            tickets.as_ptr() as usize as u64,
+            0,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        table.lanes.get().unwrap().publish(0x411);
+        table.lanes.get().unwrap().publish(0x422);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(run_counts, [0, 0]);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0);
+        assert_ne!(stop.load(Ordering::Acquire) & 2, 0);
+        crate::lanes::fk_lanes_end(&table);
+        primary.context.stop_requested.store(0, Ordering::Relaxed);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn ready_candidate_claims_live_task_and_rejects_stale_or_terminal() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(1);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let primary_task = TestTask::new(1);
+        let ready_task = TestTask::new(0);
+        let mut candidate_request = candidate.request(0, 1);
+        candidate_request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+        candidate_request.task = 0x200;
+        candidate_request.dispatch_generation = 0x900;
+        candidate_request.stop = stop_handle;
+        candidate_request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+        candidate_request.kernel_task = ready_task.handle();
+        let mut candidate_requests = [candidate_request];
+        let mut candidate_results = [SliceResult::default(); 1];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 2];
+        let mut run_counts = [0u32; 2];
+        let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+        requests[1].pinned_cpu = 1;
+        requests[1].dispatch_generation = 0x900;
+        requests[1].stop = stop_handle;
+        requests[1].kernel_task = primary_task.handle();
+        let pool = new_pool(lanes);
+        let leases = crate::leases::fk_leases_new();
+        let routes = [crate::leases::Route {
+            allowed: 2,
+            slot: 0,
+            rank: 0,
+        }];
+        let generation =
+            unsafe { crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2) };
+        assert_ne!(generation, 0);
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            1,
+            2,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            leases as usize as u64,
+            0,
+            generation,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(split, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 1);
+        assert_eq!(run_counts, [0, 1]);
+        assert_eq!(ready_task.status(), 1);
+        assert_eq!(primary_task.status(), 1);
+        assert_eq!(candidate_results[0].pc, 0x1001);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0b10);
+        assert_eq!(runs[1].slot, 0);
+        assert!(runs[1].elapsed_ns > 0);
+        assert_eq!(
+            unsafe { crate::leases::fk_leases_end(&*leases, generation) },
+            1
+        );
+
+        for status in [2, 4] {
+            candidate.context.entered.store(0, Ordering::SeqCst);
+            candidate.context.observed.lock().unwrap().clear();
+            let stale_task = TestTask::new(status);
+            candidate_requests[0].kernel_task = stale_task.handle();
+            candidate_results = [SliceResult::default(); 1];
+            runs = [FkCpuBorrowedRunV1::default(); 2];
+            run_counts = [0u32; 2];
+            let generation = unsafe {
+                crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2)
+            };
+            assert_ne!(generation, 0);
+            let plan = followup_plan!(
+                FK_CPU_FOLLOWUP_READY_LEASE,
+                &candidate_requests,
+                &mut candidate_results,
+                1,
+                2,
+                &mut runs,
+                &mut run_counts,
+                lanes,
+                stop_handle,
+                leases as usize as u64,
+                0,
+                generation,
+            );
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+            assert_ne!(split, 0);
+            assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
+            assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 0);
+            assert_eq!(stale_task.status(), status);
+            assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0);
+            assert_eq!(run_counts, [0, 1]);
+            assert_eq!(runs[1].elapsed_ns, 0);
+            assert_eq!(candidate_results[0].exit, CPU_SLICE_EXIT_FAILURE);
+            assert_eq!(
+                unsafe { crate::leases::fk_leases_end(&*leases, generation) },
+                1
+            );
+        }
+        unsafe {
+            crate::leases::fk_leases_drop(leases);
+            fk_cpu_pool_drop_v1(pool);
+        }
+    }
+
+    #[test]
+    fn local_candidate_claims_waiting_task_and_rejects_ready_or_terminal() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(1);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let waiting_task = TestTask::new(2);
+        let mut candidate_request = candidate.request(0, 1);
+        candidate_request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+        candidate_request.task = 0x200;
+        candidate_request.dispatch_generation = 0x900;
+        candidate_request.stop = stop_handle;
+        candidate_request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+        candidate_request.kernel_task = waiting_task.handle();
+        let mut candidate_requests = [candidate_request];
+        let mut candidate_results = [SliceResult::default(); 1];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+        let mut run_counts = [0u32; 2];
+        let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+        requests[1].pinned_cpu = 1;
+        requests[1].dispatch_generation = 0x900;
+        requests[1].stop = stop_handle;
+        primary.context.gate_lane.store(1, Ordering::Relaxed);
+        let pool = new_pool(lanes);
+        let table = crate::futex::Table::default();
+        let routes = [FakeLaneRoute {
+            ticket: 0x511,
+            allowed: 2,
+            preferred: 1,
+            rank: 0,
+        }];
+        assert_eq!(
+            unsafe { crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), 1, 2) },
+            1
+        );
+        let tickets = [0x511u64];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results,
+            8,
+            16,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            &table as *const crate::futex::Table as usize as u64,
+            tickets.as_ptr() as usize as u64,
+            0,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(split, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
+        table.lanes.get().unwrap().publish(0x511);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 1);
+        assert_eq!(waiting_task.status(), 1);
+        assert_eq!(run_counts, [0, 1]);
+        assert_eq!(candidate_results[0].pc, 0x1001);
+        assert_eq!(runs[8].ticket, 0x511);
+        assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0b10);
+        crate::lanes::fk_lanes_end(&table);
+
+        for status in [0, 4] {
+            candidate.context.entered.store(0, Ordering::SeqCst);
+            candidate.context.observed.lock().unwrap().clear();
+            let stale_task = TestTask::new(status);
+            candidate_requests[0].kernel_task = stale_task.handle();
+            candidate_results = [SliceResult::default(); 1];
+            runs = [FkCpuBorrowedRunV1::default(); 16];
+            run_counts = [0u32; 2];
+            let table = crate::futex::Table::default();
+            let routes = [FakeLaneRoute {
+                ticket: 0x512,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            }];
+            assert_eq!(
+                unsafe { crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), 1, 2) },
+                1
+            );
+            let tickets = [0x512u64];
+            let plan = followup_plan!(
+                FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+                &candidate_requests,
+                &mut candidate_results,
+                8,
+                16,
+                &mut runs,
+                &mut run_counts,
+                lanes,
+                stop_handle,
+                &table as *const crate::futex::Table as usize as u64,
+                tickets.as_ptr() as usize as u64,
+                0,
+            );
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            primary.context.gate_open.store(false, Ordering::Release);
+            let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+            assert_ne!(split, 0);
+            assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
+            table.lanes.get().unwrap().publish(0x512);
+            primary.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 0);
+            assert_eq!(stale_task.status(), status);
+            assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0);
+            assert_eq!(run_counts, [0, 1]);
+            assert_eq!(runs[8].elapsed_ns, 0);
+            assert_eq!(candidate_results[0].exit, CPU_SLICE_EXIT_FAILURE);
+            crate::lanes::fk_lanes_end(&table);
+        }
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn many_candidate_validation_uses_reusable_scratch_and_detects_late_alias() {
+        let lanes = 2u32;
+        let candidate_count = 65536usize;
+        let mut candidate_requests = Vec::with_capacity(candidate_count);
+        for slot in 0..candidate_count {
+            candidate_requests.push(SliceRequest {
+                size: CPU_SLICE_REQUEST_SIZE as u32,
+                version: CPU_SLICE_ABI_VERSION,
+                kind: CPU_SLICE_KIND_AARCH64_COOPERATIVE,
+                flags: 0,
+                cpu: 0x1000_0000 + slot as u64,
+                stop: 0,
+                task: 0x2000_0000 + slot as u64,
+                dispatch_generation: 7,
+                address_space_generation: 11,
+                budget: 16,
+                lane: 0,
+                lane_count: lanes,
+                cache_lane: 0,
+                pinned_cpu: 0,
+                kernel_enter: 0,
+                kernel_task: 0,
+                kernel_futex: 0,
+                kernel_round: 0,
+            });
+        }
+        let mut candidate_results = vec![SliceResult::default(); candidate_count];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 2];
+        let mut run_counts = [0u32; 2];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            1,
+            2,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            0,
+            0x1000,
+            0,
+            7,
+        );
+        let pool = new_pool(lanes);
+        let requests = [SliceRequest::default(); 2];
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+
+        let original_cpu = candidate_requests[candidate_count - 1].cpu;
+        candidate_requests[candidate_count - 1].cpu = candidate_requests[0].cpu;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        assert_eq!(
+            begin_split(pool, &requests, &mut results, &mut timings, &plan),
+            0
+        );
+        assert_eq!(results[0].exit, CPU_SLICE_EXIT_FAILURE);
+        candidate_requests[candidate_count - 1].cpu = original_cpu;
+        candidate_requests[candidate_count - 1].task = candidate_requests[0].task;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        assert_eq!(
+            begin_split(pool, &requests, &mut results, &mut timings, &plan),
+            0
+        );
+        candidate_requests[candidate_count - 1].task = 0x2000_0000 + candidate_count as u64 - 1;
+        candidate_requests[candidate_count - 1].kernel_round = candidate_requests[0].cpu;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        assert_eq!(
+            begin_split(pool, &requests, &mut results, &mut timings, &plan),
+            0
+        );
+        candidate_requests[candidate_count - 1].kernel_round = 0;
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn followup_early_stops_and_failure_record_runs_and_surface_errors() {
+        let lanes = 2u32;
+        for mode_case in 0..3 {
+            let primary = TestSetup::new(lanes as usize);
+            let candidate = TestSetup::new(lanes as usize);
+            let stop = AtomicU32::new(0);
+            let stop_handle = &stop as *const AtomicU32 as usize as u64;
+            let candidate_requests: Vec<_> = (0..lanes)
+                .map(|slot| {
+                    let mut request = candidate.request(slot, lanes);
+                    request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                    request.task = 0x200 + slot as u64;
+                    request.dispatch_generation = 0x900;
+                    request.stop = stop_handle;
+                    request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+                    request
+                })
+                .collect();
+            let mut candidate_results = [SliceResult::default(); 2];
+            let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+            let mut run_counts = [0u32; 2];
+            let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+            requests[1].pinned_cpu = 1;
+            requests[1].dispatch_generation = 0x900;
+            requests[1].stop = stop_handle;
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let tickets = [0x311u64, 0x322u64];
+            let routes = [
+                FakeLaneRoute {
+                    ticket: 0x311,
+                    allowed: 2,
+                    preferred: 1,
+                    rank: 0,
+                },
+                FakeLaneRoute {
+                    ticket: 0x322,
+                    allowed: 2,
+                    preferred: 1,
+                    rank: 0,
+                },
+            ];
+            let table = crate::futex::Table::default();
+            assert_eq!(
+                unsafe {
+                    crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), routes.len(), 2)
+                },
+                1
+            );
+            primary.context.gate_lane.store(1, Ordering::Relaxed);
+            if mode_case == 0 {
+                candidate
+                    .context
+                    .deferred_interrupts
+                    .store(1, Ordering::Relaxed);
+            } else if mode_case == 1 {
+                candidate.context.stop_requested.store(2, Ordering::Relaxed);
+            } else {
+                candidate.context.reject_lane.store(1, Ordering::Relaxed);
+            }
+            let plan = followup_plan!(
+                FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+                &candidate_requests,
+                &mut candidate_results,
+                8,
+                16,
+                &mut runs,
+                &mut run_counts,
+                lanes,
+                stop_handle,
+                &table as *const crate::futex::Table as usize as u64,
+                tickets.as_ptr() as usize as u64,
+                0,
+            );
+            let pool = new_pool(lanes);
+            let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+            assert_ne!(generation, 0);
+            assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+            table.lanes.get().unwrap().publish(0x311);
+            table.lanes.get().unwrap().publish(0x322);
+            primary.context.gate_open.store(true, Ordering::Release);
+            let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
+            assert_eq!(run_counts, [0, 1], "case {mode_case}");
+            assert_eq!(runs[8].size, BORROWED_RUN_SIZE as u32);
+            assert_eq!(runs[8].slot, 0);
+            assert_eq!(runs[8].ticket, 0x311);
+            if mode_case == 2 {
+                assert_eq!(end, 0);
+                assert_eq!(candidate_results[0].exit, CPU_SLICE_EXIT_FAILURE);
+                // Pool is reusable after a failed closed round.
+                primary.context.gate_lane.store(-1, Ordering::Relaxed);
+                let mut next = [SliceRequest::default(), primary.request(1, lanes)];
+                next[1].pinned_cpu = 1;
+                let mut next_results = [SliceResult::default(); 2];
+                let mut next_timings = [FkCpuLaneTimingV1::default(); 2];
+                let next_gen = begin_split(
+                    pool,
+                    &next,
+                    &mut next_results,
+                    &mut next_timings,
+                    std::ptr::null(),
+                );
+                assert_ne!(next_gen, 0);
+                assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, next_gen) }, 1);
+                assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, next_gen) }, 1);
+            } else {
+                assert_eq!(end, 1);
+                assert_eq!(candidate_results[0].exit, CPU_SLICE_EXIT_BUDGET);
+                assert_eq!(candidate_results[1].exit, 0);
+            }
+            crate::lanes::fk_lanes_end(&table);
+            unsafe { fk_cpu_pool_drop_v1(pool) };
+        }
+    }
+}

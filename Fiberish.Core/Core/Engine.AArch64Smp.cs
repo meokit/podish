@@ -29,27 +29,11 @@ public partial class Engine
     internal ulong DirectFutexResumes { get; private set; }
     internal ulong ReadyLeaseDispatches { get; private set; }
     internal ulong LocalFutexDispatches { get; private set; }
+    internal void RecordReadyLeaseDispatch() => ReadyLeaseDispatches++;
+    internal void RecordLocalFutexDispatch() => LocalFutexDispatches++;
 
     internal bool NeedsOwnerService => _deferredGuestService != GuestService.None;
-    internal bool CanRunBorrowedSlice => NativeEntry.Address != 0 && IsAArch64 &&
-        _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
-        _taskFaultHandler != null && ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler);
-
-    internal void RunReadyLease(int budget, int lane, int laneCount, nint stop)
-    {
-        ReadyLeaseDispatches++;
-        RunParallelGuestRound((ulong)budget, false, lane, laneCount, false, stop, ParallelFaultMode.None);
-    }
-
-    internal void ResumeLocalFutex(int lane, int laneCount, nint stop)
-    {
-        // The old managed wait remains pending until the owner joins. The
-        // owner has checked policy for this CPU. Rust may handle another SVC
-        // immediately, while PendingSyscall keeps managed fallback deferred.
-        SetSyscallResult(0);
-        LocalFutexDispatches++;
-        RunParallelGuestRound(4096, false, lane, laneCount, false, stop, ParallelFaultMode.None, localResume: true);
-    }
+    internal bool CanRunBorrowedSlice => NativeEntry.Address != 0 && IsAArch64 && HasInstalledTaskHandlers;
 
     private static class NativeEntry
     {
@@ -60,37 +44,11 @@ public partial class Engine
             fk_vcpu_entry_v1((nuint)System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.KernelRound>());
     }
 
-    private int RunKernelSlice(FiberTask task, ulong budget, int cacheLane, int laneCount, nint stop)
-    {
-        var syscalls = task.Process.Syscalls;
-        var memory = syscalls.Mem;
-        var round = new AArch64Native.KernelRound
-        {
-            Owner = NativeFutex.Key.Of(FutexKey.Private(memory, 0, 0)).OwnerId,
-            UserLimit = UserAddressLimit
-        };
-        var result = AArch64Native.RunKernelSlice(State, budget, cacheLane, laneCount, stop, NativeEntry.Address,
-            task.NativeState, syscalls.Futex.NativeTable, ref round);
-        if (round.Identities == 0 && round.Futexes == 0) return result;
-
-        // A host fallback ends direct dispatch for this slice. A later
-        // managed syscall already recorded its own restart PC.
-        if (!_completedParallelSyscall) task.SyscallEip = round.LastPc - 4;
-        _completedParallelSyscall = true;
-        DirectIdentityCalls += round.Identities;
-        DirectFutexCalls += round.Futexes;
-        DirectFutexResumes += round.Resumed;
-        DirectFutexWakes += round.InlineWakes;
-        if (round.Ticket != 0 || round.Woken != 0)
-        {
-            StageFutex(memory, round.Address, round.Ticket, round.Mask, round.Created);
-            if (round.Ticket != 0) DirectFutexParks++;
-            else DirectFutexWakes += (uint)round.Woken;
-        }
-        return result;
-    }
-
 #endif
+    internal bool HasInstalledTaskHandlers =>
+        _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
+        _taskFaultHandler != null && ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler);
+
     private void StageFutex(VMAManager memory, ulong address, ulong ticket, uint mask, int created)
     {
         var key = FutexKey.Private(memory, address & LinuxConstants.PageMask64,
@@ -223,42 +181,82 @@ public partial class Engine
         prepared?.Discard();
     }
 
-    internal void RunParallelGuestRound(ulong instructions, bool stepping, int cacheLane, int laneCount,
-        bool mixedOwner, nint stop, ParallelFaultMode faultMode, bool localResume = false)
+#if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
+    internal bool BeginStructuredAArch64Slice(FiberTask task, bool stepping, bool mixedOwner,
+        ParallelFaultMode faultMode, bool localResume, ref NativeSliceRequest request,
+        ref AArch64Native.KernelRound round, ulong roundPointer)
     {
+        AssertNotDisposed();
         _deferredGuestService = GuestService.None;
         _deferGuestServices = true;
         _stepParallelGuest = stepping;
-#if FIBER_NATIVE_KERNEL
         CanStageFutex = !mixedOwner && !stepping;
-#endif
         _parallelFaultMode = stepping ? ParallelFaultMode.None : faultMode;
+        var kernel = CanStageFutex && _taskInterruptHandler != null &&
+            ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
+            Owner is FiberTask owner && ReferenceEquals(owner, task) && ReferenceEquals(task.CPU, this) &&
+            NativeEntry.Address != 0 && task.Process.Syscalls.CanEnterNativeKernel(task, localResume);
+        if (!kernel) return false;
+        var memory = task.Process.Syscalls.Mem;
+        round = new AArch64Native.KernelRound
+        {
+            Owner = NativeFutex.Key.Of(FutexKey.Private(memory, 0, 0)).OwnerId,
+            UserLimit = UserAddressLimit
+        };
+        request.KernelEnter = (ulong)NativeEntry.Address;
+        request.KernelTask = (ulong)task.NativeState.DangerousGetHandle();
+        request.KernelFutex = (ulong)task.Process.Syscalls.Futex.NativeTable.DangerousGetHandle();
+        request.KernelRound = roundPointer;
+        return true;
+    }
+
+    internal void EndStructuredAArch64Slice()
+    {
+        _parallelFaultMode = ParallelFaultMode.None;
+        _deferGuestServices = false;
+        CanStageFutex = false;
+        _stepParallelGuest = false;
+    }
+
+    internal void HarvestStructuredFault(uint access, ulong address)
+    {
+        var previous = _deferGuestServices;
+        _deferGuestServices = true;
+        try { TryDeferArmFault(address, (NativeFaultAccess)access); }
+        finally { _deferGuestServices = previous; }
+    }
+
+    internal void HarvestStructuredInterrupt(uint vector)
+    {
+        var previous = _deferGuestServices;
+        _deferGuestServices = true;
         try
         {
-            AssertNotDisposed();
-            int result;
-#if FIBER_NATIVE_KERNEL
-            if (CanStageFutex && _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
-                Owner is FiberTask task && ReferenceEquals(task.CPU, this) &&
-                NativeEntry.Address != 0 && task.Process.Syscalls.CanEnterNativeKernel(task, localResume))
-                result = RunKernelSlice(task, instructions, cacheLane, laneCount, stop);
-            else
-#endif
-                result = AArch64Native.RunCooperativeSlice(State, instructions, stepping ? 1 : 0, cacheLane, laneCount,
-                    mixedOwner ? 1 : 0, stop);
-            if (stepping ? result < 0 : result == 0)
-                throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
+            if (!TryCompleteParallelInterrupt(vector))
+                TryDeferGuestService(GuestService.Interrupt, vector);
         }
-        finally
+        finally { _deferGuestServices = previous; }
+    }
+
+    internal void ApplyKernelRound(FiberTask task, ref AArch64Native.KernelRound round)
+    {
+        if (round.Identities == 0 && round.Futexes == 0) return;
+        if (!_completedParallelSyscall) task.SyscallEip = round.LastPc - 4;
+        _completedParallelSyscall = true;
+        DirectIdentityCalls += round.Identities;
+        DirectFutexCalls += round.Futexes;
+        DirectFutexResumes += round.Resumed;
+        DirectFutexWakes += round.InlineWakes;
+        if (round.Ticket != 0 || round.Woken != 0)
         {
-            _parallelFaultMode = ParallelFaultMode.None;
-            _deferGuestServices = false;
-#if FIBER_NATIVE_KERNEL
-            CanStageFutex = false;
-#endif
+            var memory = task.Process.Syscalls.Mem;
+            StageFutex(memory, round.Address, round.Ticket, round.Mask, round.Created);
+            if (round.Ticket != 0) DirectFutexParks++;
+            else DirectFutexWakes += (uint)round.Woken;
         }
     }
 
+#endif
     // The scheduler owns all mutations of these fields until the pool joins.
     // The worker borrows only values, never an engine callback or managed reference.
     internal AArch64Native.BrowserKernel PrepareBrowserKernel(FiberTask task)

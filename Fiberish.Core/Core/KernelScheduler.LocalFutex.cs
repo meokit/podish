@@ -17,10 +17,6 @@ public partial class KernelScheduler
         private static extern unsafe int fk_lanes_begin(NativeFutex table, Route* routes, nuint count, uint cpus);
         [DllImport(NativeKernel.Library)]
         private static extern void fk_lanes_end(NativeFutex table);
-        [DllImport(NativeKernel.Library)]
-        private static extern unsafe uint fk_worker_dispatch(NativeFutex table, uint cpu, uint limit,
-            delegate* unmanaged<nuint, int, int> callback, nuint context);
-
 
         private NativeFutex? _table;
         private Route[] _routes = [];
@@ -83,20 +79,16 @@ public partial class KernelScheduler
             return true;
         }
 
+        internal bool HasPlan => _table != null && _count != 0;
+        internal int PlanCount => _count;
+        internal FiberTask PlanRoot(int slot) => _roots[slot]!;
+        internal ulong PlanTicket(int slot) => _routes[slot].Ticket;
+        internal System.Runtime.InteropServices.SafeHandle? SourceHandle => _table;
+
         public FiberTask Resolve(int slot, out ulong ticket)
         {
             ticket = _routes[slot].Ticket;
             return _roots[slot]!;
-        }
-
-        [UnmanagedCallersOnly]
-        private static int ExecuteNext(nuint context, int slot) =>
-            GuestSlice.FromContext(context).RunLocalSlot(slot) ? 1 : 0;
-
-        public unsafe void Dispatch(GuestSlice slice, int cpu)
-        {
-            if (_table == null) return;
-            fk_worker_dispatch(_table, (uint)cpu, GuestSlice.ResumeLimit, &ExecuteNext, slice.Context);
         }
 
         public void End()

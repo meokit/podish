@@ -46,6 +46,18 @@ impl LaneStatus {
             .is_ok()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn claim_waiting(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::WAITING,
+                Self::RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     pub(crate) fn park(&self) -> bool {
         self.0
             .compare_exchange(

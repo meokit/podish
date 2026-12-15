@@ -1,7 +1,7 @@
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
 using System.Runtime.InteropServices;
-using Fiberish.Memory;
 using Microsoft.Win32.SafeHandles;
+using Fiberish.Memory;
 
 namespace Fiberish.Core;
 
@@ -39,9 +39,6 @@ public partial class KernelScheduler
         [DllImport(NativeKernel.Library)]
         private static extern ulong fk_leases_begin(Handle handle, Route* routes, nuint count, ulong active);
         [DllImport(NativeKernel.Library)]
-        private static extern uint fk_leases_dispatch(Handle handle, ulong generation, uint cpu, uint limit,
-            delegate* unmanaged<nuint, int, int> execute, nuint context);
-        [DllImport(NativeKernel.Library)]
         private static extern int fk_leases_end(Handle handle, ulong generation);
 
         private static readonly bool Trace =
@@ -51,8 +48,31 @@ public partial class KernelScheduler
         private ulong _generation;
         private FiberTask?[] _roots = [];
         private int _count;
-        private volatile bool _service;
         public bool Active => _generation != 0;
+        internal int PlanCount => _count;
+        internal ulong Generation => _generation;
+        internal SafeHandle? SourceHandle => _handle;
+        internal FiberTask PlanRoot(int slot) => _roots[slot]!;
+        private readonly int[] _switchSamples = new int[64];
+        private long _switchEligible, _switchEmitted, _switchSkipped;
+
+        internal void RecordVcpuSwitch(ulong submission, int lane, int firstTid, int nextTid,
+            uint firstWork, uint nextWork)
+        {
+            if (!Trace || submission == 0 || lane < 0 || lane >= 64) return;
+            if (firstTid <= 0 || nextTid <= 0 || firstTid == nextTid || firstWork == 0 || nextWork == 0) return;
+            ++_switchEligible;
+            if (_switchSamples[lane] >= 2)
+            {
+                ++_switchSkipped;
+                return;
+            }
+            ++_switchSamples[lane];
+            ++_switchEmitted;
+            Console.Error.WriteLine(
+                $"[vcpu-switch] submission={submission} lane={lane} first_tid={firstTid} next_tid={nextTid} " +
+                $"first_work={firstWork} next_work={nextWork}");
+        }
 
         public void Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
@@ -99,7 +119,6 @@ public partial class KernelScheduler
                 if (++_count == limit) break;
             }
             if (_count == 0) return;
-            _service = false;
             _handle ??= new Handle();
             fixed (Route* ptr = routes)
                 _generation = fk_leases_begin(_handle, ptr, (nuint)_count, active);
@@ -108,20 +127,6 @@ public partial class KernelScheduler
 
         public FiberTask Claim(int slot) => _roots[slot]!;
 
-        [UnmanagedCallersOnly]
-        private static int Execute(nuint context, int slot) =>
-            GuestSlice.FromContext(context).RunLocalSlot(slot, ready: true) ? 1 : 0;
-
-        public void Dispatch(GuestSlice slice, FiberTask primary)
-        {
-            // Bound service latency and give an ordinary task the same
-            // quantum as the primary. Peers already running poll RoundStop.
-            if (primary.CPU.NeedsOwnerService || primary.CPU.StagedFutexWait != null ||
-                primary.CPU.StagedFutexWake.HasValue)
-                _service = true;
-            if (!_service)
-                fk_leases_dispatch(_handle!, _generation, (uint)primary.LastVirtualCpu, 1, &Execute, slice.Context);
-        }
 
         public void End(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
@@ -151,7 +156,11 @@ public partial class KernelScheduler
         {
             _handle?.Dispose();
             if (Trace)
+            {
                 Console.Error.WriteLine($"[ready-leases] rounds={_rounds} offered={_offered} claimed={_claimed}");
+                Console.Error.WriteLine(
+                    $"[vcpu-switch-summary] eligible={_switchEligible} emitted={_switchEmitted} skipped={_switchSkipped}");
+            }
         }
     }
 }

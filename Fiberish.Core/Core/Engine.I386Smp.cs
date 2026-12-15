@@ -19,6 +19,7 @@ public partial class Engine
     private bool _retryI386OnOwner;
     private uint? _parallelI386Interrupt;
     private List<(int Level, string Message)>? _parallelI386Logs;
+    private ulong _i386ClaimRequest = ulong.MaxValue;
 
     private bool HasPendingI386OwnerWindow =>
         _i386OwnerWindowPending && _i386OwnerReplayMemory == CurrentMmuIdentityInternal;
@@ -31,41 +32,39 @@ public partial class Engine
         if (!IsAArch64) GuestSmpNative.SetI386VirtualCpuTopology(State, lane, count);
     }
 
-    internal void RunParallelI386Round(ulong instructions, int lane, int laneCount, nint stop, bool exclusiveData)
+#if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
+    internal void BeginStructuredI386Slice()
     {
         AssertNotDisposed();
         _retryI386OnOwner = false;
         _parallelI386Interrupt = null;
+        _parallelI386Logs = null;
+        _i386ClaimRequest = ulong.MaxValue;
         _runningParallelI386 = true;
-        try
-        {
-            var started = exclusiveData
-                ? GuestSmpNative.RunI386CooperativeSliceExclusive(State, instructions, lane, laneCount, stop)
-                : GuestSmpNative.RunI386CooperativeSlice(State, instructions, lane, laneCount, stop);
-            if (started == 0)
-                _retryI386OnOwner = true;
-            else if (GuestSmpNative.I386OwnerRetryRequested(State) != 0)
-            {
-                _retryI386OnOwner = true;
-                if (HasI386OwnerMemoryWindow && GuestSmpNative.ParallelCross16OwnerReplay(State) != 0)
-                {
-                    var pc = InstructionPointer;
-                    var memory = CurrentMmuIdentityInternal;
-                    // The first two requests at the same saved EIP still each
-                    // get their precise owner retry. Only the next fair dispatch
-                    // gains a short serial slice to amortize repeated handoff.
-                    _i386OwnerWindowPending = _i386OwnerReplayPc == pc && _i386OwnerReplayMemory == memory;
-                    _i386OwnerReplayPc = _i386OwnerWindowPending ? ulong.MaxValue : pc;
-                    _i386OwnerReplayMemory = memory;
-                }
-            }
-        }
-        finally
-        {
-            _runningParallelI386 = false;
-        }
     }
 
+    internal void EndStructuredI386Slice()
+    {
+        _runningParallelI386 = false;
+    }
+
+    internal void ApplyStructuredI386Result(in NativeSliceResult result)
+    {
+        if ((result.Flags & 0x1u) != 0)
+            _retryI386OnOwner = true;
+        if ((result.Flags & 0x2u) != 0 && HasI386OwnerMemoryWindow)
+        {
+            var pc = InstructionPointer;
+            var memory = CurrentMmuIdentityInternal;
+            _i386OwnerWindowPending = _i386OwnerReplayPc == pc && _i386OwnerReplayMemory == memory;
+            _i386OwnerReplayPc = _i386OwnerWindowPending ? ulong.MaxValue : pc;
+            _i386OwnerReplayMemory = memory;
+        }
+        if (result.I386ClaimRequest != ulong.MaxValue)
+            _i386ClaimRequest = result.I386ClaimRequest;
+    }
+
+#endif
     internal ulong TakeI386OwnerWindow(ulong instructionLimit)
     {
         if (!_i386OwnerWindowPending) return 0;
@@ -124,7 +123,10 @@ public partial class Engine
         AssertNotDisposed();
         if (HasI386OwnerMemoryWindow)
         {
-            var request = GuestSmpNative.ParallelPrivateClaimRequest(State);
+            var request = _i386ClaimRequest != ulong.MaxValue
+                ? _i386ClaimRequest
+                : GuestSmpNative.ParallelPrivateClaimRequest(State);
+            _i386ClaimRequest = ulong.MaxValue;
             if (request != ulong.MaxValue)
             {
                 var eligible = request <= uint.MaxValue && memory.CanClaimI386PrivateBacking((uint)request);

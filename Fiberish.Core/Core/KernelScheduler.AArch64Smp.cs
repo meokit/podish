@@ -382,9 +382,12 @@ public partial class KernelScheduler
     private sealed class GuestVirtualCpus : IDisposable
     {
         private readonly KernelScheduler _scheduler;
-        private readonly ResidentVirtualCpu[] _workers;
+        private readonly NativeCpuPool _pool;
 #if FIBER_AARCH64_SMP && FIBER_GUEST_I386
         private int _mixedWorkerLimit;
+        private NativeRoundBuffers? _mixedBuffers;
+        private ulong _mixedGeneration;
+        private int _mixedCount;
 #endif
         public nint RoundStop { get; private set; }
         public GuestSlice[] Slices { get; }
@@ -397,21 +400,18 @@ public partial class KernelScheduler
             FitsHostCpuCount = count <= Environment.ProcessorCount;
             Slices = new GuestSlice[count];
             Staged = new (FiberTask, bool)[count];
-            _workers = new ResidentVirtualCpu[count - 1];
             for (var index = 0; index < count; ++index)
-                Slices[index] = new GuestSlice(this, index);
+            {
+#if FIBER_I386_SMP
+                Slices[index] = new GuestSlice(this);
+#else
+                Slices[index] = new GuestSlice();
+#endif
+            }
+            var spin = FitsHostCpuCount ? (OperatingSystem.IsMacOS() ? 8u : 4u) : 0u;
+            _pool = new NativeCpuPool(count, spin);
 
-            try
-            {
-                foreach (var slice in Slices) slice.BindContext();
-                for (var index = 1; index < count; ++index)
-                    _workers[index - 1] = new ResidentVirtualCpu(index, Slices[index], FitsHostCpuCount);
-            }
-            catch
-            {
-                Dispose();
-                throw;
-            }
+
         }
 
 #if FIBER_AARCH64_SMP
@@ -490,14 +490,418 @@ public partial class KernelScheduler
 
         private void RunWorkers(int count)
         {
-            for (var index = 1; index < count; ++index)
-                if (Slices[index].Task != null) _workers[index - 1].StartSlice();
-            if (count != 0) Slices[0].Execute();
-            for (var index = 1; index < count; ++index)
-                if (Slices[index].Task != null) _workers[index - 1].WaitForSlice();
+            var capacity = Slices.Length;
+            var submission = _pool.NextSubmission();
+            var plan = BuildFollowupPlan(capacity, submission);
+            var buffers = _pool.AcquireRound(plan);
+            var ownerThreadId = Environment.CurrentManagedThreadId;
+            var generationOpen = false;
+            var finished = false;
+            try
+            {
+                for (var index = 0; index < count; ++index)
+                {
+                    if (Slices[index].Task is not { } task) continue;
+                    PrepareRequest(buffers, index, capacity, submission, task, Slices[index], localResume: false,
+                        followup: false);
+                }
+                buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
+                var generation = _pool.Begin(buffers);
+                if (generation == 0)
+                    throw new InvalidOperationException("Native Rust CPU pool rejected the round.");
+                generationOpen = true;
+                var inlineResult = 1;
+                if (buffers.Requests[0].Cpu != 0)
+                    inlineResult = _pool.Inline(generation);
+                var endResult = _pool.End(generation);
+                generationOpen = false;
+                CompleteRequests(buffers, capacity, ownerThreadId, inlineResult, endResult);
+                HarvestFollowups(plan, buffers, capacity, ownerThreadId, submission);
+                finished = true;
+            }
+            finally
+            {
+                if (generationOpen)
+                {
+                    try { _pool.End(_pool.CurrentGeneration); }
+                    catch { /* preserve the original exception */ }
+                }
+                if (!finished) ResetRequestEnvironments(buffers, capacity);
+                _pool.ReleaseRound();
+            }
 #if FIBER_AARCH64_SMP
-            for (var index = 0; index < count; ++index)
+            for (var index = 0; index < capacity; ++index)
                 if (Slices[index].Task is { } task && task.CPU.IsAArch64) task.CPU.CommitStagedFaultPages();
+#endif
+        }
+
+        private NativeFollowupPlan? BuildFollowupPlan(int capacity, ulong submission)
+        {
+#if FIBER_AARCH64_SMP && FIBER_NATIVE_KERNEL
+            if (LocalWaits.HasPlan)
+            {
+                var candidates = LocalWaits.PlanCount;
+                if (candidates == 0) return null;
+                var plan = _pool.AcquireFollowupPlan(NativeCpuAbi.FollowupLocalFutex, capacity, candidates,
+                    GuestSlice.ResumeLimit, (ulong)RoundStop);
+                try
+                {
+                    plan.HoldSource(LocalWaits.SourceHandle);
+                    plan.Source = (ulong)LocalWaits.SourceHandle!.DangerousGetHandle();
+                    for (var slot = 0; slot < candidates; ++slot)
+                    {
+                        var task = LocalWaits.PlanRoot(slot);
+                        plan.Roots[slot] = task;
+                        plan.Tickets[slot] = LocalWaits.PlanTicket(slot);
+                        PrepareRequestCandidate(plan, slot, capacity, submission, task, localFutex: true);
+                    }
+                    return plan;
+                }
+                catch
+                {
+                    for (var slot = 0; slot < candidates; ++slot)
+                    {
+                        if (plan.Prepared[slot] && plan.Roots[slot] is FiberTask task && task.CPU.IsAArch64)
+                            task.CPU.EndStructuredAArch64Slice();
+                    }
+                    plan.ReleaseRoundData();
+                    throw;
+                }
+            }
+            if (Leases.Active)
+            {
+                var candidates = Leases.PlanCount;
+                if (candidates == 0) return null;
+                var plan = _pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, capacity, candidates, 1,
+                    (ulong)RoundStop);
+                plan.LeasesGeneration = Leases.Generation;
+                try
+                {
+                    plan.HoldSource(Leases.SourceHandle);
+                    plan.Source = (ulong)Leases.SourceHandle!.DangerousGetHandle();
+                    for (var slot = 0; slot < candidates; ++slot)
+                    {
+                        var task = Leases.PlanRoot(slot);
+                        plan.Roots[slot] = task;
+                        PrepareRequestCandidate(plan, slot, capacity, submission, task, localFutex: false);
+                    }
+                    return plan;
+                }
+                catch
+                {
+                    for (var slot = 0; slot < candidates; ++slot)
+                    {
+                        if (plan.Prepared[slot] && plan.Roots[slot] is FiberTask task && task.CPU.IsAArch64)
+                            task.CPU.EndStructuredAArch64Slice();
+                    }
+                    plan.ReleaseRoundData();
+                    throw;
+                }
+            }
+#endif
+            return null;
+        }
+
+        private void PrepareRequestCandidate(NativeFollowupPlan plan, int slot, int capacity, ulong submission,
+            FiberTask task, bool localFutex)
+        {
+            var request = new NativeSliceRequest
+            {
+                Size = NativeCpuAbi.RequestSize,
+                Version = NativeCpuAbi.Version,
+                Kind = NativeCpuAbi.KindAArch64Cooperative,
+                Flags = localFutex ? NativeCpuAbi.FlagLocalFutexResume : 0,
+                Cpu = (ulong)task.CPU.State,
+                Stop = (ulong)RoundStop,
+                Task = (ulong)task.NativeState.DangerousGetHandle(),
+                DispatchGeneration = submission,
+                AddressSpaceGeneration = task.Process.Mem.AddressSpaceIdentity,
+                Budget = localFutex ? 4096UL : (ulong)ParallelInstructionLimit,
+                Lane = 0,
+                LaneCount = (uint)capacity,
+                CacheLane = 0,
+                PinnedCpu = (uint)task.LastVirtualCpu
+            };
+            plan.Requests[slot] = request;
+            var previous = task.Status;
+            plan.PreviousStatus[slot] = previous;
+            plan.Prepared[slot] = true;
+            task.Status = FiberTaskStatus.Running;
+            try
+            {
+#if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
+                if (task.CPU.IsAArch64)
+                    plan.KernelUsed[slot] = task.CPU.BeginStructuredAArch64Slice(task, stepping: false,
+                        mixedOwner: false, Engine.ParallelFaultMode.None, localFutex, ref plan.Requests[slot],
+                        ref plan.KernelRound(slot), plan.KernelRoundPointer(slot));
+#endif
+            }
+            finally
+            {
+                task.Status = previous;
+            }
+        }
+
+        private void PrepareRequest(NativeRoundBuffers buffers, int lane, int capacity, ulong submission,
+            FiberTask task, GuestSlice slice, bool localResume, bool followup)
+        {
+            var request = new NativeSliceRequest
+            {
+                Size = NativeCpuAbi.RequestSize,
+                Version = NativeCpuAbi.Version,
+                Cpu = (ulong)task.CPU.State,
+                Stop = (ulong)RoundStop,
+                Task = (ulong)task.NativeState.DangerousGetHandle(),
+                DispatchGeneration = submission,
+                AddressSpaceGeneration = task.Process.Mem.AddressSpaceIdentity,
+                Budget = ParallelInstructionLimit,
+                Lane = (uint)lane,
+                LaneCount = (uint)capacity,
+                CacheLane = 0,
+                PinnedCpu = (uint)task.LastVirtualCpu
+            };
+            if (task.CPU.IsAArch64)
+            {
+#if FIBER_AARCH64_SMP
+                request.Kind = NativeCpuAbi.KindAArch64Cooperative;
+                request.Flags = (slice.Stepping ? NativeCpuAbi.FlagStepping : 0) |
+                                (slice.MixedOwner ? NativeCpuAbi.FlagMixedOwner : 0) |
+                                NativeCpuAbi.FlagNativeServices;
+                request.CacheLane = slice.CanonicalCacheLane ? 0u : (uint)lane;
+                buffers.Requests[lane] = request;
+#if FIBER_GUEST_AARCH64
+                task.CPU.BeginStructuredAArch64Slice(task, slice.Stepping, slice.MixedOwner,
+                    slice.FaultMode, localResume, ref buffers.Requests[lane],
+                    ref buffers.KernelRound(lane), buffers.KernelRoundPointer(lane));
+#endif
+#else
+                buffers.Requests[lane] = default;
+#endif
+            }
+            else
+            {
+#if FIBER_I386_SMP
+                request.Kind = NativeCpuAbi.KindI386Cooperative;
+                request.Flags = (slice.ExclusiveI386Data ? NativeCpuAbi.FlagExclusiveData : 0) |
+                                NativeCpuAbi.FlagNativeServices;
+                buffers.Requests[lane] = request;
+                task.CPU.BeginStructuredI386Slice();
+#else
+                buffers.Requests[lane] = default;
+#endif
+            }
+        }
+
+        private void ResetActiveEnvironments(NativeRoundBuffers buffers, int capacity)
+        {
+            for (var lane = 0; lane < capacity; ++lane)
+            {
+                if (buffers.Requests[lane].Cpu == 0 || Slices[lane].Task is not { } task) continue;
+                if (task.CPU.IsAArch64)
+                {
+#if FIBER_AARCH64_SMP
+                    task.CPU.EndStructuredAArch64Slice();
+#endif
+                }
+#if FIBER_I386_SMP
+                else task.CPU.EndStructuredI386Slice();
+#endif
+            }
+        }
+
+        private void ResetRequestEnvironments(NativeRoundBuffers buffers, int capacity)
+        {
+            ResetActiveEnvironments(buffers, capacity);
+            if (buffers.Followup is { } plan)
+            {
+                for (var slot = 0; slot < plan.CandidateCount; ++slot)
+                {
+                    if (!plan.Prepared[slot] || plan.Roots[slot] is not FiberTask task) continue;
+#if FIBER_AARCH64_SMP
+                    if (task.CPU.IsAArch64) task.CPU.EndStructuredAArch64Slice();
+#endif
+                }
+            }
+        }
+
+        private void CompleteRequests(NativeRoundBuffers buffers, int capacity, int ownerThreadId,
+            int inlineResult, int endResult)
+        {
+            var anyFailure = endResult != 1;
+            try
+            {
+                for (var lane = 0; lane < capacity; ++lane)
+                {
+                    var request = buffers.Requests[lane];
+                    if (request.Cpu == 0) continue;
+                    var slice = Slices[lane];
+                    if (slice.Task is not { } task) continue;
+                    var timing = buffers.Timings[lane];
+                    slice.HostThreadId = lane == 0
+                        ? ownerThreadId
+                        : unchecked((int)timing.HostThreadId);
+                    slice.ElapsedTicks = timing.ElapsedNs == 0
+                        ? 0
+                        : Math.Max(1, (long)(timing.ElapsedNs * (double)Stopwatch.Frequency / 1_000_000_000.0));
+                    var result = buffers.Results[lane];
+                    if (task.CPU.IsAArch64)
+                    {
+#if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
+                        if (request.KernelEnter != 0)
+                            task.CPU.ApplyKernelRound(task, ref buffers.KernelRound(lane));
+                        task.CPU.EndStructuredAArch64Slice();
+#endif
+                    }
+                    else
+                    {
+#if FIBER_I386_SMP
+                        task.CPU.ApplyStructuredI386Result(result);
+                        task.CPU.EndStructuredI386Slice();
+#endif
+                    }
+                    if (result.Size != NativeCpuAbi.ResultSize || result.Version != NativeCpuAbi.Version ||
+                        result.Exit == NativeCpuAbi.ExitFailure)
+                    {
+                        slice.Failure ??= ExceptionDispatchInfo.Capture(
+                            new InvalidOperationException("Native guest slice entry rejected the request."));
+                        anyFailure = true;
+                    }
+                    else if (lane == 0 && inlineResult != 1)
+                    {
+                        slice.Failure ??= ExceptionDispatchInfo.Capture(
+                            new InvalidOperationException("Native inline lane zero failed."));
+                        anyFailure = true;
+                    }
+                }
+                if (anyFailure)
+                {
+                    var surfaced = false;
+                    for (var lane = 0; lane < capacity; ++lane)
+                        if (buffers.Requests[lane].Cpu != 0 && Slices[lane].Failure != null)
+                        {
+                            surfaced = true;
+                            break;
+                        }
+                    if (!surfaced)
+                        for (var lane = 0; lane < capacity; ++lane)
+                            if (buffers.Requests[lane].Cpu != 0 && Slices[lane].Task != null)
+                            {
+                                Slices[lane].Failure = ExceptionDispatchInfo.Capture(
+                                    new InvalidOperationException("Native guest execution could not complete."));
+                                break;
+                            }
+                }
+            }
+            finally
+            {
+                ResetActiveEnvironments(buffers, capacity);
+            }
+        }
+
+        private static bool AcceptedResult(in NativeSliceResult result) =>
+            result.Size == NativeCpuAbi.ResultSize && result.Version == NativeCpuAbi.Version &&
+            result.Exit <= NativeCpuAbi.ExitStop;
+
+        private void HarvestFollowups(NativeFollowupPlan? plan, NativeRoundBuffers buffers, int capacity,
+            int ownerThreadId, ulong submission)
+        {
+            if (plan == null) return;
+#if FIBER_AARCH64_SMP
+            var failedSlots = new bool[plan.CandidateCount];
+            var claimedSlots = new bool[plan.CandidateCount];
+            try
+            {
+                for (var slot = 0; slot < plan.CandidateCount; ++slot)
+                {
+                    if (!plan.Prepared[slot] || plan.Roots[slot] is not FiberTask task) continue;
+                    var result = plan.Results[slot];
+                    if (task.CPU.IsAArch64)
+                    {
+#if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
+                        if (plan.KernelUsed[slot])
+                            task.CPU.ApplyKernelRound(task, ref plan.KernelRound(slot));
+                        if (AcceptedResult(result))
+                        {
+                            if (result.FaultVector != -1 || result.Exit == NativeCpuAbi.ExitFault)
+                                task.CPU.HarvestStructuredFault(result.FaultAccess, result.FaultAddress);
+                            if (result.InterruptVector >= 0)
+                                task.CPU.HarvestStructuredInterrupt((uint)result.InterruptVector);
+                        }
+                        task.CPU.EndStructuredAArch64Slice();
+#endif
+                    }
+                    if (!AcceptedResult(result))
+                        failedSlots[slot] = true;
+                }
+                for (var lane = 0; lane < capacity; ++lane)
+                {
+                    var slice = Slices[lane];
+                    if (slice.Task is not { } primary) continue;
+                    var primaryResult = buffers.Results[lane];
+                    var runCount = plan.RunCounts[lane];
+                    if (runCount > (uint)plan.MaxRuns) runCount = (uint)plan.MaxRuns;
+                    for (var index = 0; index < runCount; ++index)
+                    {
+                        var record = plan.Runs[lane * plan.MaxRuns + index];
+                        if (record.Slot >= (uint)plan.CandidateCount) continue;
+                        var slot = (int)record.Slot;
+                        claimedSlots[slot] = true;
+                        if (plan.Roots[slot] is not FiberTask resumed) continue;
+                        var acceptedFollowup = AcceptedResult(plan.Results[slot]);
+                        if (acceptedFollowup)
+                        {
+                            if (plan.Mode == NativeCpuAbi.FollowupReadyLease &&
+                                record.Kind == NativeCpuAbi.FollowupReadyLease)
+                                resumed.CPU.RecordReadyLeaseDispatch();
+                            else if (plan.Mode == NativeCpuAbi.FollowupLocalFutex &&
+                                     record.Kind == NativeCpuAbi.FollowupLocalFutex)
+                                resumed.CPU.RecordLocalFutexDispatch();
+                        }
+                        if (!plan.KernelUsed[slot] && !resumed.Exited &&
+                            resumed.Status != FiberTaskStatus.Terminated &&
+                            resumed.Status != FiberTaskStatus.Running)
+                            resumed.Status = FiberTaskStatus.Running;
+                        ulong ticket = 0;
+                        var readyPosition = -1;
+                        if (plan.Mode == NativeCpuAbi.FollowupLocalFutex)
+                            ticket = plan.Tickets[slot];
+                        else
+                            readyPosition = slot;
+                        var ticks = record.ElapsedNs == 0
+                            ? 0
+                            : Math.Max(1, (long)(record.ElapsedNs * (double)Stopwatch.Frequency / 1_000_000_000.0));
+#if FIBER_AARCH64_SMP
+                        try { slice.AddFollowupRun(resumed, ticket, ticks, readyPosition); }
+                        catch (Exception error)
+                        {
+                            slice.Failure ??= ExceptionDispatchInfo.Capture(error);
+                        }
+                        if (plan.Mode == NativeCpuAbi.FollowupReadyLease &&
+                            record.Kind == NativeCpuAbi.FollowupReadyLease &&
+                            AcceptedResult(primaryResult) && acceptedFollowup &&
+                            !ReferenceEquals(primary, resumed) && primary.TID != resumed.TID &&
+                            primary.TID > 0 && resumed.TID > 0)
+                        {
+                            Leases.RecordVcpuSwitch(submission, lane, primary.TID, resumed.TID,
+                                primaryResult.ConsumedWork, plan.Results[slot].ConsumedWork);
+                        }
+#endif
+                        if (failedSlots[slot])
+                            slice.Failure ??= ExceptionDispatchInfo.Capture(
+                                new InvalidOperationException("Native borrowed follow-up slice failed."));
+                    }
+                }
+            }
+            finally
+            {
+                for (var slot = 0; slot < plan.CandidateCount; ++slot)
+                {
+                    if (!plan.Prepared[slot] || plan.Roots[slot] is not FiberTask task) continue;
+#if FIBER_AARCH64_SMP
+                    if (task.CPU.IsAArch64) task.CPU.EndStructuredAArch64Slice();
+#endif
+                }
+            }
 #endif
         }
 
@@ -572,9 +976,14 @@ public partial class KernelScheduler
             using var execution = _scheduler.BeginGuestExecution();
             RoundStop = execution.Stop;
             var engine = owner.CPU;
+            var count = Slices.Length;
+            var submission = _pool.NextSubmission();
+            var buffers = _pool.AcquireRound(null);
+            var ownerThreadId = Environment.CurrentManagedThreadId;
+            var started = false;
             engine.SetMixedGuestQuiescence(() =>
             {
-                if (_mixedWorkerLimit == 0) return;
+                if (_mixedGeneration == 0) return;
                 owner.EndGuestCpuAccounting();
                 QuiesceMixedWorkers();
                 owner.BeginGuestCpuAccounting();
@@ -583,54 +992,124 @@ public partial class KernelScheduler
             {
                 for (var index = 1; index < workerLimit; ++index)
                 {
-                    if (Slices[index].Task == null) continue;
+                    if (Slices[index].Task is not { } worker) continue;
                     Slices[index].MixedOwner = true;
-                    _workers[index - 1].StartSlice();
-                    _mixedWorkerLimit = index + 1;
+                    PrepareRequest(buffers, index, count, submission, worker, Slices[index], localResume: false,
+                        followup: false);
                 }
+                _mixedBuffers = buffers;
+                _mixedCount = count;
+                buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
+                _mixedGeneration = _pool.Begin(buffers);
+                if (_mixedGeneration == 0)
+                {
+                    _mixedBuffers = null;
+                    ResetMixedEnvironments(buffers, count);
+                    throw new InvalidOperationException("Native Rust CPU pool rejected the mixed round.");
+                }
+                _mixedWorkerLimit = workerLimit;
+                started = true;
                 owner.RunPreparedGuestSlice(instructionLimit, stepping, QuiesceMixedWorkers);
             }
             finally
             {
-                QuiesceMixedWorkers();
+                if (started) QuiesceMixedWorkers();
+                else
+                {
+                    if (_mixedGeneration != 0)
+                    {
+                        try { _pool.End(_mixedGeneration); }
+                        catch { /* preserve the original exception */ }
+                        _mixedGeneration = 0;
+                    }
+                    ResetMixedEnvironments(buffers, count);
+                    _mixedBuffers = null;
+                    _pool.ReleaseRound();
+                }
                 engine.SetMixedGuestQuiescence(null);
+            }
+        }
+
+        private void ResetMixedEnvironments(NativeRoundBuffers buffers, int count)
+        {
+            for (var index = 1; index < count; ++index)
+            {
+                if (Slices[index].Task is not { } worker || buffers.Requests[index].Cpu == 0) continue;
+                worker.CPU.EndStructuredAArch64Slice();
             }
         }
 
         private void QuiesceMixedWorkers()
         {
-            var limit = _mixedWorkerLimit;
-            if (limit == 0) return;
+            if (_mixedGeneration == 0) return;
             AArch64Native.SetRoundStop(RoundStop, 1);
             _mixedWorkerLimit = 0;
-            for (var index = 1; index < limit; ++index)
-                if (Slices[index].Task != null) _workers[index - 1].WaitForSlice();
-            for (var index = 1; index < limit; ++index)
+            var buffers = _mixedBuffers;
+            var generation = _mixedGeneration;
+            _mixedGeneration = 0;
+            _mixedBuffers = null;
+            if (buffers == null) return;
+            var count = _mixedCount;
+            try
             {
-                var slice = Slices[index];
-                if (slice.Task is not { } worker) continue;
-                worker.CPU.CommitStagedFaultPages();
-                worker.LastGuestHostThreadId = slice.HostThreadId;
-                worker.AddCpuTime(FiberTask.ConvertStopwatchTicksToNanoseconds(slice.ElapsedTicks));
+                var endResult = _pool.End(generation);
+                for (var index = 1; index < count; ++index)
+                {
+                    var slice = Slices[index];
+                    if (slice.Task is not { } worker) continue;
+                    var request = buffers.Requests[index];
+                    if (request.Cpu == 0) continue;
+                    var timing = buffers.Timings[index];
+                    slice.HostThreadId = unchecked((int)timing.HostThreadId);
+                    slice.ElapsedTicks = timing.ElapsedNs == 0
+                        ? 0
+                        : Math.Max(1, (long)(timing.ElapsedNs * (double)Stopwatch.Frequency / 1_000_000_000.0));
+                    if (request.KernelEnter != 0)
+                        worker.CPU.ApplyKernelRound(worker, ref buffers.KernelRound(index));
+                    worker.CPU.EndStructuredAArch64Slice();
+                    var result = buffers.Results[index];
+                    if (result.Size != NativeCpuAbi.ResultSize ||
+                        result.Version != NativeCpuAbi.Version ||
+                        result.Exit == NativeCpuAbi.ExitFailure || endResult != 1)
+                        slice.Failure ??= ExceptionDispatchInfo.Capture(
+                            new InvalidOperationException("Native mixed peer slice failed."));
+                    worker.CPU.CommitStagedFaultPages();
+                    worker.LastGuestHostThreadId = slice.HostThreadId;
+                    worker.AddCpuTime(FiberTask.ConvertStopwatchTicksToNanoseconds(slice.ElapsedTicks));
+                }
+            }
+            finally
+            {
+                ResetMixedEnvironments(buffers, count);
+                _pool.ReleaseRound();
             }
         }
 #endif
 
         public void Dispose()
         {
-            foreach (var cpu in _workers) cpu?.Dispose();
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
+            if (_mixedGeneration != 0)
+            {
+                try { _pool.End(_mixedGeneration); }
+                finally { _mixedGeneration = 0; }
+            }
+            _mixedBuffers = null;
+#endif
+            _pool.Dispose();
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
             Leases.Dispose();
 #endif
-            foreach (var slice in Slices) slice.ReleaseContext();
         }
     }
 
 #endif
 #if PODISH_BROWSER_SYNC
     private sealed class GuestSlice(int lane)
+#elif FIBER_I386_SMP
+    private sealed class GuestSlice(GuestVirtualCpus cpus)
 #else
-    private sealed class GuestSlice(GuestVirtualCpus cpus, int lane)
+    private sealed class GuestSlice
 #endif
     {
         private VMAManager? _addressSpace;
@@ -670,60 +1149,22 @@ public partial class KernelScheduler
                 ref _i386MemoryStamps[peerLane]) != 0;
         }
 #endif
-#if !PODISH_BROWSER_SYNC
-        private GCHandle _context;
-        public nuint Context => (nuint)GCHandle.ToIntPtr(_context);
-        public static GuestSlice FromContext(nuint context) => (GuestSlice)GCHandle.FromIntPtr((nint)context).Target!;
-        public void BindContext() => _context = GCHandle.Alloc(this);
-        public void ReleaseContext()
-        {
-            if (_context.IsAllocated) _context.Free();
-        }
-#endif
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
-        // Each worker owns this buffer until join. Roots never escape the round.
         public const int ResumeLimit = 8;
         public readonly record struct Run(FiberTask Task, ulong Ticket, long Ticks, int ReadyPosition);
         private readonly Run[] _runs = new Run[ResumeLimit];
         private int _runCount;
-        private long _resumedTicks;
         public ReadOnlySpan<Run> Runs => _runs.AsSpan(0, _runCount);
-        public bool RunLocalSlot(int slot, bool ready = false)
+        internal void AddFollowupRun(FiberTask task, ulong ticket, long ticks, int readyPosition)
         {
-            try
-            {
-                ulong ticket = 0;
-                var resumed = ready ? cpus.Leases.Claim(slot) : cpus.LocalWaits.Resolve(slot, out ticket);
-                var start = Stopwatch.GetTimestamp();
-                try
-                {
-                    resumed.Status = FiberTaskStatus.Running;
-                    if (ready)
-                    {
-                        resumed.LastVirtualCpu = Task!.LastVirtualCpu;
-                        resumed.CPU.RunReadyLease(ParallelInstructionLimit, lane, cpus.Slices.Length, cpus.RoundStop);
-                    }
-                    else resumed.CPU.ResumeLocalFutex(lane, cpus.Slices.Length, cpus.RoundStop);
-                }
-                finally
-                {
-                    var elapsed = Stopwatch.GetTimestamp() - start;
-                    _runs[_runCount++] = new Run(resumed, ticket, elapsed, ready ? slot : -1);
-                    _resumedTicks += elapsed;
-                }
-                return !cpus.UrgentStop && !resumed.CPU.NeedsOwnerService;
-            }
-            catch (Exception error)
-            {
-                Failure = ExceptionDispatchInfo.Capture(error);
-                GuestSmpNative.RequestServiceStop(cpus.RoundStop);
-                return false;
-            }
+            if (_runCount == _runs.Length)
+                throw new InvalidOperationException("Too many borrowed follow-up runs for one lane.");
+            _runs[_runCount++] = new Run(task, ticket, ticks, readyPosition);
         }
 #endif
-        public int HostThreadId { get; private set; }
-        public long ElapsedTicks { get; private set; }
-        public ExceptionDispatchInfo? Failure { get; private set; }
+        public int HostThreadId { get; internal set; }
+        public long ElapsedTicks { get; internal set; }
+        public ExceptionDispatchInfo? Failure { get; internal set; }
 
         public void CaptureAddressSpace(FiberTask task)
         {
@@ -763,51 +1204,6 @@ public partial class KernelScheduler
             Task.CPU.SetBrowserService(result.Service, result.Kernel);
         }
 #else
-        public void Execute()
-        {
-            if (Task is not { } task) return;
-            HostThreadId = Environment.CurrentManagedThreadId;
-            var start = Stopwatch.GetTimestamp();
-            try
-            {
-#if FIBER_I386_SMP
-                if (!task.CPU.IsAArch64)
-                {
-                    task.CPU.RunParallelI386Round(ParallelInstructionLimit, task.LastVirtualCpu, cpus.Slices.Length, cpus.RoundStop, ExclusiveI386Data);
-                    return;
-                }
-#endif
-#if FIBER_AARCH64_SMP
-#if FIBER_GUEST_I386
-                var mixed = MixedOwner;
-#else
-                const bool mixed = false;
-#endif
-                var cacheLane = CanonicalCacheLane ? 0 : lane;
-                task.CPU.RunParallelGuestRound(ParallelInstructionLimit, Stepping, cacheLane, cpus.Slices.Length,
-                    mixed, cpus.RoundStop, FaultMode);
-#if FIBER_NATIVE_KERNEL
-                if (!cpus.UrgentStop)
-                {
-                    if (cpus.Leases.Active) cpus.Leases.Dispatch(this, task);
-                    else cpus.LocalWaits.Dispatch(this, task.LastVirtualCpu);
-                }
-#endif
-#endif
-            }
-            catch (Exception error)
-            {
-                Failure = ExceptionDispatchInfo.Capture(error);
-                GuestSmpNative.RequestServiceStop(cpus.RoundStop);
-            }
-            finally
-            {
-                ElapsedTicks = Stopwatch.GetTimestamp() - start;
-#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
-                ElapsedTicks -= _resumedTicks;
-#endif
-            }
-        }
 
 #endif
         public void Clear()
@@ -821,7 +1217,6 @@ public partial class KernelScheduler
             foreach (var run in Runs) run.Task.CPU.DiscardPreparedDemandZeroPage();
             Array.Clear(_runs, 0, _runCount);
             _runCount = 0;
-            _resumedTicks = 0;
 #endif
 #endif
             _addressSpace = null;
