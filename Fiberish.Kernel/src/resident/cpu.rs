@@ -392,6 +392,8 @@ mod native {
 
     const MAX_CONTINUATION_SLICES: u8 = 8;
     const CONTINUATION_HORIZON: Duration = Duration::from_millis(2);
+    const MODE3_DISALLOWED_FLAGS: u32 =
+        CPU_SLICE_FLAG_STEPPING | CPU_SLICE_FLAG_MIXED_OWNER | CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
     struct RoundState {
         requests: *const SliceRequest,
         results: *mut SliceResult,
@@ -1115,6 +1117,101 @@ mod native {
             || (stop_requested_bits(round.live_stop) & SERVICE_STOP) != 0
     }
 
+    fn full_lane_mask(lanes: u32) -> u64 {
+        if lanes >= 64 {
+            u64::MAX
+        } else if lanes == 0 {
+            0
+        } else {
+            (1u64 << lanes) - 1
+        }
+    }
+
+    fn round_stop_requested(pool: &CpuPool, run: &LaneRun) -> bool {
+        // SAFETY: owner reads its own round state while workers do not write it.
+        let round = unsafe { &*pool.round.get() };
+        let mask = SERVICE_STOP | URGENT_INGRESS;
+        if (stop_requested_bits(round.live_stop) & mask) != 0
+            || (stop_requested_bits(run.request.stop) & mask) != 0
+        {
+            return true;
+        }
+        if round.plan.is_none() && !round.requests.is_null() {
+            for lane in 0..round.count as usize {
+                if round.active_mask & (1u64 << lane) == 0 {
+                    continue;
+                }
+                // SAFETY: active primary slot within caller-lent requests array;
+                // inactive holes may carry an arbitrary non-handle stop value.
+                let request = unsafe { &*round.requests.add(lane) };
+                if (stop_requested_bits(request.stop) & mask) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn full_primary_pure_aarch64(round: &RoundState) -> bool {
+        if round.requests.is_null() || round.active_mask != full_lane_mask(round.count) {
+            return false;
+        }
+        for lane in 0..round.count as usize {
+            // SAFETY: active primary slot within caller-lent requests array.
+            let request = unsafe { &*round.requests.add(lane) };
+            if request.kind != CPU_SLICE_KIND_AARCH64_COOPERATIVE
+                || (request.flags & MODE3_DISALLOWED_FLAGS) != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn mode3_renewal_eligible(
+        pool: &CpuPool,
+        run: &LaneRun,
+        result: &SliceResult,
+        urgent: bool,
+        all_lanes_outstanding: bool,
+    ) -> bool {
+        // SAFETY: owner reads its own round state while workers do not write it.
+        let round = unsafe { &*pool.round.get() };
+        if pool.lanes < 2 || pool.inline_lane_zero || round.plan.is_some() {
+            return false;
+        }
+        if round.count != pool.lanes {
+            return false;
+        }
+        let full = full_lane_mask(round.count);
+        if round.active_mask != full || !all_lanes_outstanding {
+            return false;
+        }
+        if round.continuation_limit == 0
+            || round.draining.load(Ordering::Acquire)
+            || round.failed.load(Ordering::Acquire)
+            || round.urgent_stop.load(Ordering::Acquire)
+            || round.service_stop.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if urgent || result.consumed_work == 0 || run.kind != 0 {
+            return false;
+        }
+        if !full_primary_pure_aarch64(round) {
+            return false;
+        }
+        if run.request.kind != CPU_SLICE_KIND_AARCH64_COOPERATIVE
+            || (run.request.flags & MODE3_DISALLOWED_FLAGS) != 0
+        {
+            return false;
+        }
+        if round_stop_requested(pool, run) || round_urgent(pool) || round_service(pool) {
+            return false;
+        }
+        result_pure_budget(&run.request, result)
+    }
+
     fn stop_for_urgent(pool: &CpuPool) {
         // SAFETY: owner mutates only its own round state.
         let round = unsafe { &*pool.round.get() };
@@ -1238,7 +1335,7 @@ mod native {
             || round.failed.load(Ordering::Acquire)
             || round.urgent_stop.load(Ordering::Acquire)
             || round.service_stop.load(Ordering::Acquire)
-            || (stop_requested_bits(round.live_stop) & (URGENT_INGRESS | SERVICE_STOP)) != 0
+            || round_stop_requested(pool, run)
         {
             return false;
         }
@@ -1503,6 +1600,7 @@ mod native {
     unsafe fn process_completion(
         pool: &CpuPool,
         completion: crate::resident::pool::TrackedCompletion,
+        renewal_opt_in: bool,
     ) {
         let lane = completion.lane();
         if lane >= pool.lanes || lane >= MAX_LANES {
@@ -1510,15 +1608,20 @@ mod native {
             return;
         }
         let state_ptr = unsafe { lane_owner(pool, lane) };
-        let state = unsafe { &mut *state_ptr };
         let job_ptr = unsafe { std::ptr::addr_of!((*pool.lanes_job.get())[lane as usize]) };
         // Reject a stale, duplicate or foreign completion before touching a
         // newer submission on this lane. Only a completion whose ticket matches
         // the current owner ticket may retire that owner state.
-        if state.ticket != Some(completion.ticket()) {
+        // SAFETY: owner reads this lane ticket before mutating owner state.
+        if unsafe { (*state_ptr).ticket } != Some(completion.ticket()) {
             mark_round_failed(pool);
             return;
         }
+        // Capture the full-cohort condition just before retiring this ticket.
+        // Only mode 3 consults it, avoiding extra lane scans on ordinary modes.
+        let all_lanes_outstanding =
+            renewal_opt_in && started_lane_mask(pool) == full_lane_mask(pool.lanes);
+        let state = unsafe { &mut *state_ptr };
         state.ticket = None;
         state.job = None;
         if completion.phase() != CompletionPhase::Completed
@@ -1663,6 +1766,27 @@ mod native {
             }
             if candidate_started {
                 let _ = run_inline_if_inline(pool, lane);
+                return;
+            }
+            if renewal_opt_in
+                && mode3_renewal_eligible(pool, &run, result, urgent, all_lanes_outstanding)
+            {
+                // Mode 3 grants exactly one rolling resubmission of this
+                // primary target, bypassing legacy slice/work caps and the
+                // continuation horizon for this completion only.
+                prepare_continuation(&mut run);
+                match unsafe { submit_lane_job(pool, lane, run) } {
+                    Some(ticket) => {
+                        state.ticket = Some(ticket);
+                        state.job = Some(run);
+                        let _ = run_inline_if_inline(pool, lane);
+                        return;
+                    }
+                    None => mark_round_failed(pool),
+                }
+                unsafe {
+                    finalize_primary(pool, lane, state, &run, true);
+                }
                 return;
             }
             if continuation_allowed(pool, lane, &run, result) {
@@ -1943,7 +2067,12 @@ mod native {
         }
     }
 
-    unsafe fn advance_once(pool: &CpuPool, generation: u64, wait: bool) -> i32 {
+    unsafe fn advance_once(
+        pool: &CpuPool,
+        generation: u64,
+        wait: bool,
+        renewal_opt_in: bool,
+    ) -> i32 {
         unsafe { fail_missing_inline(pool) };
         if started_lane_mask(pool) == 0 {
             return unsafe { finish_round(pool, generation) };
@@ -1970,7 +2099,7 @@ mod native {
         }
         match completion {
             Some(completion) => {
-                unsafe { process_completion(pool, completion) };
+                unsafe { process_completion(pool, completion, renewal_opt_in) };
                 if started_lane_mask(pool) == 0 {
                     unsafe { finish_round(pool, generation) }
                 } else {
@@ -1997,7 +2126,7 @@ mod native {
         request_urgent_stop(pool);
         loop {
             while let Some(completion) = pool.pool.pool().take_any() {
-                unsafe { process_completion(pool, completion) };
+                unsafe { process_completion(pool, completion, false) };
             }
             if pool.inline_lane_zero {
                 let pending = unsafe { (*lane_owner(pool, 0)).ticket.is_some() };
@@ -2007,7 +2136,7 @@ mod native {
                         _ => {
                             mark_round_failed(pool);
                             if let Some(completion) = pool.pool.pool().take_any() {
-                                unsafe { process_completion(pool, completion) };
+                                unsafe { process_completion(pool, completion, false) };
                             } else {
                                 unsafe { fail_stuck_inline_lane(pool) };
                             }
@@ -2020,7 +2149,7 @@ mod native {
                 return unsafe { finish_round(pool, generation) };
             }
             match pool.pool.pool().wait_any() {
-                Some(completion) => unsafe { process_completion(pool, completion) },
+                Some(completion) => unsafe { process_completion(pool, completion, false) },
                 None => {
                     // wait_any returned None only after the pool left active
                     // states and reported no active tracked job, so no worker
@@ -2056,7 +2185,39 @@ mod native {
     ) {
         // SAFETY: test drives one consumed tracked completion on the owner.
         unsafe {
-            process_completion(pool, completion);
+            process_completion(pool, completion, false);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_process_completion_renewing(
+        pool: &CpuPool,
+        completion: crate::resident::pool::TrackedCompletion,
+    ) {
+        // SAFETY: test drives one consumed tracked completion on the owner
+        // with mode-3 renewal opted in.
+        unsafe {
+            process_completion(pool, completion, true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_expire_lane_deadline(pool: &CpuPool, lane: u32) {
+        if lane >= pool.lanes {
+            return;
+        }
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        // SAFETY: test calls this only after taking the lane's tracked
+        // completion, so its worker has finished and the lane descriptor is
+        // not in use until the owner processes the completion.
+        unsafe {
+            let state = lane_owner(pool, lane);
+            if let Some(job) = (*state).job.as_mut() {
+                job.deadline = Some(expired);
+            }
+            (*pool.lanes_job.get())[lane as usize].run.deadline = Some(expired);
         }
     }
 
@@ -2500,7 +2661,15 @@ mod native {
     /// take_any; inline lane zero runs at most one pending step). Mode 1 waits
     /// for one completion via the pool's level wait and handles inline lane
     /// zero. Mode 2 closes fresh admission, requests urgent stop, and drains
-    /// every started job without submitting follow-ups or continuations.
+    /// every started job without submitting follow-ups or continuations. Mode
+    /// 3 waits like mode 1 for one completion and, only for a full hosted SMP
+    /// pure AArch64 primary cohort with positive continuation permission and
+    /// no service/stop/plan/mixed/i386/stepping/fault activity, permits one
+    /// fresh tracked resubmission of that same primary target on the completing
+    /// lane beyond the legacy slice/work caps and 2ms continuation horizon.
+    /// Mode 3 returns 3 after such a resubmission and grants no extra budget
+    /// to later advance calls; when ineligible it falls back to mode 1's
+    /// bounded policy. Modes 4 and above are rejected with -1.
     ///
     /// # Safety
     /// `pool` must be a live pointer returned by `fk_cpu_pool_new_v1` and
@@ -2519,7 +2688,7 @@ mod native {
         generation: u64,
         mode: u32,
     ) -> i32 {
-        if pool.is_null() || generation == 0 || mode > 2 {
+        if pool.is_null() || generation == 0 || mode > 3 {
             return -1;
         }
         // SAFETY: caller lends the active pool for this owner call.
@@ -2540,9 +2709,10 @@ mod native {
         }
         unsafe {
             match mode {
-                0 => advance_once(pool, generation, false),
-                1 => advance_once(pool, generation, true),
+                0 => advance_once(pool, generation, false, false),
+                1 => advance_once(pool, generation, true, false),
                 2 => advance_drain(pool, generation),
+                3 => advance_once(pool, generation, true, true),
                 _ => -1,
             }
         }
@@ -2631,7 +2801,8 @@ mod tests {
     use super::native::{
         allocate_generation, fk_cpu_pool_advance_v1, fk_cpu_pool_begin_v1, fk_cpu_pool_begin_v2,
         fk_cpu_pool_drop_v1, fk_cpu_pool_end_v1, fk_cpu_pool_inline_v1, fk_cpu_pool_new_v1,
-        fk_cpu_pool_run_v1, test_process_completion, test_wait_completion, CpuPool,
+        fk_cpu_pool_run_v1, test_expire_lane_deadline, test_process_completion,
+        test_process_completion_renewing, test_wait_completion, CpuPool,
     };
     use super::*;
     use std::sync::atomic::{
@@ -6144,14 +6315,14 @@ mod tests {
             || setup.context.entered.load(Ordering::SeqCst) & 1 != 0,
             "newer round lane zero entered",
         );
-        for mode in [0u32, 1, 2] {
+        for mode in [0u32, 1, 2, 3] {
             assert_eq!(
                 unsafe { fk_cpu_pool_advance_v1(pool, first, mode) },
                 -1,
                 "stale mode {mode}"
             );
         }
-        for mode in [3u32, u32::MAX] {
+        for mode in [4u32, u32::MAX] {
             assert_eq!(
                 unsafe { fk_cpu_pool_advance_v1(pool, second, mode) },
                 -1,
@@ -6500,7 +6671,7 @@ mod tests {
             || setup2.context.entered.load(Ordering::SeqCst) & 1 != 0,
             "second pool lane zero entered",
         );
-        for mode in [0u32, 1, 2] {
+        for mode in [0u32, 1, 2, 3] {
             assert_eq!(
                 unsafe { fk_cpu_pool_advance_v1(pool2, first, mode) },
                 -1,
@@ -6515,6 +6686,639 @@ mod tests {
         assert_eq!(results2[0].exit, CPU_SLICE_EXIT_BUDGET);
         drop(guard1);
         drop(guard2);
+    }
+
+    fn prepare_mode3_requests(setup: &TestSetup, lanes: u32) -> [SliceRequest; 2] {
+        let mut requests = [setup.request(0, lanes), setup.request(1, lanes)];
+        for (lane, request) in requests.iter_mut().enumerate() {
+            request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+            request.pinned_cpu = lane as u32;
+        }
+        requests
+    }
+
+    #[test]
+    fn advance_mode3_rolls_full_hosted_primary_cohort_past_legacy_caps() {
+        let lanes = 2u32;
+        let setup = TestSetup::new(lanes as usize);
+        setup.context.gate_lane.store(1, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        setup.context.consumed_work.store(10, Ordering::Relaxed);
+        let requests = prepare_mode3_requests(&setup, lanes);
+        let pool = new_pool(lanes);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+        let generation = unsafe {
+            fk_cpu_pool_begin_v2(
+                pool,
+                requests.as_ptr(),
+                results.as_mut_ptr(),
+                timings.as_mut_ptr(),
+                lanes,
+                std::ptr::null(),
+                1,
+            )
+        };
+        guard.activate(generation);
+        assert_ne!(generation, 0);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+            "both primary lanes enter",
+        );
+
+        for roll in 0..12usize {
+            assert_eq!(guard.advance(3), 3, "mode3 roll {roll}");
+            let expected = roll + 2;
+            bounded_wait(
+                || {
+                    setup
+                        .context
+                        .observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 0)
+                        .count()
+                        == expected
+                },
+                "mode3 resubmitted primary enters",
+            );
+        }
+        let observed = setup.context.observed.lock().unwrap().clone();
+        let lane0: Vec<_> = observed.iter().filter(|record| record.lane == 0).collect();
+        let lane1: Vec<_> = observed.iter().filter(|record| record.lane == 1).collect();
+        assert_eq!(lane0.len(), 13);
+        assert_eq!(lane1.len(), 1);
+        assert!(lane0.iter().all(|record| {
+            record.task == 0x100
+                && record.kind == CPU_SLICE_KIND_AARCH64_COOPERATIVE
+                && record.flags == CPU_SLICE_FLAG_NATIVE_SERVICES
+                && record.pinned_cpu == 0
+                && record.budget == 32
+        }));
+
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance(2), 1);
+        assert_eq!(results[0].exit, CPU_SLICE_EXIT_BUDGET);
+        assert_eq!(results[1].exit, CPU_SLICE_EXIT_BUDGET);
+        assert_eq!(results[0].consumed_work, 13 * 10);
+        assert_eq!(results[1].consumed_work, 10);
+        assert_eq!(
+            setup
+                .context
+                .observed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.lane == 0)
+                .count(),
+            13
+        );
+        assert_eq!(guard.advance(0), -1);
+        drop(guard);
+    }
+
+    #[test]
+    fn advance_mode3_withdrawal_honors_legacy_cap() {
+        let lanes = 2u32;
+        let setup = TestSetup::new(lanes as usize);
+        setup.context.gate_lane.store(1, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        setup.context.consumed_work.store(10, Ordering::Relaxed);
+        let requests = prepare_mode3_requests(&setup, lanes);
+        let pool = new_pool(lanes);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+        let generation = unsafe {
+            fk_cpu_pool_begin_v2(
+                pool,
+                requests.as_ptr(),
+                results.as_mut_ptr(),
+                timings.as_mut_ptr(),
+                lanes,
+                std::ptr::null(),
+                1,
+            )
+        };
+        guard.activate(generation);
+        assert_ne!(generation, 0);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+            "both primary lanes enter",
+        );
+
+        for roll in 0..9usize {
+            assert_eq!(guard.advance(3), 3, "mode3 roll {roll}");
+            let expected = roll + 2;
+            bounded_wait(
+                || {
+                    setup
+                        .context
+                        .observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 0)
+                        .count()
+                        == expected
+                },
+                "mode3 resubmitted primary enters",
+            );
+        }
+        assert_eq!(guard.advance(1), 3, "mode1 leaves held peer active");
+        assert_eq!(
+            setup
+                .context
+                .observed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.lane == 0)
+                .count(),
+            10,
+            "withdrawn mode1 stops at the saturated legacy slice cap"
+        );
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance(2), 1);
+        assert_eq!(results[0].consumed_work, 10 * 10);
+        assert_eq!(results[1].consumed_work, 10);
+        drop(guard);
+    }
+
+    #[test]
+    fn advance_mode3_without_full_cohort_or_permission_is_bounded() {
+        let lanes = 2u32;
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            let requests = prepare_mode3_requests(&setup, lanes);
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::new(pool);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            assert_eq!(guard.advance(3), 3);
+            assert_eq!(guard.advance(3), 1);
+            let observed = setup.context.observed.lock().unwrap().clone();
+            assert_eq!(observed.iter().filter(|record| record.lane == 0).count(), 1);
+            assert_eq!(observed.iter().filter(|record| record.lane == 1).count(), 1);
+            assert_eq!(results[0].consumed_work, 10);
+            assert_eq!(results[1].consumed_work, 10);
+            drop(guard);
+        }
+
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.consumed_work.store(1, Ordering::Relaxed);
+            let mut requests = [setup.request(0, lanes), SliceRequest::default()];
+            requests[0].kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            requests[0].flags = 0;
+            requests[0].pinned_cpu = 0;
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::new(pool);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            let mut calls = 0usize;
+            let mut terminal = 0;
+            for _ in 0..12 {
+                let result = guard.advance(3);
+                calls += 1;
+                if result == 1 {
+                    terminal = 1;
+                    break;
+                }
+                assert_eq!(result, 3, "hole fallback pending");
+            }
+            assert_eq!(terminal, 1);
+            assert!(calls <= 9, "hole round exceeded legacy slice cap: {calls}");
+            let lane0_calls = setup
+                .context
+                .observed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.lane == 0)
+                .count();
+            assert_eq!(lane0_calls, calls);
+            assert_eq!(results[0].consumed_work as usize, calls);
+            assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn advance_mode3_rejects_service_urgent_and_live_stops() {
+        let lanes = 2u32;
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.gate_lane.store(1, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+            let requests = prepare_mode3_requests(&setup, lanes);
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "both primary lanes enter",
+            );
+            assert_eq!(guard.advance(3), 3);
+            assert_eq!(results[0].exit, CPU_SLICE_EXIT_SERVICE);
+            assert_eq!(
+                setup
+                    .context
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| record.lane == 0)
+                    .count(),
+                1,
+                "service result must not renew"
+            );
+            setup.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance(2), 1);
+            assert_eq!(results[0].consumed_work, 10);
+            drop(guard);
+        }
+
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.gate_lane.store(1, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            setup.context.stop_requested.store(2, Ordering::Relaxed);
+            let requests = prepare_mode3_requests(&setup, lanes);
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "both primary lanes enter",
+            );
+            assert_eq!(guard.advance(3), 3);
+            assert_eq!(results[0].exit, CPU_SLICE_EXIT_BUDGET);
+            assert_ne!(results[0].stop_requested & 2, 0);
+            assert_eq!(
+                setup
+                    .context
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| record.lane == 0)
+                    .count(),
+                1,
+                "urgent result must not renew"
+            );
+            setup.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance(2), 1);
+            assert_eq!(results[0].consumed_work, 10);
+            drop(guard);
+        }
+
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.gate_lane.store(1, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            let stop = AtomicU32::new(0);
+            let stop_handle = &stop as *const AtomicU32 as usize as u64;
+            let mut requests = prepare_mode3_requests(&setup, lanes);
+            for request in &mut requests {
+                request.stop = stop_handle;
+            }
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "both primary lanes enter",
+            );
+            stop.store(1, Ordering::Release);
+            assert_eq!(guard.advance(3), 3);
+            assert_eq!(
+                setup
+                    .context
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| record.lane == 0)
+                    .count(),
+                1,
+                "live primary stop must not renew"
+            );
+            setup.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance(2), 1);
+            assert_eq!(results[0].consumed_work, 10);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn advance_stop_checks_ignore_inactive_holes_and_mode2_skips_them() {
+        let lanes = 2u32;
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            let active_stop = AtomicU32::new(0);
+            let hole_stop = AtomicU32::new(2);
+            let active_handle = &active_stop as *const AtomicU32 as usize as u64;
+            let hole_handle = &hole_stop as *const AtomicU32 as usize as u64;
+            let mut requests = [setup.request(0, lanes), SliceRequest::default()];
+            requests[0].kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            requests[0].flags = 0;
+            requests[0].pinned_cpu = 0;
+            requests[0].stop = active_handle;
+            requests[1].stop = hole_handle;
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::new(pool);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            assert_eq!(guard.advance(1), 3);
+            bounded_wait(
+                || {
+                    setup
+                        .context
+                        .observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 0)
+                        .count()
+                        == 2
+                },
+                "active lane continues despite urgent bit in inactive hole",
+            );
+            assert_eq!(hole_stop.load(Ordering::Acquire), 2);
+            active_stop.store(2, Ordering::Release);
+            assert_eq!(guard.advance(1), 1);
+            assert_eq!(
+                setup
+                    .context
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| record.lane == 0)
+                    .count(),
+                2,
+                "active lane stop handle blocks ordinary continuation"
+            );
+            assert_eq!(results[0].consumed_work, 20);
+            assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
+            assert_eq!(hole_stop.load(Ordering::Acquire), 2);
+            drop(guard);
+        }
+
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.gate_lane.store(0, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            let active_stop = AtomicU32::new(0);
+            let hole_stop = AtomicU32::new(0);
+            let active_handle = &active_stop as *const AtomicU32 as usize as u64;
+            let hole_handle = &hole_stop as *const AtomicU32 as usize as u64;
+            let mut requests = [setup.request(0, lanes), SliceRequest::default()];
+            requests[0].kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            requests[0].flags = 0;
+            requests[0].pinned_cpu = 0;
+            requests[0].stop = active_handle;
+            requests[1].stop = hole_handle;
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) & 1 != 0,
+                "active lane enters before mode2",
+            );
+            let saw_stop = AtomicBool::new(false);
+            let result = thread::scope(|scope| {
+                let watcher = scope.spawn(|| {
+                    open_gate_on_urgent_stop(&active_stop, &setup.context.gate_open, &saw_stop)
+                });
+                let result = guard.advance(2);
+                let saw_stop = watcher.join().unwrap();
+                (result, saw_stop)
+            });
+            assert_eq!(result.0, 1);
+            assert!(result.1);
+            assert_ne!(active_stop.load(Ordering::Acquire) & 2, 0);
+            assert_eq!(hole_stop.load(Ordering::Acquire), 0);
+            assert_eq!(results[0].consumed_work, 10);
+            assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn advance_mode3_deadline_override_only_when_granted() {
+        let lanes = 2u32;
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.gate_lane.store(1, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.consumed_work.store(10, Ordering::Relaxed);
+            let requests = prepare_mode3_requests(&setup, lanes);
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "both primary lanes enter",
+            );
+            let pool_ref = unsafe { &*pool };
+            let completion = test_wait_completion(pool_ref).expect("lane zero completion");
+            assert_eq!(completion.lane(), 0);
+            test_expire_lane_deadline(pool_ref, 0);
+            test_process_completion_renewing(pool_ref, completion);
+            bounded_wait(
+                || {
+                    setup
+                        .context
+                        .observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 0)
+                        .count()
+                        == 2
+                },
+                "granted mode3 renewal enters despite expired deadline",
+            );
+            setup.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance(2), 1);
+            assert_eq!(results[0].consumed_work, 20);
+            assert_eq!(results[1].consumed_work, 10);
+            drop(guard);
+        }
+
+        {
+            let setup = TestSetup::new(lanes as usize);
+            setup.context.gate_lane.store(1, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.consumed_work.store(0, Ordering::Relaxed);
+            let requests = prepare_mode3_requests(&setup, lanes);
+            let pool = new_pool(lanes);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1000,
+                )
+            };
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "both primary lanes enter",
+            );
+            let pool_ref = unsafe { &*pool };
+            let completion = test_wait_completion(pool_ref).expect("lane zero completion");
+            assert_eq!(completion.lane(), 0);
+            test_expire_lane_deadline(pool_ref, 0);
+            test_process_completion_renewing(pool_ref, completion);
+            assert_eq!(
+                setup
+                    .context
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| record.lane == 0)
+                    .count(),
+                1,
+                "ineligible mode3 falls back to deadline-bounded mode1"
+            );
+            setup.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance(2), 1);
+            assert_eq!(results[0].consumed_work, 0);
+            drop(guard);
+        }
     }
 
     #[test]
