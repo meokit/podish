@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Memory;
@@ -7,6 +6,11 @@ namespace Fiberish.Syscalls;
 
 internal static class NativeMmSyscall
 {
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_mm_range(int kind, ulong addr, ulong len, uint flags, ulong taskSize,
+        out ulong start, out ulong end);
+
+#if FIBER_NATIVE_KERNEL
     internal enum WindowKind { Unmap, Protect, Mincore }
     internal enum Populate { None, OnFault, Lock, Read }
     [StructLayout(LayoutKind.Sequential)]
@@ -70,10 +74,6 @@ internal static class NativeMmSyscall
     internal static extern int fk_mm_brk_rejected(ulong value, ulong baseAddr, ulong taskSize);
 
     [DllImport(NativeKernel.Library)]
-    internal static extern int fk_mm_range(int kind, ulong addr, ulong len, uint flags, ulong taskSize,
-        out ulong start, out ulong end);
-
-    [DllImport(NativeKernel.Library)]
     internal static extern int fk_mm_mmap_plan(ulong addr, ulong len, int flags, ulong taskSize, out MmapPlan plan);
-}
 #endif
+}

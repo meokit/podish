@@ -218,24 +218,13 @@ pub extern "C" fn fk_vm_sync_plan(
     flags: u32,
     flush: &mut i32,
 ) -> i32 {
-    *flush = 0;
     let entries = index.entries.read().unwrap();
     let first = entries.partition_point(|v| v.end() <= start);
-    let mut cursor = start;
-    let mut hole = false;
-    for area in entries.range(first..).take_while(|v| v.start() < end) {
-        if flags & 2 != 0 && area.field(FLAGS) & LOCKED != 0 {
-            return -16;
-        }
-        hole |= area.start() > cursor;
-        cursor = cursor.max(area.end());
-    }
-    *flush = 1;
-    if hole || cursor < end {
-        -12
-    } else {
-        0
-    }
+    let areas = entries
+        .range(first..)
+        .take_while(|v| v.start() < end)
+        .map(|area| (area.start(), area.end(), area.field(FLAGS) as u32));
+    crate::mapped_io::sync_plan(areas, start, end, flags, flush)
 }
 
 /// Re-run after any asynchronous file read since the mapping or limit can change.
@@ -321,7 +310,7 @@ mod tests {
             -75
         );
         let mut flush = 0;
-        assert_eq!(fk_vm_sync_plan(&index, 0, 3 * PAGE, 0, &mut flush), -12);
+        assert_eq!(fk_vm_sync_plan(&index, 0, 3 * PAGE, 4, &mut flush), -12);
         assert_eq!(flush, 1);
         assert_eq!(fk_vm_sync_plan(&index, 0, 3 * PAGE, 2, &mut flush), -16);
         assert_eq!(flush, 0);

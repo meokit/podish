@@ -631,47 +631,12 @@ public partial class SyscallManager
     }
 
 #endif
-    private async ValueTask<int> SysMsync(Engine engine, ulong addr, ulong len, uint flags, uint a4, uint a5,
+    private ValueTask<int> SysMsync(Engine engine, ulong addr, ulong len, uint flags, uint a4, uint a5,
         uint a6)
     {
-#if !FIBER_NATIVE_KERNEL
-        const uint MS_INVALIDATE = 2;
-        const uint MS_ASYNC = 1, MS_SYNC = 4;
-#endif
-#if FIBER_NATIVE_KERNEL
-        var rangeResult = NativeMmSyscall.fk_mm_range(1, addr, len, flags, Mem.GetTaskSize(engine), out _, out var end);
-        if (rangeResult != 0) return rangeResult > 0 ? 0 : rangeResult;
-        var rc = NativeMmSyscall.fk_vm_sync_plan(Mem.MappingIndex, addr, end, flags, out var flush);
-        if (flush != 0) ProcessAddressSpaceSync.SyncSharedRange(Mem, engine, addr, len);
-        return rc;
-#else
-        if ((addr & LinuxConstants.PageOffsetMask) != 0 || (flags & ~7u) != 0 ||
-            (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC))
-            return -(int)Errno.EINVAL;
-        if (len == 0) return 0;
-        var taskSize = Mem.GetTaskSize(engine);
-        if (addr >= taskSize || len > taskSize) return -(int)Errno.ENOMEM;
-        var roundedLength = (len + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
-        if (roundedLength > taskSize - addr) return -(int)Errno.ENOMEM;
-        var end = addr + roundedLength;
-
-
-        var hasHole = !Mem.TryGetContiguousVmaWindow(addr, end, out var startIndex, out var endIndexExclusive);
-        if ((flags & MS_INVALIDATE) != 0 &&
-            Mem.TryGetVmaWindowForSyscall(addr, end, out var winStart, out var winEnd))
-        {
-            var vmas = Mem.VMAs;
-            for (var i = winStart; i < winEnd; i++)
-            {
-                if ((vmas[i].Flags & MapFlags.Locked) != 0)
-                    return -(int)Errno.EBUSY;
-            }
-        }
-        _ = startIndex;
-        _ = endIndexExclusive;
-        ProcessAddressSpaceSync.SyncSharedRange(Mem, engine, addr, len);
-        return hasHole ? -(int)Errno.ENOMEM : 0;
-#endif
+        var rc = NativeMmSyscall.fk_mm_range(1, addr, len, flags, Mem.GetTaskSize(engine), out _, out var end);
+        return rc != 0 ? ValueTask.FromResult(Math.Min(0, rc))
+            : ProcessAddressSpaceSync.SyncSharedRangeAsync(Mem, engine, addr, end, flags);
     }
 
     private async ValueTask<int> SysMincore(Engine engine, ulong a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)

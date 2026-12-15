@@ -6,13 +6,7 @@ use std::collections::HashMap;
 const ANON: u64 = 0x20;
 const GROW: u64 = 0x100;
 
-#[repr(C)]
-#[derive(Default)]
-pub struct FileRead {
-    pub offset: i64,
-    pub page_index: u32,
-    pub length: i32,
-}
+use crate::mapped_io::FileRead;
 fn coordinates(area: &Range, page: u64) -> Option<(u64, u32)> {
     if page < area.start() || page >= area.end() {
         return None;
@@ -34,56 +28,40 @@ pub extern "C" fn fk_area_file_read(
     addr: u64,
     size: u64,
     access: u32,
-    parallel: i32,
+    mode: i32,
     out: &mut FileRead,
 ) -> i32 {
-    let page = addr & !(PAGE - 1);
-    let Some((relative, page_index)) = coordinates(area, page) else {
-        return 0;
-    };
-    let perms = area.field(PERMS);
-    let flags = area.field(FLAGS);
-    let required = if access & 2 != 0 {
-        EXEC
-    } else if access & 1 != 0 {
-        WRITE
-    } else {
-        READ
-    };
-    if perms & required == 0 || flags & SHARED != 0 && perms & WRITE != 0 {
+    const PARALLEL: i32 = 1;
+    const SHARED_CACHE: i32 = 2;
+    let mut read = FileRead::default();
+    if crate::mapped_io::fk_mapped_read(
+        &area.mapped_area(),
+        addr,
+        size,
+        access,
+        (mode == SHARED_CACHE) as i32,
+        &mut read,
+    ) == 0
+    {
         return 0;
     }
-    let bytes = fk_area_file_bytes(area, size)
-        .saturating_sub(relative)
-        .min(PAGE);
-    let Some(offset) = area
-        .field(OFFSET)
-        .checked_add(relative)
-        .and_then(|v| i64::try_from(v).ok())
-    else {
-        return 0;
-    };
-    if bytes == 0 {
-        return 0;
-    }
-    if parallel != 0 {
+    if mode == PARALLEL {
+        let page = addr & !(PAGE - 1);
+        let flags = area.field(FLAGS);
+        let perms = area.field(PERMS);
         let synthetic =
             area.field(ZERO_START).max(page) < area.field(ZERO_END).min(page.saturating_add(PAGE));
         if flags & (SHARED | PRIVATE | ANON | GROW | LOCKED) != PRIVATE
             || area.field(LOCK_ON_FAULT) != 0
             || (perms != READ && perms != READ | EXEC)
-            || bytes != PAGE
+            || read.length as u64 != PAGE
             || synthetic
-            || offset as u64 != page_index as u64 * PAGE
+            || read.offset as u64 != read.page_index as u64 * PAGE
         {
             return 0;
         }
     }
-    *out = FileRead {
-        offset,
-        page_index,
-        length: bytes as i32,
-    };
+    *out = read;
     1
 }
 #[no_mangle]

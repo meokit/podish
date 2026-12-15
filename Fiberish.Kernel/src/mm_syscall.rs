@@ -272,65 +272,6 @@ pub extern "C" fn fk_mm_brk_rejected(new_brk: u64, base: u64, task_size: u64) ->
     (new_brk == 0 || new_brk < base || new_brk > task_size) as i32
 }
 
-/// `kind`: 0 madvise, 1 msync, 2 mlock, 3 munlock. Returns 1 for an empty range.
-#[no_mangle]
-pub unsafe extern "C" fn fk_mm_range(
-    kind: i32,
-    addr: u64,
-    len: u64,
-    flags: u32,
-    task_size: u64,
-    start: *mut u64,
-    end: *mut u64,
-) -> i32 {
-    if start.is_null() || end.is_null() {
-        return EINVAL;
-    }
-    if kind == 0 && (flags == 100 || flags == 101) {
-        return EINVAL;
-    }
-    if kind == 1 && (addr & 4095 != 0 || flags & !7 != 0 || flags & 5 == 5) {
-        return EINVAL;
-    }
-    if kind == 2 && flags & !1 != 0 {
-        return EINVAL;
-    }
-    if len == 0 {
-        return 1;
-    }
-    if kind == 0 && addr & 4095 != 0 {
-        return EINVAL;
-    }
-    if kind < 2 {
-        if addr >= task_size || len > task_size {
-            return ENOMEM;
-        }
-        let Some(aligned) = len.checked_add(4095).map(|n| n & PAGE_MASK) else {
-            return ENOMEM;
-        };
-        if aligned > task_size - addr {
-            return ENOMEM;
-        }
-        if kind == 0 && !matches!(flags, 0..=4 | 8..=21) {
-            return EINVAL;
-        }
-        *start = addr;
-        *end = addr + aligned;
-    } else {
-        if addr >= task_size || len > task_size - addr {
-            return ENOMEM;
-        }
-        let aligned_start = addr & PAGE_MASK;
-        let aligned_end = addr.wrapping_add(len).wrapping_add(4095) & PAGE_MASK;
-        if aligned_end <= aligned_start || aligned_end > task_size {
-            return ENOMEM;
-        }
-        *start = aligned_start;
-        *end = aligned_end;
-    }
-    0
-}
-
 #[repr(C)]
 pub struct RemapPlan {
     pub old_len: u64,
@@ -392,6 +333,7 @@ pub unsafe extern "C" fn fk_mm_remap_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapped_io::fk_mm_range;
     fn plan(addr: u64, len: u64, flags: i32, size: u64) -> (i32, MmapPlan) {
         let mut p = MmapPlan {
             addr: 0,

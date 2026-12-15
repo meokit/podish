@@ -28,6 +28,8 @@ internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
             fk_area_set_label(this, which, data, value?.Length ?? -1);
     }
 
+    internal enum FileReadMode { Owner, Parallel, SharedCache }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct FileRead
     {
@@ -48,7 +50,7 @@ internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
         long start, long length, out ulong guest, out ulong count);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_file_bytes(NativeRangeHandle area, ulong size);
     [DllImport(NativeKernel.Library)] internal static extern int fk_area_file_read(NativeRangeHandle area, ulong address,
-        ulong size, NativeFaultAccess access, int parallel, out FileRead read);
+        ulong size, NativeFaultAccess access, FileReadMode mode, out FileRead read);
     [DllImport(NativeKernel.Library)] internal static extern int fk_area_zero_candidate(NativeRangeHandle area, ulong page,
         int live, out uint index);
     [DllImport(NativeKernel.Library)] internal static extern int fk_area_copy(NativeRangeHandle area, NativeRangeHandle child, int fork);

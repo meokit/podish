@@ -37,7 +37,7 @@ public partial class VMAManager
             layer.GetType() != typeof(LayerInode) || layer.Type != InodeType.File ||
             !ReferenceEquals(layer.Mapping, mapping) || !HasStableLayerFileBacking(vma, layer) ||
             NativeRangeHandle.fk_area_file_read(vma.Range, address, vma.LogicalInode?.Size ?? 0,
-                execute ? NativeFaultAccess.Execute : NativeFaultAccess.Read, 1, out var read) == 0 ||
+                execute ? NativeFaultAccess.Execute : NativeFaultAccess.Read, NativeRangeHandle.FileReadMode.Parallel, out var read) == 0 ||
             HasPendingRemaps || IsTbWriteProtected(page) || PageMapping.TryGetBinding(page, out _))
             return false;
         var index = read.Index;

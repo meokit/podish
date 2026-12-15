@@ -39,6 +39,19 @@ const ZERO_START: usize = 10;
 const ZERO_END: usize = 11;
 const METADATA_COUNT: usize = 12;
 
+impl Range {
+    fn mapped_area(&self) -> crate::mapped_io::Area {
+        crate::mapped_io::Area {
+            start: self.start(),
+            end: self.end(),
+            pgoff: self.field(PGOFF),
+            offset: self.field(OFFSET),
+            flags: self.field(FLAGS) as u32,
+            perms: self.field(PERMS) as u32,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Range {
     start: AtomicU64,

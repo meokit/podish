@@ -122,14 +122,7 @@ pub extern "C" fn fk_vm_transfer_perms(dst: &Range, anon: i32, zero: i32, owners
     perms as u8
 }
 
-#[repr(C)]
-#[derive(Default)]
-pub struct Writeback {
-    start: u64,
-    end: u64,
-    first: u32,
-    last: u32,
-}
+use crate::mapped_io::Writeback;
 #[no_mangle]
 pub extern "C" fn fk_area_writeback(
     area: &Range,
@@ -137,27 +130,7 @@ pub extern "C" fn fk_area_writeback(
     end: u64,
     out: &mut Writeback,
 ) -> i32 {
-    let start = start.max(area.start());
-    let end = end.min(area.end());
-    if area.field(FLAGS) & SHARED == 0 || start >= end {
-        return 0;
-    }
-    let start = start & !(PAGE - 1);
-    let last = (end - 1) & !(PAGE - 1);
-    let (Some(first), Some(final_index), Some(end)) = (
-        page_index(area, start),
-        page_index(area, last),
-        last.checked_add(PAGE),
-    ) else {
-        return -1;
-    };
-    *out = Writeback {
-        start,
-        end,
-        first,
-        last: final_index,
-    };
-    1
+    crate::mapped_io::fk_mapped_writeback(&area.mapped_area(), start, end, out)
 }
 
 #[no_mangle]

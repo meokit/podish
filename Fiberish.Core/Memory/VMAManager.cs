@@ -3926,42 +3926,32 @@ public partial class VMAManager
     {
         read = default;
         var vma = FindVmArea(addr);
+        if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
+            ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode)
+            return false;
+
+        // Only direct software-cache SilkFS files can publish a shared
+        // writable page from bytes. Overlay writes still require copy-up.
+        var writable = inode is SilkInode { UsesAsyncPayload: true } && ReferenceEquals(vma.LogicalInode, inode);
+        var size = vma.LogicalInode?.Size ?? 0;
 #if FIBER_NATIVE_KERNEL
-        if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
-            ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
-            NativeRangeHandle.fk_area_file_read(vma.Range, addr, vma.LogicalInode?.Size ?? 0,
-                access, 0, out var plan) == 0 ||
-            IsPageResident(vma, addr & LinuxConstants.PageMask64) || inode.HasResidentMappingPage(plan.Index))
-            return false;
-        read = new FilePageRead(inode, mapping, plan.Index, plan.Offset, plan.Length, inode.MappingReadVersion, MappingGeneration);
+        var mode = writable ? NativeRangeHandle.FileReadMode.SharedCache : NativeRangeHandle.FileReadMode.Owner;
+        var admitted = NativeRangeHandle.fk_area_file_read(vma.Range, addr, size, access, mode, out var plan);
 #else
-        if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
-            ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
-            WantsWritableMappedFilePage(vma))
+        var admitted = fk_mapped_read(new FileArea(vma), addr, size, access, writable ? 1 : 0, out var plan);
+#endif
+        if (admitted == 0 || IsPageResident(vma, addr & LinuxConstants.PageMask64) ||
+            inode.HasResidentMappingPage(plan.Index))
             return false;
 
-        var required = (access & NativeFaultAccess.Execute) != 0 ? Protection.Exec :
-            (access & NativeFaultAccess.Write) != 0 ? Protection.Write : Protection.Read;
-        if ((vma.Perms & required) == 0 ||
-            IsPageResident(vma, addr & LinuxConstants.PageMask64))
-            return false;
-
-        var pageIndex = GetVmaPageIndex(vma, addr & LinuxConstants.PageMask64);
-        if (inode.HasResidentMappingPage(pageIndex))
-            return false;
-
-        var relativeOffset = vma.GetRelativeOffsetForPageIndex(pageIndex);
-        var bytesLeft = vma.GetFileBackingLength() - relativeOffset;
-        if (bytesLeft <= 0)
-            return false;
-
-        // Only the owner plans file reads. Allocate an identity lazily and
-        // compare the VMA's saved value, never the MM-wide sequence itself.
+#if FIBER_NATIVE_KERNEL
+        var generation = MappingGeneration;
+#else
         if (vma.FileReadGeneration == 0)
             vma.FileReadGeneration = checked(++_fileReadSequence);
-        read = new FilePageRead(inode, mapping, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
-            (int)Math.Min(LinuxConstants.PageSize, bytesLeft), inode.MappingReadVersion, vma.FileReadGeneration);
+        var generation = vma.FileReadGeneration;
 #endif
+        read = new FilePageRead(inode, mapping, plan.Index, plan.Offset, plan.Length, inode.MappingReadVersion, generation);
         return true;
     }
 
@@ -4363,30 +4353,18 @@ public partial class VMAManager
         }
     }
 
-    private static bool TryGetVmAreaOverlap(VmArea vma, ulong rangeStart, ulong rangeEnd, out ulong overlapStart,
-        out ulong overlapEnd)
-    {
-        overlapStart = Math.Max(vma.Start, rangeStart);
-        overlapEnd = Math.Min(vma.End, rangeEnd);
-        return overlapStart < overlapEnd;
-    }
-
     private static void CaptureDirtySharedFilePages(VmArea vma, Engine engine, ulong rangeStart, ulong rangeEnd)
     {
-        if (!TryGetSharedFileVmAreaState(vma, out _, out var inode, out var mapping))
+        if (!TryGetSharedFileVmAreaState(vma, out _, out var inode, out var mapping) ||
+            !WritebackRange(vma, rangeStart, rangeEnd, out var window))
             return;
-#if FIBER_NATIVE_KERNEL
-        if (!WritebackRange(vma, rangeStart, rangeEnd, out var window)) return;
-        var startPage = window.Start;
-        var endPageExclusive = window.End;
-#else
-        if (!TryGetVmAreaOverlap(vma, rangeStart, rangeEnd, out var captureStart, out var captureEnd))
-            return;
+        CaptureWindow(vma, engine, inode, mapping, window);
+    }
 
-        var startPage = captureStart & LinuxConstants.PageMask64;
-        var endPageExclusive = (captureEnd + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
-#endif
-        VisitNativeMappedPages(engine, startPage, endPageExclusive, (vma, mapping, inode),
+    private static void CaptureWindow(VmArea vma, Engine engine, MappingBackedInode inode,
+        AddressSpace mapping, WritebackWindow window)
+    {
+        VisitNativeMappedPages(engine, window.Start, window.End, (vma, mapping, inode),
             static (page, state) =>
             {
                 // CollectMappedPages captures the same dirty bit while walking
@@ -4473,27 +4451,10 @@ public partial class VMAManager
         if (!TryGetSharedFileVmAreaState(vma, out _, out var inode, out var mapping))
             return;
         if (engines.Count == 0) return;
-#if FIBER_NATIVE_KERNEL
         if (!WritebackRange(vma, rangeStart, rangeEnd, out var window)) return;
-        var (syncStart, syncEnd) = (window.Start, window.End);
-        var (startPageIndex, endPageIndex) = (window.First, window.Last);
-#else
-        if (!TryGetVmAreaOverlap(vma, rangeStart, rangeEnd, out var syncStart, out var syncEnd))
-            return;
-
-        var startPage = syncStart & LinuxConstants.PageMask64;
-        var endPage = (syncEnd + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
-        if (endPage < startPage) return;
-        var startPageIndex = vma.GetPageIndex(startPage);
-        var endPageIndex = endPage <= startPage
-            ? startPageIndex
-            : vma.GetPageIndex(endPage) - 1;
-
-#endif
         foreach (var engine in engines)
-            CaptureDirtySharedFilePages(vma, engine, syncStart, syncEnd);
-
-        _ = inode.SyncCachedPages(vma.File, mapping, new WritePagesRequest(startPageIndex, endPageIndex, mode));
+            CaptureWindow(vma, engine, inode, mapping, window);
+        _ = inode.SyncCachedPages(vma.File, mapping, new WritePagesRequest(window.First, window.Last, mode));
     }
 
 #if !FIBER_NATIVE_KERNEL

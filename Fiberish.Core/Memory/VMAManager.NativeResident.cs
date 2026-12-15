@@ -14,13 +14,6 @@ public partial class VMAManager
         public uint From, To;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct WritebackWindow
-    {
-        public ulong Start, End;
-        public uint First, Last;
-    }
-
     [Flags]
     private enum TransferAction : uint
     {
@@ -40,13 +33,6 @@ public partial class VMAManager
     [DllImport(NativeKernel.Library)]
     private static extern int fk_area_reclaim(NativeRangeHandle area, ulong page, int dirty, int privateSlot,
         int zeroSource, int matches, int recoverable, int backingDirty);
-
-    private static bool WritebackRange(VmArea area, ulong start, ulong end, out WritebackWindow window)
-    {
-        var rc = fk_area_writeback(area.Range, start, end, out window);
-        if (rc < 0) throw new OverflowException("File writeback exceeds the backing page index.");
-        return rc != 0;
-    }
 
     private unsafe void TransferPages(VmArea src, ulong start, VmArea dst, ulong target, ulong length, Engine engine)
     {

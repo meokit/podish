@@ -28,6 +28,7 @@ mod layer_cache;
 mod layer_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod leases;
+mod mapped_io;
 #[cfg(not(target_arch = "wasm32"))]
 mod mm_object;
 #[cfg(not(target_arch = "wasm32"))]

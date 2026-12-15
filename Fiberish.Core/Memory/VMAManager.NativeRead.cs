@@ -41,7 +41,7 @@ public partial class VMAManager
             task.CommonKernel.BrowserServices?.RecordStaleFault();
 #endif
         if (action != ReadDecision.Install) return action;
-        var installed = current.Inode.InstallReadMappingPage(current.PageIndex, data);
+        var installed = current.Inode.PublishReadMappingPage(current.Mapping.File, current.PageIndex, current.Offset, data);
 #if FIBER_NATIVE_KERNEL
         observed = MappingGeneration;
 #else

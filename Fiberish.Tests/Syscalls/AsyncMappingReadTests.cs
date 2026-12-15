@@ -16,6 +16,15 @@ public partial class FsFdReviewRegressionTests
         private readonly List<TaskCompletionSource<byte[]>> _pending = [];
         private readonly object _handle = new();
 
+        internal TaskCompletionSource<int>? Barrier;
+        internal int Flushes { get; private set; }
+
+        protected internal override ValueTask<int> FlushWritebackToDurableAsync(LinuxFile? file, FiberTask? task)
+        {
+            Flushes++;
+            return Barrier == null ? ValueTask.FromResult(0) : new ValueTask<int>(Barrier.Task);
+        }
+
         internal int Requests => _pending.Count;
         internal int OpenReleases { get; private set; }
         internal void Reply(int request, byte[] bytes) => _pending[request].SetResult(bytes);
@@ -68,6 +77,62 @@ public partial class FsFdReviewRegressionTests
         var file = new LinuxFile(dentry, FileFlags.O_RDWR, env.Sm.AnonMount);
         inode.Open(file);
         return (inode, file, env.Sm.AllocFD(file));
+    }
+
+    [Theory]
+    [InlineData(0, -(int)Errno.ENOMEM)]
+    [InlineData(-(int)Errno.EIO, -(int)Errno.EIO)]
+    public async Task MsyncWaitsForMappedPrefixAndReportsStorageFailureBeforeHole(int completion, int expected)
+    {
+        using var env = new TestEnv();
+        var (inode, original, fd) = OpenAsyncMappingHandle(env);
+        Assert.Equal(ColdAddress, (uint)await env.Call("SysMmap2", ColdAddress, GuestPageSize,
+            (uint)Protection.Read, (uint)(MapFlags.Shared | MapFlags.Fixed), (uint)fd));
+        Assert.Equal(0, await env.Call("SysClose", (uint)fd));
+        inode.Barrier = new();
+        Assert.Equal(0, await env.Call("SysMsync", ColdAddress, GuestPageSize, 1));
+        Assert.Equal(0, inode.Flushes);
+        var pending = env.Call("SysMsync", ColdAddress, GuestPageSize + 1, 4);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(1, inode.Flushes);
+        Assert.Equal(0, await env.Call("SysMunmap", ColdAddress, GuestPageSize));
+        Assert.False(original.IsClosed);
+        inode.Barrier.SetResult(completion);
+        Assert.Equal(expected, await pending);
+        Assert.True(original.IsClosed);
+        Assert.Equal(1, inode.OpenReleases);
+    }
+
+    [Fact]
+    public async Task RetiringMsyncReleasesAllMappedFilesIncludingUnsubmittedTail()
+    {
+        using var env = new TestEnv();
+        var (inode, original, fd) = OpenAsyncMappingHandle(env);
+        var (other, otherFile, otherFd) = OpenAsyncMappingHandle(env);
+        var second = ColdAddress + GuestPageSize;
+        foreach (var (address, descriptor) in new[] { (ColdAddress, fd), (second, otherFd) })
+        {
+            Assert.Equal(address, (uint)await env.Call("SysMmap2", address, GuestPageSize,
+                (uint)Protection.Read, (uint)(MapFlags.Shared | MapFlags.Fixed), (uint)descriptor));
+            Assert.Equal(0, await env.Call("SysClose", (uint)descriptor));
+        }
+        inode.Barrier = new();
+        var pending = env.Call("SysMsync", ColdAddress, 2 * GuestPageSize, 4);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(0, await env.Call("SysMunmap", ColdAddress, 2 * GuestPageSize));
+        Assert.False(original.IsClosed);
+        Assert.False(otherFile.IsClosed);
+        env.Task.BeginTaskRetirement();
+        Assert.True(original.IsClosed);
+        Assert.True(otherFile.IsClosed);
+        Assert.Equal(1, inode.OpenReleases);
+        Assert.Equal(1, other.OpenReleases);
+        // A driver can still deliver the first result after teardown.
+        inode.Barrier.SetResult(0);
+        Assert.Equal(-(int)Errno.EINTR, await pending);
+        Assert.Equal(0, other.Flushes);
+        Assert.Equal(1, inode.OpenReleases);
+        Assert.Equal(1, other.OpenReleases);
     }
 
     [Fact]

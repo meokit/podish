@@ -2817,7 +2817,7 @@ public abstract class MappingBackedInode : Inode
         }
     }
 
-    private InodePageRecord? TryCreateHostMappedMappingPage(LinuxFile? linuxFile, uint pageIndex, long fileOffset,
+    private protected InodePageRecord? TryCreateHostMappedMappingPage(LinuxFile? linuxFile, uint pageIndex, long fileOffset,
         bool writable)
     {
         if (!TryAcquireMappedPageHandle(linuxFile, pageIndex, fileOffset, writable, out var pageHandle) ||
@@ -2932,6 +2932,11 @@ public abstract class MappingBackedInode : Inode
     internal bool HasResidentMappingPage(uint pageIndex) =>
         Mapping is { } mapping && mapping.PeekPage(pageIndex) != IntPtr.Zero ||
         TryGetMappingPageRecord(pageIndex, out _);
+
+    // Publish only after the pager revalidates the mapping. Host-backed
+    // views must install the canonical window rather than the read buffer.
+    internal virtual bool PublishReadMappingPage(LinuxFile mappingFile, uint pageIndex, long offset,
+        ReadOnlySpan<byte> contents) => InstallReadMappingPage(pageIndex, contents);
 
     internal bool InstallReadMappingPage(uint pageIndex, ReadOnlySpan<byte> contents)
     {

@@ -382,14 +382,25 @@ internal static class ProcessAddressSpaceSync
         return mapped;
     }
 
-    internal static void SyncSharedRange(VMAManager vmaManager, Engine engine, ulong addr, ulong len,
-        Process? process = null)
+    internal static async ValueTask<int> SyncSharedRangeAsync(VMAManager manager, Engine engine, ulong start,
+        ulong end, uint flags)
     {
-        if (len == 0) return;
-        using var scope = EnterAddressSpaceScope(engine, process);
-        using var snapshot = RentEngineSnapshot();
-        FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
-        SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
+        var task = engine.Owner as FiberTask;
+        using var writes = new VMAManager.MappedWrites();
+        int rc;
+        using (EnterAddressSpaceScope(engine, null))
+        using (var snapshot = RentEngineSnapshot())
+        {
+            FillAddressSpaceEngineSnapshot(manager, snapshot.Engines, snapshot.SeenStates, engine);
+            rc = manager.CaptureMappedWrites(start, end, flags, snapshot.Engines, writes);
+        }
+        if (writes.Count == 0) return rc;
+
+        // A retired syscall may never resume its continuation. Release its
+        // mapping holds there as well as on success, error and exceptions.
+        using var registration = task == null ? null : BrowserSchedulerHostBridge.TrackHostIoRequest(task, writes);
+        var result = await writes.FlushAsync(task);
+        return result < 0 ? result : rc;
     }
 
     internal static void SyncMappedFile(VMAManager vmaManager, Engine engine, LinuxFile file, Process? process = null, bool captureOnly = false)
