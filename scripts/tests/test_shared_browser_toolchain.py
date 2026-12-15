@@ -64,12 +64,23 @@ class BrowserAbiTests(unittest.TestCase):
         for logical in audit.EXPECTED:
             self.file(logical).write_bytes(module("env" if logical == "dotnet.native" else "webcil"))
         (self.framework / "dotnet.js").write_text("startup")
+        (self.site / "podish-silk-db.wasm").write_bytes(module(None, 1, 274, 32768))
+        for script in ("db", "worker", "protocol"):
+            (self.site / f"podish-silk-{script}.mjs").write_text("test")
 
     def file(self, logical):
         return self.framework / (logical + ".abcdefghij.wasm")
 
     def test_qualified(self):
         self.assertEqual(audit.audit(self.site)["shared_count"], len(audit.EXPECTED))
+
+    def test_silk_db_owns_private_memory(self):
+        self.assertFalse(audit.audit(self.site)["silk_db"]["memory"]["shared"])
+        for owner, flags in (("env", 1), (None, 3)):
+            with self.subTest(owner=owner, flags=flags):
+                (self.site / "podish-silk-db.wasm").write_bytes(module(owner, flags))
+                with self.assertRaisesRegex(ValueError, "independent private"):
+                    audit.audit(self.site)
 
     def test_missing_and_unexpected(self):
         self.file("Podish.Core").unlink()

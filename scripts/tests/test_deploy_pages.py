@@ -26,6 +26,16 @@ class DeployPublishGuardTest(unittest.TestCase):
     def test_release_tree_is_accepted(self):
         MODULE.validate_publish_dir(self.publish)
 
+    def test_silk_db_release_check_and_worker_asset(self):
+        module = self.publish / "podish-silk-db.wasm"
+        module.write_bytes(b"\0asmRunTunnelPump")
+        with self.assertRaises(SystemExit):
+            MODULE.validate_publish_dir(self.publish)
+        sidecar = module.with_suffix(".wasm.br")
+        sidecar.write_bytes(b"compressed")
+        self.assertFalse(MODULE.should_skip_publish_path(module, Path(module.name)))
+        self.assertTrue(MODULE.should_skip_publish_path(sidecar, Path(sidecar.name)))
+
     def test_qualification_symbol_is_rejected(self):
         (self.publish / "_framework" / "leak.wasm").write_bytes(b"\0asmRunTunnelPump")
         with self.assertRaises(SystemExit) as stopped:

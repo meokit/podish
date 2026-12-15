@@ -7,7 +7,8 @@ import {defineConfig, globalIgnores} from 'eslint/config'
 export default defineConfig([
     globalIgnores(['dist']),
     {
-        files: ['public/podish-data-volume.mjs', 'public/podish-opfs-payload-worker.mjs'],
+        files: ['public/podish-data-volume.mjs', 'public/podish-opfs-payload-worker.mjs',
+            'public/podish-silk-worker.mjs', 'public/podish-silk-protocol.mjs'],
         extends: [js.configs.recommended],
         languageOptions: {
             ecmaVersion: 'latest',

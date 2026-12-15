@@ -3,6 +3,52 @@ namespace Fiberish.SilkFS.Tests;
 public class SilkMetadataSessionTests
 {
     [Fact]
+    public void QueuedBatchesRollBackAndDrainBeforeCloseEvenWithoutPolling()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"silkfs-queued-{Guid.NewGuid():N}");
+        try
+        {
+            var repo = new SilkRepository(SilkFsOptions.FromSource(root));
+            repo.Initialize();
+            using var session = repo.OpenMetadataSession();
+            var wakes = 0;
+            var caller = Environment.CurrentManagedThreadId;
+            int owner = 0;
+            void Wake()
+            {
+                owner = Environment.CurrentManagedThreadId;
+                Interlocked.Increment(ref wakes);
+            }
+
+            using var invalid = new SilkMetadataStore.SilkMetadataTransaction();
+            invalid.UpsertInode(2, SilkInodeKind.File, 0x1A4, 0, 0);
+            invalid.UpsertDentry(1, "missing"u8, 3);
+            using var rejected = session.TrySubmit(invalid, Wake);
+            Assert.NotNull(rejected);
+            Assert.False(session.InodeExists(2)); // synchronous FIFO barrier
+            Assert.Equal(-5, rejected.Poll());
+
+            using var valid = new SilkMetadataStore.SilkMetadataTransaction();
+            valid.UpsertInode(3, SilkInodeKind.File, 0x1A4, 0, 0);
+            valid.UpsertDentry(1, "saved"u8, 3);
+            using var saved = session.TrySubmit(valid, Wake);
+            Assert.NotNull(saved);
+            session.Dispose();
+            Assert.Equal(2, Volatile.Read(ref wakes));
+            Assert.NotEqual(caller, owner);
+            saved.Dispose(); // waiter gone after commit
+            using var reopened = repo.OpenMetadataSession();
+            Assert.Equal(3, reopened.LookupDentry(1, "saved"u8));
+            Assert.Null(reopened.LookupDentry(1, "missing"u8));
+            Assert.False(reopened.InodeExists(2));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public void Transaction_RollsBackOnCallbackOrConstraintFailureAndCopiesInputBytes()
     {
         var root = Path.Combine(Path.GetTempPath(), $"silkfs-transaction-{Guid.NewGuid():N}");

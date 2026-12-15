@@ -6,7 +6,7 @@ namespace Fiberish.SilkFS;
 
 // See Fiberish.Kernel/src/silk_db/wire.rs. Responses own their bytes and
 // outlive the call, even if another request closes the session.
-internal sealed unsafe class NativeSilkSession : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed unsafe partial class NativeSilkSession : SafeHandleZeroOrMinusOneIsInvalid
 {
     private const string Library = "fiberish_netstack";
 
@@ -16,6 +16,7 @@ internal sealed unsafe class NativeSilkSession : SafeHandleZeroOrMinusOneIsInval
         Lookup, ListDentries, Children, HasDentries, GetInline, GetXAttr, ListXAttrs, HasWhiteout, IsOpaque
     }
 
+#if !PODISH_BROWSER_SYNC
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct Output
     {
@@ -80,4 +81,50 @@ internal sealed unsafe class NativeSilkSession : SafeHandleZeroOrMinusOneIsInval
     [DllImport(Library)] private static extern int fk_silk_db_call(NativeSilkSession session, Request op,
         long arg, byte* data, nuint length, out Output output);
     [DllImport(Library)] private static extern void fk_silk_db_release(byte* data, nuint length);
+
+    internal Ticket? TrySubmit(ReadOnlySpan<byte> data, Action wake)
+    {
+        var callback = GCHandle.Alloc(wake);
+        try
+        {
+            fixed (byte* ptr = data)
+            {
+                var ticket = fk_silk_db_submit(this, ptr, (nuint)data.Length, &OnCompleted, GCHandle.ToIntPtr(callback));
+                if (ticket == 0) return null;
+                // The executor owns the callback even if the waiter exits.
+                callback = default;
+                return new Ticket(ticket);
+            }
+        }
+        finally
+        {
+            if (callback.IsAllocated) callback.Free();
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static void OnCompleted(nint context)
+    {
+        var callback = GCHandle.FromIntPtr(context);
+        try { ((Action)callback.Target!)(); }
+        catch (Exception) { /* A retired scheduler cannot receive another wake. */ }
+        finally { callback.Free(); }
+    }
+
+    internal sealed class Ticket : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        internal Ticket(nint value) : base(true) => SetHandle(value);
+        internal int Poll() => fk_silk_db_poll(this);
+        protected override bool ReleaseHandle()
+        {
+            fk_silk_db_cancel(handle);
+            return true;
+        }
+    }
+
+    [DllImport(Library)] private static extern nint fk_silk_db_submit(NativeSilkSession session, byte* data,
+        nuint length, delegate* unmanaged[Cdecl]<nint, void> complete, nint context);
+    [DllImport(Library)] private static extern int fk_silk_db_poll(Ticket ticket);
+    [DllImport(Library)] private static extern void fk_silk_db_cancel(nint ticket);
+#endif
 }

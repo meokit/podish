@@ -78,6 +78,13 @@ public sealed class SilkMetadataStore
             using var result = session.Call(Request.Apply, data: _buffer.WrittenSpan);
         }
 
+        internal NativeSilkSession.Ticket? TrySubmit(NativeSilkSession session, Action wake)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_buffer.WrittenCount == 0) throw new InvalidOperationException("Empty metadata transaction.");
+            return session.TrySubmit(_buffer.WrittenSpan, wake);
+        }
+
         private void Begin(Edit edit, long ino)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -193,6 +200,9 @@ public sealed class SilkMetadataSession : IDisposable
         (Store, _session) = (store, session);
 
     public void Dispose() => _session.Dispose();
+
+    internal NativeSilkSession.Ticket? TrySubmit(SilkMetadataStore.SilkMetadataTransaction batch, Action wake) =>
+        batch.TrySubmit(_session, wake);
 
     public void ExecuteTransaction(Action<SilkMetadataStore.SilkMetadataTransaction> action)
     {

@@ -1,16 +1,15 @@
+import {metadataImports, openMetadata} from './podish-silk-protocol.mjs';
 import {waitForSharedStatus} from './interrupt-controller.mjs';
 import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_QUEUE_BYTES, PAYLOAD_QUEUE_LIMIT, validPayloadRequest, PAYLOAD_RESULT_OFFSET, PAYLOAD_TIME_OFFSET, payloadMicros, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
-// Only the dedicated emulator worker opens an exclusive volume lease. SQLite
-// metadata handles live here; a child worker manages the asynchronous acquisition
-// and bounded LRU of external payload handles. No guest path reaches OPFS directly.
+// The emulator worker owns the exclusive lease until both child workers
+// have drained and closed their handles. No guest path reaches OPFS directly.
 const volumes = new Map();
 const staging = new Map();
 let nextToken = 1;
 const EIO = -5;
 const EAGAIN = -11;
 const ENOSPC = -28;
-const metadataNames = ['metadata.sqlite3', 'metadata.sqlite3-wal', 'metadata.sqlite3-shm', 'metadata.sqlite3-journal'];
 const payloadTimeoutMs = 30000;
 function errno(error) {
     if (error?.name === 'NotFoundError') return -2;
@@ -111,24 +110,16 @@ export async function openDataVolume(id, create = true, sharedHostControl = null
     const directory = await parent.getDirectoryHandle(id, {create});
     const lock = await directory.getFileHandle('lease.lock', {create: true});
     const lease = await lock.createSyncAccessHandle();
-    const metadata = new Map();
     let pool;
     try {
-        for (const name of metadataNames) {
-            const file = await directory.getFileHandle(name, {create: create || name !== metadataNames[0]});
-            const access = await file.createSyncAccessHandle();
-            metadata.set(name, {access, exists: name === metadataNames[0] || access.getSize() > 0, opened: false});
-            if (!create && name === metadataNames[0] && access.getSize() === 0)
-                throw new Error('Expected an initialized data volume.');
-        }
         await directory.getDirectoryHandle('live', {create: true});
         pool = await openPayloadPool(id, sharedHostControl);
         const token = nextToken++;
+        const metadata = await openMetadata(id, token, create, sharedHostControl);
         volumes.set(token, {lease, metadata, pool});
         return token;
     } catch (error) {
         if (pool) pool.worker.terminate();
-        for (const {access} of metadata.values()) access.close();
         lease.close();
         throw error;
     }
@@ -226,54 +217,11 @@ export function closeDataVolume(token) {
     } catch (error) { failure = error; }
     finally {
         volume.pool.worker.terminate();
-        for (const {access} of volume.metadata.values()) {
-            try { access.flush(); } catch (error) { failure ??= error; }
-            try { access.close(); } catch (error) { failure ??= error; }
-        }
+        try { volume.metadata.shutdown(); } catch (error) { failure ??= error; }
         try { volume.lease.close(); } catch (error) { failure ??= error; }
     }
     if (failure) throw failure;
 }
-
-// SQLite uses pre-opened access handles. Logical sidecar deletion truncates
-// the pre-opened file; xAccess reports it absent until the next xOpen(CREATE).
-// This preserves SQLite's synchronous VFS contract without async JS on its stack.
-export const sqliteIo = (() => {
-    function operation(path, action) {
-        const match = /^\/podish-opfs\/(\d+)\/(metadata\.sqlite3(?:-wal|-shm|-journal)?)$/.exec(path);
-        const entry = match && volumes.get(Number(match[1]))?.metadata.get(match[2]);
-        if (!entry) return EIO;
-        try { return action(entry); } catch (error) { return errno(error); }
-    }
-    function access(path, action) {
-        return operation(path, entry => entry.exists ? action(entry.access) : -2);
-    }
-    return {
-        open: (path, create) => operation(path, entry => {
-            if (entry.opened) return -16; // only one SQLite connection may own this file
-            if (!entry.exists && !create) return -2;
-            entry.exists = true;
-            entry.opened = true;
-            return 0;
-        }),
-        close: path => operation(path, entry => {
-            try { entry.access.flush(); return 0; }
-            finally { entry.opened = false; }
-        }),
-        exists: path => operation(path, entry => Number(entry.exists)),
-        delete: path => operation(path, entry => {
-            entry.access.truncate(0);
-            entry.access.flush();
-            entry.exists = false;
-            return 0;
-        }),
-        read: (path, offset, buffer) => access(path, handle => handle.read(buffer, {at: offset})),
-        write: (path, offset, buffer) => access(path, handle => handle.write(buffer, {at: offset})),
-        size: path => access(path, handle => handle.getSize()),
-        truncate: (path, size) => access(path, handle => { handle.truncate(size); return 0; }),
-        flush: path => access(path, handle => { handle.flush(); return 0; }),
-    };
-})();
 
 export function dataVolumeImports(getHeap) {
     function operation(token, action) {
@@ -359,6 +307,7 @@ export function dataVolumeImports(getHeap) {
         } catch (error) { return errno(error); }
     }
     return {
+        ...metadataImports(volumes, transferBuffer),
         dataVolumeLength: token => operation(token, access => access.getSize()),
         dataVolumeRead: (token, offset, pointer, length) => transfer(token, offset, pointer, length, 'read'),
         dataVolumeWrite: (token, offset, pointer, length) => transfer(token, offset, pointer, length, 'write'),

@@ -291,12 +291,14 @@ def should_skip_publish_path(source_path: Path, relative_path: Path) -> bool:
         return False
     if parts[0] == "rootfs":
         return True
-    if relative_path.suffix == ".wasm":
+    # Only the framework loader resolves .wasm.br. Emscripten workers fetch
+    # their own .wasm file directly, even when publish compressed it too.
+    if parts[0] == "_framework" and relative_path.suffix == ".wasm":
         compressed_path = source_path.with_name(f"{source_path.name}.br")
         if compressed_path.exists():
             return True
     if relative_path.suffix in {".br", ".gz"}:
-        if relative_path.suffix == ".br" and relative_path.name.endswith(".wasm.br"):
+        if parts[0] == "_framework" and relative_path.name.endswith(".wasm.br"):
             return False
         return True
     return any(part == ".DS_Store" for part in parts)
@@ -336,6 +338,9 @@ def write_headers_file(headers_path: Path) -> None:
   Cache-Control: public, max-age=31536000, immutable
 
 /*.mjs
+  Cache-Control: no-cache, must-revalidate
+
+/podish-silk-db.wasm
   Cache-Control: no-cache, must-revalidate
 
 /*.css

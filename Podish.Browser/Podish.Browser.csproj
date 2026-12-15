@@ -45,6 +45,7 @@
         <ProjectReference Include="../Podish.Core/Podish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Podish.Wayland/Podish.Wayland.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Fiberish.Core/Fiberish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+        <ProjectReference Include="../Fiberish.SilkFS/Fiberish.SilkFS.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Fiberish.X86/Fiberish.X86.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <NativeFileReference Include="$(FibercpuWasmNativeDir)/libfibercpu.a"/>
     </ItemGroup>
@@ -61,13 +62,8 @@
 
     <PropertyGroup>
         <SqliteNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'sqlite-opfs'))</SqliteNativeDir>
-        <EmccExtraLDFlags>$(EmccExtraLDFlags) --js-library &quot;$(MSBuildProjectDirectory)/native/sqlite/opfs_library.js&quot;</EmccExtraLDFlags>
     </PropertyGroup>
-    <ItemGroup>
-        <NativeFileReference Include="$(SqliteNativeDir)/libsqlite3.a"/>
-    </ItemGroup>
-    <Target Name="BuildOpfsSqlite" BeforeTargets="BeforeBuild"
-            Inputs="native/sqlite/CMakeLists.txt;native/sqlite/opfs_vfs.c;$(MSBuildProjectFullPath)" Outputs="$(SqliteNativeDir)/libsqlite3.a">
+    <Target Name="PrepareSqliteToolchain">
         <PropertyGroup>
             <SqliteNodeSuffix Condition="$([MSBuild]::IsOsPlatform('Windows'))">.exe</SqliteNodeSuffix>
             <SqliteToolchain>$([MSBuild]::NormalizePath('$(EmscriptenSdkToolsPath)', 'emscripten', 'cmake', 'Modules', 'Platform', 'Emscripten.cmake'))</SqliteToolchain>
@@ -78,6 +74,9 @@
             <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_NODE_JS=$([MSBuild]::NormalizePath('$(EmscriptenNodeToolsPath)', 'bin', 'node$(SqliteNodeSuffix)'))"/>
             <SqliteEmscriptenEnv Include="EM_CACHE=$(WasmCachePath)"/>
         </ItemGroup>
+    </Target>
+    <Target Name="BuildOpfsSqlite" DependsOnTargets="PrepareSqliteToolchain"
+            Inputs="native/sqlite/CMakeLists.txt;native/sqlite/opfs_vfs.c;$(MSBuildProjectFullPath)" Outputs="$(SqliteNativeDir)/libsqlite3.a">
         <Exec Command="cmake -S native/sqlite -B &quot;$(SqliteNativeDir)&quot; -DCMAKE_TOOLCHAIN_FILE=&quot;$(SqliteToolchain)&quot; -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
               EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
         <Exec Command="cmake --build &quot;$(SqliteNativeDir)&quot; --config Release" EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
@@ -104,6 +103,25 @@
             Inputs="@(NetstackWasmSource);scripts/build_netstack_wasm.py;$(MSBuildProjectFullPath);$(EmscriptenSdkToolsPath)/emscripten/emcc;$(PodishSharedToolchainRoot)/toolchain-manifest.json"
             Outputs="$(NetstackWasmArchive)">
         <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/build_netstack_wasm.py&quot; --manifest &quot;$(NetstackWasmManifest)&quot; --target-dir &quot;$(NetstackWasmNativeDir)&quot; --toolchain &quot;$(NetstackRustToolchain)&quot; $(NetstackQualificationArg) --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --node &quot;$(EmscriptenNodeToolsPath)/bin/node&quot; --cache &quot;$(WasmCachePath)&quot;"/>
+    </Target>
+
+    <!-- Link just the Rust metadata dispatcher and SQLite into the data
+         worker. The CoreCLR module does not import the OPFS callbacks. -->
+    <PropertyGroup>
+        <SilkWorkerDir>$(SqliteNativeDir)/worker$(NetstackQualificationSuffix)</SilkWorkerDir>
+    </PropertyGroup>
+    <ItemGroup>
+        <SilkWorkerAsset Include="$(SilkWorkerDir)/podish-silk-db.mjs;$(SilkWorkerDir)/podish-silk-db.wasm"/>
+        <Content Include="@(SilkWorkerAsset)" Link="wwwroot/%(Filename)%(Extension)"
+                 CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    </ItemGroup>
+    <Target Name="BuildSilkWorker" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'"
+            DependsOnTargets="BuildOpfsSqlite;BuildNetstackWasm"
+            Inputs="$(SqliteNativeDir)/libsqlite3.a;$(NetstackWasmArchive);native/sqlite/opfs_library.js;$(MSBuildProjectFullPath);$(EmscriptenSdkToolsPath)/emscripten/emcc"
+            Outputs="@(SilkWorkerAsset)">
+        <MakeDir Directories="$(SilkWorkerDir)"/>
+        <Exec Command="&quot;$(EmscriptenSdkToolsPath)/emscripten/emcc&quot; &quot;$(NetstackWasmArchive)&quot; &quot;$(SqliteNativeDir)/libsqlite3.a&quot; --js-library native/sqlite/opfs_library.js --no-entry -O3 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -sWASM_BIGINT=1 -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1MB -sEXPORTED_FUNCTIONS=_fk_silk_db_open,_fk_silk_db_call,_fk_silk_db_close,_fk_silk_db_release,_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPU8 -o &quot;$(SilkWorkerDir)/podish-silk-db.mjs&quot;"
+              EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
     </Target>
 
     <ItemGroup>

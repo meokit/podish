@@ -70,6 +70,7 @@ def main():
     if not modules:
         print(f"no wasm modules under {args.wwwroot}/_framework", file=sys.stderr)
         return 1
+    modules.extend(args.wwwroot.glob("podish-silk-db.wasm"))
     failures = []
     for module in modules:
         data = module.read_bytes()

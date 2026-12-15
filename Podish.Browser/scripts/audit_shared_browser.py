@@ -47,6 +47,13 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def private_module(directory, module, *scripts):
+    memories = inventory.inspect(memoryview((directory / module).read_bytes()))["memories"]
+    require(len(memories) == 1 and memories[0].get("defined") and not memories[0]["shared"],
+            f"{module} must own an independent private Wasm memory")
+    return {"memory": memories[0], "sha256": {n: sha(directory / n) for n in (module, *scripts)}}
+
+
 def audit(site, angle=None, smp=False):
     # KernelScheduler.ParallelRegistry retains ImmutableDictionary in the SMP build only.
     expected = EXPECTED | {"System.Collections.Immutable"} if smp else EXPECTED
@@ -107,15 +114,11 @@ for (const p of process.argv.slice(1)) {
 """, *br_files], check=True)
     result = dict(schema=1, expected_count=len(expected), shared_count=len(report), modules=report,
                   startup_sha256=sha(framework/"dotnet.js"), compressed_wasm_sha256=compressed)
-    # ANGLE has its own private memory owner; do not include this independent
-    # module in the framework accounting or demand that it be shared.
+    # Standalone workers own private memories outside the framework inventory.
+    result["silk_db"] = private_module(site, "podish-silk-db.wasm", "podish-silk-db.mjs",
+                                      "podish-silk-worker.mjs", "podish-silk-protocol.mjs")
     if angle is not None:
-        module = angle / "angle-webgpu.wasm"
-        mems = inventory.inspect(memoryview(module.read_bytes()))["memories"]
-        require(len(mems) == 1 and mems[0].get("defined") and not mems[0]["shared"],
-                "ANGLE module must own an independent private Wasm memory")
-        result["angle"] = {"memory": mems[0], "sha256": {
-            n: sha(angle/n) for n in ("angle-webgpu.wasm", "angle-webgpu.mjs", "gles-commands.mjs")}}
+        result["angle"] = private_module(angle, "angle-webgpu.wasm", "angle-webgpu.mjs", "gles-commands.mjs")
     return result
 
 
