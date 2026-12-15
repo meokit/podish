@@ -39,7 +39,8 @@ public partial class FiberTask
         const uint wait = LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT;
         const uint waitBitset = LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT_BITSET;
         if (tick < _localFutexAfter || _simpleSyscallWait is not { } source || !_handlingAsyncSyscall ||
-            PendingSyscall == null || PendingSyscall != _observedSyscall || PendingWideSyscall != null ||
+            PendingSyscall == null || !IsObservedSyscallWaiting(PendingSyscall.GetValueOrDefault()) ||
+            PendingWideSyscall != null ||
             Status != FiberTaskStatus.Waiting || ExecutionMode != TaskExecutionMode.WaitingAsyncSyscall ||
             IsReadyQueued || Exited || IsRetiring || Continuation != null || _hasPendingAsyncSyscallCompletion ||
             _pendingFilePage != null || _pendingFaultFromInterrupt || _hasDeferredSignalMaskRestore ||
@@ -54,8 +55,14 @@ public partial class FiberTask
     // FinalizeAsyncSyscall overwrite x0 or enqueue the same task again.
     internal void ConsumeLocalFutex(ulong ticket)
     {
+        var observed = _observedAsyncSyscall;
         _simpleSyscallWait!.ConsumeLocal(ticket);
-        _observedSyscall = null;
+        // Cancel the Rust operation so a queued or late completion callback
+        // for the consumed local wait becomes stale instead of resuming it.
+        if (observed != null)
+            NativeTask.fk_task_async_cancel(NativeState, observed.Id);
+        if (observed == null || ReferenceEquals(_observedAsyncSyscall, observed))
+            _observedAsyncSyscall = null;
         PendingSyscall = null;
         _handlingAsyncSyscall = false;
         ExecutionMode = TaskExecutionMode.RunningGuest;
@@ -436,7 +443,8 @@ public partial class FiberTask
             if (!_busy || Timer != null || _waiter is not { IsCompleted: false, PiTask: null,
                     CheckpointSupported: true, Key.Kind: FutexKeyKind.Private } waiter ||
                 !ReferenceEquals(waiter.Key.Identity, task.Process.Mem) ||
-                task.PendingSyscall != new ValueTask<int>(this, _source.Version) ||
+                task.PendingSyscall == null ||
+                !task.IsObservedSyscallWaiting(new ValueTask<int>(this, _source.Version)) ||
                 _operation is not { IsActive: true } operation || !task.AsyncScope.HasOnlyCheckpointOperation(operation) ||
                 task.GetWaitReason(_token) != WakeReason.None)
                 return 0;

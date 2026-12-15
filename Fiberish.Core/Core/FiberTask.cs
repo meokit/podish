@@ -358,11 +358,18 @@ public partial class FiberTask
 
     internal void CancelAsyncSyscallForRetirement()
     {
-        if (_simpleSyscallWait?.CancelForRetirement() == true)
+        var observed = _observedAsyncSyscall;
+        var simpleCanceled = _simpleSyscallWait?.CancelForRetirement() == true;
+        // A canceled simple wait resets its reusable ValueTask source, so its
+        // stale completion must never reach GetResult. External ValueTasks keep
+        // their observer and still consume exactly once after retirement.
+        if (simpleCanceled && observed != null)
         {
-            _observedSyscall = null;
-            _observedWideSyscall = null;
+            NativeTask.fk_task_async_cancel(NativeState, observed.Id);
+            if (ReferenceEquals(_observedAsyncSyscall, observed))
+                _observedAsyncSyscall = null;
         }
+        NativeTask.fk_task_async_retire(NativeState);
         PendingSyscall = null;
         PendingWideSyscall = null;
         _pendingFilePage = null;
@@ -2910,31 +2917,58 @@ public partial class FiberTask
     private bool _handlingAsyncSyscall;
 
     // A pending syscall owns exactly one observer until its result is consumed on
-    // the scheduler thread. Cache the callback rather than wrapping the handler's
-    // ValueTask in another async state machine.
-    private Action? _asyncSyscallCompleted;
-    private long _asyncSyscallGeneration;
-    private ValueTask<int>? _observedSyscall;
-    private ValueTask<long>? _observedWideSyscall;
+    // the scheduler thread. Rust owns the operation id and park/ready/publish/take
+    // decisions; C# retains only the observed ValueTask, exception object and
+    // scheduler delivery.
+    private sealed class ObservedAsyncSyscall(FiberTask task, long id, ValueTask<int>? scalar,
+        ValueTask<long>? wide)
+    {
+        private Action? _completed;
+        internal long Id { get; } = id;
+        internal ValueTask<int>? Scalar { get; } = scalar;
+        internal ValueTask<long>? Wide { get; } = wide;
+
+        internal Action Completed => _completed ??= OnCompleted;
+        private void OnCompleted() => Notify();
+
+        // An external completion never reads or mutates the task's pending
+        // ValueTask fields. Rust accepts the first wake for the exact
+        // operation id; stale and duplicate notifications are ignored.
+        internal void Notify()
+        {
+            if (NativeTask.fk_task_async_wake(task.NativeState, Id) != 0)
+                task.CommonKernel.CompleteAsyncSyscall(task, Id);
+        }
+    }
+
+    private const int AsyncSyscallPhaseParked = 1;
+    private ObservedAsyncSyscall? _observedAsyncSyscall;
 
     private void HandleAsyncSyscall() =>
         ObservePendingSyscall(OperatingSystem.IsBrowser());
 
     internal void ObservePendingSyscall(bool captureSchedulerContext)
     {
+        if (PendingSyscall == null) return;
         if (_handlingAsyncSyscall)
         {
             FiberTaskLog.HandleAsyncSyscallReentry(Logger);
             return;
         }
 
-        if (PendingSyscall == null) return;
-        _handlingAsyncSyscall = true;
-        _observedSyscall = PendingSyscall;
-        _observedWideSyscall = PendingWideSyscall;
-        var generation = Interlocked.Increment(ref _asyncSyscallGeneration);
+        var operationId = NativeTask.fk_task_async_park(NativeState);
+        if (operationId == 0)
+        {
+            FiberTaskLog.HandleAsyncSyscallReentry(Logger);
+            return;
+        }
 
-        var completed = _asyncSyscallCompleted ??= OnAsyncSyscallCompleted;
+        _handlingAsyncSyscall = true;
+        var observed = new ObservedAsyncSyscall(this, operationId, PendingSyscall, PendingWideSyscall);
+        _observedAsyncSyscall = observed;
+        // The observer instance binds the task and immutable operation id. Its
+        // method-group delegate is allocated lazily only when an await is
+        // actually registered, never for an already-completed ValueTask.
         // The single-threaded Browser runtime runs the kernel scheduler inside
         // a synchronous worker call. A Task-backed ValueTask observed without
         // a SynchronizationContext may queue its completion on the CLR
@@ -2947,24 +2981,32 @@ public partial class FiberTask
             SynchronizationContext.SetSynchronizationContext(CommonKernel.AsyncSyscallCompletionContext);
         try
         {
-            if (PendingWideSyscall is { } wide)
+            if (observed.Wide is { } wide)
             {
                 var awaiter = wide.ConfigureAwait(captureSchedulerContext).GetAwaiter();
                 if (!awaiter.IsCompleted)
                 {
-                    awaiter.UnsafeOnCompleted(completed);
+                    awaiter.UnsafeOnCompleted(observed.Completed);
                     return;
                 }
             }
             else
             {
-                var awaiter = PendingSyscall.Value.ConfigureAwait(captureSchedulerContext).GetAwaiter();
+                var awaiter = observed.Scalar!.Value.ConfigureAwait(captureSchedulerContext).GetAwaiter();
                 if (!awaiter.IsCompleted)
                 {
-                    awaiter.UnsafeOnCompleted(completed);
+                    awaiter.UnsafeOnCompleted(observed.Completed);
                     return;
                 }
             }
+        }
+        catch
+        {
+            NativeTask.fk_task_async_cancel(NativeState, operationId);
+            if (ReferenceEquals(_observedAsyncSyscall, observed))
+                _observedAsyncSyscall = null;
+            _handlingAsyncSyscall = false;
+            throw;
         }
         finally
         {
@@ -2972,41 +3014,54 @@ public partial class FiberTask
                 SynchronizationContext.SetSynchronizationContext(previousContext);
         }
 
-        CommonKernel.CompleteAsyncSyscall(this, generation);
+        // The ValueTask was already complete before registration. Wake still
+        // arbitrates with any inline callback that fired during registration.
+        observed.Notify();
     }
 
-    private void OnAsyncSyscallCompleted()
+    private bool IsObservedSyscallWaiting(ValueTask<int> pending)
     {
-        // An external completion never reads or mutates the task's pending
-        // ValueTask fields. Retirement and result consumption are serialized
-        // by the scheduler, including a completion racing retirement.
-        CommonKernel.CompleteAsyncSyscall(this, Volatile.Read(ref _asyncSyscallGeneration));
+        var observed = _observedAsyncSyscall;
+        return observed != null && PendingSyscall == pending && observed.Scalar == pending &&
+            NativeTask.fk_task_async_phase(NativeState, observed.Id) == AsyncSyscallPhaseParked;
     }
 
-    internal void CompletePendingSyscall(long generation)
+    internal void CompletePendingSyscall(long operationId)
     {
-        if (generation != _asyncSyscallGeneration || _observedSyscall is not { } pending) return;
-        var wide = _observedWideSyscall;
-        if (!(wide?.IsCompleted ?? pending.IsCompleted)) return;
-
+        // Claim grants exactly one GetResult consumer, including for an
+        // external ValueTask that completes after task retirement.
+        if (NativeTask.fk_task_async_claim(NativeState, operationId) == 0) return;
+        var observed = _observedAsyncSyscall;
+        if (observed == null || observed.Id != operationId)
+        {
+            // Never finalize a default result without the matching observer.
+            NativeTask.fk_task_async_cancel(NativeState, operationId);
+            return;
+        }
         // Keep the observed value separate from PendingSyscall: an external
         // completion can race task retirement, and a ValueTaskSource may need
-        // GetResult for reclamation even if the guest task has already exited.
-        _observedSyscall = null;
-        _observedWideSyscall = null;
+        // GetResult for reclamation even if the guest task has exited.
+        _observedAsyncSyscall = null;
         long result = 0;
         Exception? error = null;
         try
         {
-            result = wide is { } wideResult ? wideResult.GetAwaiter().GetResult() : pending.GetAwaiter().GetResult();
+            result = observed.Wide is { } wideResult
+                ? wideResult.GetAwaiter().GetResult()
+                : observed.Scalar!.Value.GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
             error = ex;
         }
-
-        if (!IsRetiring)
-            FinalizeAsyncSyscall(result, error);
+        // Publish the scalar payload into the claimed Rust operation. Rust
+        // decides whether retirement/cancellation discards it; finalization
+        // runs only with the exact result returned by the single take.
+        if (NativeTask.fk_task_async_publish(NativeState, operationId, result) == 0)
+            return;
+        if (NativeTask.fk_task_async_take(NativeState, operationId, out var publishedResult) == 0)
+            return;
+        FinalizeAsyncSyscall(publishedResult, error);
     }
 
     // Runs on scheduler thread; all mutable task/signal/cpu state transitions happen here.

@@ -1,5 +1,6 @@
 //! The runtime owns one SafeHandle per process/task. A task holds an Arc to
 //! its process so late completions cannot observe a recycled process ID.
+mod async_op;
 use crate::lane_status::LaneStatus;
 use std::sync::{
     atomic::{AtomicI32, Ordering},
@@ -59,6 +60,7 @@ pub struct Task {
     // The queue retains this cell independently of the task handle.
     pub(crate) ready_slot: Arc<AtomicI32>,
     wait: Mutex<Wait>,
+    async_op: Mutex<async_op::AsyncOperationState>,
 }
 
 // Non-null references at the ABI are borrowed only for the SafeHandle call.
@@ -80,6 +82,7 @@ pub extern "C" fn fk_task_new(process: &Process, tid: i32) -> *mut Task {
         status: LaneStatus::default(),
         ready_slot: Arc::new(AtomicI32::new(-1)),
         wait: Mutex::default(),
+        async_op: Mutex::default(),
     }))
 }
 #[no_mangle]
@@ -308,6 +311,41 @@ pub extern "C" fn fk_wait_complete(t: &Task, id: i64) -> i32 {
     }
     w.active = 0;
     std::mem::take(&mut w.reason)
+}
+// Async syscall park/wake/consume/cancel handshake. Each call holds the
+// per-task lock only for the state transition and returns before any host
+// ValueTask, continuation, scheduler or registration code runs.
+#[no_mangle]
+pub extern "C" fn fk_task_async_park(task: &Task) -> i64 {
+    task.async_op.lock().unwrap().park()
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_wake(task: &Task, id: i64) -> i32 {
+    i32::from(task.async_op.lock().unwrap().wake(id))
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_claim(task: &Task, id: i64) -> i32 {
+    i32::from(task.async_op.lock().unwrap().claim(id))
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_publish(task: &Task, id: i64, result: i64) -> i32 {
+    i32::from(task.async_op.lock().unwrap().publish(id, result))
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_take(task: &Task, id: i64, out_result: &mut i64) -> i32 {
+    i32::from(task.async_op.lock().unwrap().take(id, out_result))
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_cancel(task: &Task, id: i64) -> i32 {
+    i32::from(task.async_op.lock().unwrap().cancel(id))
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_retire(task: &Task) -> i64 {
+    task.async_op.lock().unwrap().retire()
+}
+#[no_mangle]
+pub extern "C" fn fk_task_async_phase(task: &Task, id: i64) -> i32 {
+    task.async_op.lock().unwrap().phase(id)
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

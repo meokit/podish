@@ -225,6 +225,22 @@ namespace Fiberish.Core
         [DllImport(NativeKernel.Library)]
         internal static extern WakeReason fk_wait_complete(NativeTask @t, long @id);
         [DllImport(NativeKernel.Library)]
+        internal static extern long fk_task_async_park(NativeTask @task);
+        [DllImport(NativeKernel.Library)]
+        internal static extern int fk_task_async_wake(NativeTask @task, long @id);
+        [DllImport(NativeKernel.Library)]
+        internal static extern int fk_task_async_claim(NativeTask @task, long @id);
+        [DllImport(NativeKernel.Library)]
+        internal static extern int fk_task_async_publish(NativeTask @task, long @id, long @result);
+        [DllImport(NativeKernel.Library)]
+        internal static extern int fk_task_async_take(NativeTask @task, long @id, out long @out_result);
+        [DllImport(NativeKernel.Library)]
+        internal static extern int fk_task_async_cancel(NativeTask @task, long @id);
+        [DllImport(NativeKernel.Library)]
+        internal static extern long fk_task_async_retire(NativeTask @task);
+        [DllImport(NativeKernel.Library)]
+        internal static extern int fk_task_async_phase(NativeTask @task, long @id);
+        [DllImport(NativeKernel.Library)]
         internal static extern int fk_identity_aarch64(NativeTask @task, uint @nr);
     }
 }
