@@ -227,6 +227,14 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 这一步仅约束受控会话内的任务派发。生产 guest 的映射修改还需覆盖共享 backing 的其他地址空间，并确认 TLB 和代码缓存失效。仅凭 `is_drained()` 无法安全地改写页表或回收页面。
 
+### B32d、B32f 多写者共享的 TLB 失效日志
+
+[Rust 日志](../Fiberish.Kernel/src/tlb.rs)保存最近 1024 个页标记。写者在日志锁内按原顺序写入整批标记，保留重复项，写完才发布序号。每个读者单独保存日志身份和上次已处理的序号。写者也要从自己的读取游标追赶，直接跳到自己的发布位置会漏掉其他写者的更新。
+
+序号未变时，`read_since` 无需加锁。落后恰好 1024 项时仍可读到完整范围。落后更多、跨过全量刷新、游标身份不符、序号超前或输出空间不足时，返回 `FlushAll` 并保持输出不变。读者在锁外处理完失效后才采用 `through` 游标。日志身份和序号耗尽时均拒绝回绕。
+
+[独立并发测试](../Fiberish.Kernel/src/tlb/acceptance.rs)让 2 个和 4 个写者分两轮发布，按每批返回的序号重建完整顺序，逐项核对并发读取、中间快照和最后追赶的结果。可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib tlb::` 复现。这组测试只验证日志，尚未覆盖引擎对数据页权限的实际刷新。
+
 ### B32e 将数据 TLB 失效日志接入生产路径的方案
 
 生产代码目前仍使用 [MmuCore 的 C++ 环形日志](../libfibercpu/src/mem/mmu.h)。切换前保留现有映射写入限制。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。

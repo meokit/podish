@@ -77,6 +77,7 @@ mod superblock;
 mod sysv_shm;
 mod task;
 mod timer;
+pub mod tlb;
 mod vcpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod vma;
