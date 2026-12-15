@@ -685,6 +685,13 @@ internal struct HostPageSlot
 
 internal sealed class HostPageTableState
 {
+    internal readonly MemoryLifetime Lifetime;
+
+    public HostPageTableState(MemoryLifetime lifetime)
+    {
+        Lifetime = lifetime;
+    }
+
     public readonly Lock Gate = new();
     internal BackingRunLease? ActiveBackingRun;
     internal int RunPinCount(nint pointer) => ActiveBackingRun?.Contains(pointer) == true ? 1 : 0;
@@ -1366,7 +1373,7 @@ internal struct HostPageRef
         }
 
         if (backingHandle.IsValid)
-            BackingPageHandle.Release(ref backingHandle);
+            state.Lifetime.ReleaseOrDeferBacking(ref backingHandle);
     }
 
     private static bool HasExecRole(Protection perms)
@@ -1903,7 +1910,12 @@ internal struct HostPageRef
 
 internal sealed class HostPageManager : IDisposable
 {
-    private readonly HostPageTableState _state = new();
+    private readonly HostPageTableState _state;
+
+    internal HostPageManager(MemoryLifetime lifetime)
+    {
+        _state = new HostPageTableState(lifetime);
+    }
 
     private static int GetBatchInsertCapacity(int currentCount, int additionalEntries)
     {

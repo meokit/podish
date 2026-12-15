@@ -90,6 +90,7 @@ public partial class KernelScheduler
 
             var instructionLimit = interactive ? InteractiveInstructionLimit : HasForegroundLatencyGrace
                 ? LatencySensitiveInstructionLimit : DefaultInstructionLimit;
+            using var completionLifetime = cpus.EnterGuestScope(owner.CPU.MemoryContext);
             using (EnterGuestTaskContext(owner))
             {
                 if (workerCount == 0) owner.RunPreparedGuestSlice(instructionLimit, ownerStepping);

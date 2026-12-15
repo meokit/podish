@@ -1,6 +1,7 @@
 #if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
 using System.Runtime.ExceptionServices;
 using Fiberish.Cpu.Native;
+using Fiberish.Memory;
 using Fiberish.Syscalls;
 
 namespace Fiberish.Core;
@@ -49,6 +50,59 @@ public partial class KernelScheduler
             if (_pool == 0) throw new InvalidOperationException("Cannot start Browser vCPU workers.");
         }
 
+        private void CollectMemoryContexts(out MemoryRuntimeContext? first, out MemoryRuntimeContext[]? extra)
+        {
+            first = null;
+            extra = null;
+            for (var index = 0; index < Slices.Length; ++index)
+            {
+                if (Slices[index].Task is not { } task) continue;
+                var context = task.CPU.MemoryContext;
+                if (first == null)
+                {
+                    first = context;
+                    continue;
+                }
+                if (ReferenceEquals(first, context)) continue;
+                if (extra == null)
+                {
+                    extra = [context];
+                    continue;
+                }
+                var found = false;
+                for (var i = 0; i < extra.Length; ++i)
+                    if (ReferenceEquals(extra[i], context)) { found = true; break; }
+                if (found) continue;
+                Array.Resize(ref extra, extra.Length + 1);
+                extra[^1] = context;
+            }
+        }
+
+        internal MemoryLifetimeScope EnterGuestScope(MemoryRuntimeContext? extraContext = null)
+        {
+            CollectMemoryContexts(out var first, out var extra);
+            if (extraContext != null)
+            {
+                if (first == null) first = extraContext;
+                else if (!ReferenceEquals(first, extraContext))
+                {
+                    if (extra == null) extra = [extraContext];
+                    else
+                    {
+                        var found = false;
+                        for (var i = 0; i < extra.Length; ++i)
+                            if (ReferenceEquals(extra[i], extraContext)) { found = true; break; }
+                        if (!found)
+                        {
+                            Array.Resize(ref extra, extra.Length + 1);
+                            extra[^1] = extraContext;
+                        }
+                    }
+                }
+            }
+            return MemoryLifetimeScope.Enter(first, extra);
+        }
+
         public unsafe void Run(int count, bool allowContinuation)
         {
             var work = stackalloc AArch64Native.BrowserSlice[count];
@@ -71,7 +125,9 @@ public partial class KernelScheduler
             // Amortize the Worker barrier on hot JIT loops. Stop earlier for
             // host IRQs, deferred services or two milliseconds of guest work.
             const uint instructions = 6_000_000;
-            using var execution = _scheduler.BeginGuestExecution();
+            CollectMemoryContexts(out var memoryContext, out var extraContexts);
+            using var execution = _scheduler.BeginGuestExecution(memoryContext: memoryContext,
+                additionalContexts: extraContexts);
 #if PODISH_BOOT_PROFILE
             var poolStart = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif

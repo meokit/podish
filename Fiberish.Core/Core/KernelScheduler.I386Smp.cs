@@ -34,7 +34,7 @@ public partial class KernelScheduler
     {
         var budget = task.CPU.TakeI386OwnerWindow(instructionLimit);
         if (budget == 0) return false;
-        using var execution = BeginGuestExecution();
+        using var execution = BeginGuestExecution(memoryContext: task.CPU.MemoryContext);
         if (GuestSmpNative.RunI386OwnerWindow(task.CPU.State, budget, execution.Stop) == 0)
             throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
         return true;
@@ -117,6 +117,7 @@ public partial class KernelScheduler
             }
 
             if (active >= 2) AssignI386ExclusiveData(cpus, count);
+            using var completionLifetime = cpus.EnterGuestScope();
             if (active < 2 || !cpus.RunI386Cohort(count))
             {
                 if (solo != null)

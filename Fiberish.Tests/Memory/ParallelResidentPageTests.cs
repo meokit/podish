@@ -58,6 +58,28 @@ public class ParallelResidentPageTests
     }
 
     [Fact]
+    public void ConcurrentGuestRoundHoldsLifetimeGuardAndDrainsAfterJoin()
+    {
+        using var context = new MemoryRuntimeContext();
+        using var scheduler = new KernelScheduler(2);
+        var file = CreateResidentLayer(context);
+        var first = CreateTask(context, scheduler, file, 80);
+        var second = CreateTask(context, scheduler, file, 81);
+        long observed = 0;
+        foreach (var task in new[] { first, second })
+            task.Process.Mem.ParallelFileBackingRetained = _ =>
+                Interlocked.Exchange(ref observed, (long)context.Lifetime.ActiveGuardCount);
+
+        scheduler.Run(10_000);
+
+        Assert.True(first.Exited);
+        Assert.True(second.Exited);
+        Assert.True(observed > 0, "No worker fault observed an active guest lifetime guard.");
+        Assert.Equal(0UL, context.Lifetime.ActiveGuardCount);
+        Assert.Equal(0, context.Lifetime.DeferredReleaseCount);
+    }
+
+    [Fact]
     public void FailedNativePublicationReleasesTransferredReference()
     {
         using var context = new MemoryRuntimeContext();

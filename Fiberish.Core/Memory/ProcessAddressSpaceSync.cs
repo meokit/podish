@@ -88,15 +88,17 @@ internal static class ProcessAddressSpaceSync
 #endif
             engine.RegisteredAddressSpace = addressSpace;
         }
+        UpdateInvalidationAcknowledgment(addressSpace);
     }
 
     internal static void UnregisterEngineAddressSpace(VMAManager addressSpace, Engine engine)
     {
         if (engine.State == IntPtr.Zero) return;
+        VMAManager current;
         lock (AddressSpaceRegistryLock)
         {
             // A private exec staging engine has mappings before registration.
-            var current = engine.RegisteredAddressSpace ?? addressSpace;
+            current = engine.RegisteredAddressSpace ?? addressSpace;
             current.CaptureDirtySharedPages(engine);
 #if FIBER_NATIVE_KERNEL
             if (AddressSpaceRegistries.TryGetValue(current, out var registry)) registry.Unregister(engine);
@@ -105,6 +107,7 @@ internal static class ProcessAddressSpaceSync
 #endif
             engine.RegisteredAddressSpace = null;
         }
+        UpdateInvalidationAcknowledgment(current);
     }
 
     internal static void RebindEngineAddressSpace(VMAManager oldAddressSpace, VMAManager newAddressSpace, Engine engine)
@@ -253,6 +256,12 @@ internal static class ProcessAddressSpaceSync
 
     private static int MunmapCore(VMAManager vmaManager, Engine engine, ulong addr, ulong len)
     {
+        // Invalid overflow ranges fail before any edit; do not claim a
+        // retirement guard or publish an invalidation for a rejected request.
+        if (len > ulong.MaxValue - addr)
+            return vmaManager.Munmap(addr, len, engine);
+        using var retirementGuard = vmaManager.MemoryContext.Lifetime.EnterRetirementGuard();
+        using var retirement = vmaManager.MemoryContext.Lifetime.EnterRetirementScope(vmaManager);
         using var snapshot = RentEngineSnapshot();
         FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
         SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
@@ -274,6 +283,8 @@ internal static class ProcessAddressSpaceSync
     {
         if (len == 0) return 0;
         using var scope = EnterAddressSpaceScope(engine, process);
+        using var retirementGuard = vmaManager.MemoryContext.Lifetime.EnterRetirementGuard();
+        using var retirement = vmaManager.MemoryContext.Lifetime.EnterRetirementScope(vmaManager);
         using var snapshot = RentEngineSnapshot();
         FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
         SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
@@ -290,6 +301,8 @@ internal static class ProcessAddressSpaceSync
         using var scope = EnterAddressSpaceScope(engine, process);
         var shouldApplyWx = WouldMprotectAffectTbCoh(vmaManager, addr, len, prot);
         using var tbCohWorkSet = shouldApplyWx ? new TbCohWorkSet() : null;
+        using var retirementGuard = vmaManager.MemoryContext.Lifetime.EnterRetirementGuard();
+        using var retirement = vmaManager.MemoryContext.Lifetime.EnterRetirementScope(vmaManager);
         using var snapshot = RentEngineSnapshot();
         FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
         SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
@@ -324,15 +337,14 @@ internal static class ProcessAddressSpaceSync
     {
         if (len == 0) return 0;
         using var scope = EnterAddressSpaceScope(engine, process);
+        using var retirementGuard = vmaManager.MemoryContext.Lifetime.EnterRetirementGuard();
+        using var retirement = vmaManager.MemoryContext.Lifetime.EnterRetirementScope(vmaManager);
         using var snapshot = RentEngineSnapshot();
         FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
         SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
         var rc = vmaManager.MadviseDontNeed(addr, len, engine, out var resetCodeCacheRange);
-        if (rc == 0)
-        {
-            if (resetCodeCacheRange)
-                PublishCodeCacheInvalidation(vmaManager, engine, addr, len);
-        }
+        if (rc == 0 && resetCodeCacheRange)
+            PublishCodeCacheInvalidation(vmaManager, engine, addr, len);
         return rc;
     }
 
@@ -342,16 +354,25 @@ internal static class ProcessAddressSpaceSync
         using var scope = EnterAddressSpaceScope(engine, process);
         vmaManager.ApplyPendingMetadataOnlyNativeRemaps(engine, invalidateCodeRanges: false);
         TbCoh.SyncWp(vmaManager, engine);
-        if (!engine.NeedsCodeCacheSync(vmaManager.CurrentCodeCacheSequence)) return;
+        if (!engine.NeedsCodeCacheSync(vmaManager.CurrentCodeCacheSequence))
+        {
+            UpdateInvalidationAcknowledgment(vmaManager);
+            return;
+        }
 
         var ranges = engine.AddressSpaceInvalidationScratch;
         ranges.Clear();
         var currentSeq = vmaManager.CollectCodeCacheResetRangesSince(engine.AddressSpaceCodeCacheSequenceSeen, ranges);
-        if (!engine.NeedsCodeCacheSync(currentSeq)) return;
+        if (!engine.NeedsCodeCacheSync(currentSeq))
+        {
+            UpdateInvalidationAcknowledgment(vmaManager);
+            return;
+        }
 
         foreach (var range in ranges)
             engine.ResetCodeCacheByRange(range.Start, range.Length);
         engine.AddressSpaceCodeCacheSequenceSeen = currentSeq;
+        UpdateInvalidationAcknowledgment(vmaManager);
 
         var minSeen = GetMinSeenSequence(vmaManager);
         if (minSeen != long.MaxValue)
@@ -564,12 +585,22 @@ internal static class ProcessAddressSpaceSync
         vmaManager.SyncAllMappedSharedFiles(snapshot.Engines.Count == 0 ? [engine] : snapshot.Engines);
     }
 
+    internal static void UpdateInvalidationAcknowledgment(VMAManager vmaManager, bool force = false)
+    {
+        if (!force && !vmaManager.MemoryContext.Lifetime.HasPendingDeferredReleases) return;
+        var minSeen = GetMinSeenSequence(vmaManager);
+        if (minSeen == long.MaxValue) minSeen = vmaManager.CurrentCodeCacheSequence;
+        if (minSeen < 0) minSeen = 0;
+        vmaManager.MemoryContext.Lifetime.AcknowledgeInvalidation(vmaManager.MappingOwnerId, (ulong)minSeen);
+    }
+
     private static void PublishCodeCacheInvalidation(VMAManager vmaManager, Engine engine, ulong addr, ulong len)
     {
         if (len == 0) return;
         var sequence = vmaManager.BumpCodeCacheSequence();
         engine.AddressSpaceCodeCacheSequenceSeen = sequence;
         var minSeen = GetMinSeenSequence(vmaManager);
+        UpdateInvalidationAcknowledgment(vmaManager);
         if (minSeen >= sequence)
         {
             vmaManager.PruneCodeCacheResetRanges(minSeen);

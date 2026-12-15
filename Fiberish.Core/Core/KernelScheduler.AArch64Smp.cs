@@ -34,7 +34,87 @@ public partial class KernelScheduler
         }
     }
 
-    private GuestExecution BeginGuestExecution(uint participatingLanes = 0, ulong continuationLimit = 0)
+    private struct MemoryLifetimeScope : IDisposable
+    {
+        private MemoryLifetime.MemoryLifetimeGuard _single;
+        private MemoryLifetime.MemoryLifetimeGuard[]? _extra;
+
+        private MemoryLifetimeScope(MemoryLifetime.MemoryLifetimeGuard single,
+            MemoryLifetime.MemoryLifetimeGuard[]? extra)
+        {
+            _single = single;
+            _extra = extra;
+        }
+
+        internal static MemoryLifetimeScope Enter(MemoryRuntimeContext? primary,
+            MemoryRuntimeContext[]? additional)
+        {
+            var single = default(MemoryLifetime.MemoryLifetimeGuard);
+            MemoryLifetime.MemoryLifetimeGuard[]? extra = null;
+            List<MemoryLifetime.MemoryLifetimeGuard>? collected = null;
+            try
+            {
+                if (primary != null)
+                    single = primary.Lifetime.EnterGuestExecution();
+                if (additional is { Length: > 0 })
+                {
+                    collected = [];
+                    if (single.IsActive)
+                    {
+                        collected.Add(single);
+                        single = default;
+                    }
+                    foreach (var context in additional)
+                    {
+                        if (context == null || ReferenceEquals(context, primary)) continue;
+                        collected.Add(context.Lifetime.EnterGuestExecution());
+                    }
+                    if (collected.Count == 1)
+                    {
+                        single = collected[0];
+                        collected = null;
+                    }
+                    else if (collected.Count > 1)
+                    {
+                        extra = collected.ToArray();
+                        collected = null;
+                    }
+                    else
+                        collected = null;
+                }
+                return new MemoryLifetimeScope(single, extra);
+            }
+            catch
+            {
+                single.Dispose();
+                if (extra != null)
+                    foreach (var pending in extra) pending.Dispose();
+                if (collected != null)
+                    foreach (var pending in collected) pending.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                _single.Dispose();
+            }
+            finally
+            {
+                if (_extra != null)
+                {
+                    var extra = _extra;
+                    _extra = null;
+                    foreach (var pending in extra) pending.Dispose();
+                }
+            }
+        }
+    }
+
+    private GuestExecution BeginGuestExecution(
+        MemoryRuntimeContext? memoryContext = null, MemoryRuntimeContext[]? additionalContexts = null)
     {
         lock (_guestIngressGate)
         {
@@ -46,13 +126,24 @@ public partial class KernelScheduler
                 _guestRoundStop = GuestSmpNative.CreateRoundStop();
                 if (_guestRoundStop == 0) throw new OutOfMemoryException("Could not allocate the vCPU stop flag.");
             }
-            GuestSmpNative.BeginRound(_guestRoundStop, participatingLanes, continuationLimit);
-            // The producer either observes the active round after publishing
-            // work, or we see its item here after resetting the native flags.
-            _urgentGuestStop = _urgentEvents.Reader.TryPeek(out _);
-            if (_urgentGuestStop) GuestSmpNative.RequestUrgentStop(_guestRoundStop);
-            _guestExecutionActive = true;
-            return new GuestExecution(this, _guestRoundStop);
+
+            var baseContext = memoryContext ?? Runtime?.MemoryContext;
+            var lifetime = MemoryLifetimeScope.Enter(baseContext, additionalContexts);
+            try
+            {
+                GuestSmpNative.BeginRound(_guestRoundStop, 0, 0);
+                // The producer either observes the active round after publishing
+                // work, or we see its item here after resetting the native flags.
+                _urgentGuestStop = _urgentEvents.Reader.TryPeek(out _);
+                if (_urgentGuestStop) GuestSmpNative.RequestUrgentStop(_guestRoundStop);
+                _guestExecutionActive = true;
+                return new GuestExecution(this, _guestRoundStop, lifetime);
+            }
+            catch
+            {
+                lifetime.Dispose();
+                throw;
+            }
         }
     }
 
@@ -66,7 +157,8 @@ public partial class KernelScheduler
         }
     }
 
-    private readonly struct GuestExecution(KernelScheduler scheduler, nint stop) : IDisposable
+    private struct GuestExecution(KernelScheduler scheduler, nint stop,
+        MemoryLifetimeScope lifetime) : IDisposable
     {
         public nint Stop => stop;
 
@@ -74,6 +166,7 @@ public partial class KernelScheduler
         {
             lock (scheduler._guestIngressGate)
                 scheduler._guestExecutionActive = false;
+            lifetime.Dispose();
             if (scheduler._disposed) scheduler.ReleaseGuestRoundStop();
         }
     }
@@ -102,7 +195,7 @@ public partial class KernelScheduler
                 task.CPU.RunAArch64GuestSlice(instructionLimit, stepping, sharedMemory: false);
                 return;
             }
-            using var execution = BeginGuestExecution();
+            using var execution = BeginGuestExecution(memoryContext: task.CPU.MemoryContext);
             task.CPU.RunInterruptibleSoloAArch64Slice(instructionLimit, execution.Stop);
         }
         finally
@@ -186,6 +279,7 @@ public partial class KernelScheduler
             if (activeCount == 1)
             {
                 task = solo!.Task!;
+                using var soloLifetime = cpus.EnterGuestScope();
                 using (EnterGuestTaskContext(task))
                     task.RunPreparedGuestSlice(ParallelInstructionLimit, solo.Stepping);
                 CheckProcessCpuAccounting(task.Process);
@@ -222,6 +316,9 @@ public partial class KernelScheduler
             // Skip it if other tasks or scheduler events are already ready.
             var allowContinuation = cpus.FitsHostCpuCount && activeCount == cpus.Slices.Length && !HasPendingWakeWork() &&
                                     !_timerSystem.HasLiveTimerDueWithinTwoTicks();
+            // Keep the lifetime pins active through lane follow-ups, futex wakes
+            // and managed slice completion, not only the native CPU call.
+            using var completionLifetime = cpus.EnterGuestScope();
             cpus.Run(count, allowContinuation);
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
             var resumedTasks = cpus.Completions.Consume(cpus.Slices, count);
@@ -418,6 +515,59 @@ public partial class KernelScheduler
 
         }
 
+        private void CollectMemoryContexts(out MemoryRuntimeContext? first, out MemoryRuntimeContext[]? extra)
+        {
+            first = null;
+            extra = null;
+            for (var index = 0; index < Slices.Length; ++index)
+            {
+                if (Slices[index].Task is not { } task) continue;
+                var context = task.CPU.MemoryContext;
+                if (first == null)
+                {
+                    first = context;
+                    continue;
+                }
+                if (ReferenceEquals(first, context)) continue;
+                if (extra == null)
+                {
+                    extra = [context];
+                    continue;
+                }
+                var found = false;
+                for (var i = 0; i < extra.Length; ++i)
+                    if (ReferenceEquals(extra[i], context)) { found = true; break; }
+                if (found) continue;
+                Array.Resize(ref extra, extra.Length + 1);
+                extra[^1] = context;
+            }
+        }
+
+        internal MemoryLifetimeScope EnterGuestScope(MemoryRuntimeContext? extraContext = null)
+        {
+            CollectMemoryContexts(out var first, out var extra);
+            if (extraContext != null)
+            {
+                if (first == null) first = extraContext;
+                else if (!ReferenceEquals(first, extraContext))
+                {
+                    if (extra == null) extra = [extraContext];
+                    else
+                    {
+                        var found = false;
+                        for (var i = 0; i < extra.Length; ++i)
+                            if (ReferenceEquals(extra[i], extraContext)) { found = true; break; }
+                        if (!found)
+                        {
+                            Array.Resize(ref extra, extra.Length + 1);
+                            extra[^1] = extraContext;
+                        }
+                    }
+                }
+            }
+            return MemoryLifetimeScope.Enter(first, extra);
+        }
+
 #if FIBER_AARCH64_SMP
 #if FIBER_NATIVE_KERNEL
         public LocalFutexDispatch LocalWaits { get; } = new();
@@ -425,6 +575,7 @@ public partial class KernelScheduler
         public RoundCompletions Completions { get; } = new();
         public bool UrgentStop => _scheduler._urgentGuestStop;
 #endif
+
         public void Run(int count, bool allowContinuation)
         {
             var oneSharedAddressSpace = AssignParallelFaultModes(count, null);
@@ -447,7 +598,9 @@ public partial class KernelScheduler
             {
 #endif
                 var continuationLimit = allowContinuation && oneSharedAddressSpace ? SharedAddressSpaceContinuationLimit : 0;
-                using var execution = _scheduler.BeginGuestExecution();
+                CollectMemoryContexts(out var memoryContext, out var extraContexts);
+                using var execution = _scheduler.BeginGuestExecution(
+                    memoryContext: memoryContext, additionalContexts: extraContexts);
                 RoundStop = execution.Stop;
                 RunWorkers(count, continuationLimit);
 #if FIBER_NATIVE_KERNEL
@@ -482,10 +635,12 @@ public partial class KernelScheduler
 #else
             if (!hasI386) return false;
 #endif
+            CollectMemoryContexts(out var memoryContext, out var extraContexts);
             var continuationLimit = FitsHostCpuCount && count == Slices.Length &&
                 !_scheduler.HasPendingWakeWork() && !_scheduler.TimerSystem.HasLiveTimerDueWithinTwoTicks()
                 ? SharedAddressSpaceContinuationLimit : 0;
-            using var execution = _scheduler.BeginGuestExecution();
+            using var execution = _scheduler.BeginGuestExecution(memoryContext: memoryContext,
+                additionalContexts: extraContexts);
             RoundStop = execution.Stop;
             RunWorkers(count, continuationLimit);
             return true;
@@ -981,7 +1136,25 @@ public partial class KernelScheduler
         {
             AssignParallelFaultModes(workerLimit, owner);
             PrepareParallelCodeCaches(workerLimit, mixedOwner: true);
-            using var execution = _scheduler.BeginGuestExecution();
+            CollectMemoryContexts(out var memoryContext, out var extraContexts);
+            if (memoryContext == null) memoryContext = owner.CPU.MemoryContext;
+            else if (!ReferenceEquals(memoryContext, owner.CPU.MemoryContext))
+            {
+                if (extraContexts == null) extraContexts = [owner.CPU.MemoryContext];
+                else
+                {
+                    var found = false;
+                    for (var i = 0; i < extraContexts.Length; ++i)
+                        if (ReferenceEquals(extraContexts[i], owner.CPU.MemoryContext)) { found = true; break; }
+                    if (!found)
+                    {
+                        Array.Resize(ref extraContexts, extraContexts.Length + 1);
+                        extraContexts[^1] = owner.CPU.MemoryContext;
+                    }
+                }
+            }
+            using var execution = _scheduler.BeginGuestExecution(memoryContext: memoryContext,
+                additionalContexts: extraContexts);
             RoundStop = execution.Stop;
             var engine = owner.CPU;
             var count = Slices.Length;

@@ -75,6 +75,12 @@ public partial class VMAManager
 #endif
     internal nuint AddressSpaceIdentity => AddressSpaceHandle?.Identity ?? 0;
 
+    private MemoryLifetime.RetirementScope EnterRetirementScope() =>
+        MemoryContext.Lifetime.EnterRetirementScope(this);
+
+    internal void RefreshInvalidationAcknowledgment() =>
+        ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this, force: true);
+
 #if FIBER_NATIVE_KERNEL
     private bool HasPendingRemaps => _coherence.HasRemaps;
     private bool IsTbWriteProtected(ulong page) => _coherence.Protected(page);
@@ -146,10 +152,13 @@ public partial class VMAManager
     internal long BumpCodeCacheSequence()
     {
 #if FIBER_NATIVE_KERNEL
-        return _coherence.Bump();
+        var sequence = _coherence.Bump();
 #else
-        return Interlocked.Increment(ref _codeCacheSequence);
+        var sequence = Interlocked.Increment(ref _codeCacheSequence);
 #endif
+        if (sequence > 0)
+            MemoryContext.Lifetime.PublishInvalidation(MappingOwnerId, (ulong)sequence);
+        return sequence;
     }
 
     internal void RecordCodeCacheResetRange(long sequence, ulong addr, ulong len)
@@ -295,6 +304,7 @@ public partial class VMAManager
         Clear(engine);
         AddressSpaceHandle?.Dispose();
         AddressSpaceHandle = null;
+        MemoryContext.Lifetime.ForgetSpace(MappingOwnerId);
         return 0;
     }
 
@@ -387,6 +397,7 @@ public partial class VMAManager
 
     private bool SyncFileBackedVmaMapping(VmArea vma, Engine engine)
     {
+        using var retirement = EnterRetirementScope();
         var previousBacking = vma.BackingInode;
         var backingInode = ResolveCurrentFileMappingBacking(vma.FileMapping);
         if (backingInode == null)
@@ -413,6 +424,7 @@ public partial class VMAManager
         RecordCodeCacheResetRange(sequence, vma.Start, vma.Length);
         TearDownNativeMappings(engine, vma.Start, vma.Length, false, true, preserveOwnerBinding: true);
         engine.AddressSpaceCodeCacheSequenceSeen = sequence;
+        ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this);
         return true;
     }
 
@@ -1087,6 +1099,7 @@ public partial class VMAManager
         bool invalidateCodeRange, bool preserveOwnerBinding = false)
     {
         if (len == 0) return;
+        using var retirement = EnterRetirementScope();
         if (captureDirtySharedPages)
         {
             var end = ComputeRangeEnd(addr, len);
@@ -1311,6 +1324,7 @@ public partial class VMAManager
                 engine.ResetCodeCacheByRange(range.Start, range.Length);
             engine.AddressSpaceCodeCacheSequenceSeen = sequence;
         }
+        ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this);
     }
 
     public void OnFileTruncate(Inode inode, long newSize, Engine engine)
@@ -1320,6 +1334,7 @@ public partial class VMAManager
 
     public void OnFileTruncate(Inode inode, long newSize, IReadOnlyList<Engine> engines)
     {
+        using var retirement = EnterRetirementScope();
         var metadata = CollectFileTruncateMetadata(inode, newSize);
         var ranges = metadata.Ranges;
 
@@ -1356,6 +1371,7 @@ public partial class VMAManager
             }
 
             primary.AddressSpaceCodeCacheSequenceSeen = sequence;
+            ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this);
 
             foreach (var range in ranges)
                 AssertPageBindingsReleasedForRange(range.Start, range.Length, "OnFileTruncate");
@@ -1370,6 +1386,7 @@ public partial class VMAManager
         if (!OperatingSystem.IsWindows())
             return WindowsHostMappedResizePlan.Empty;
 
+        using var retirement = EnterRetirementScope();
         var guestPages = new List<ulong>();
         var seenGuestPages = new HashSet<ulong>();
         var invalidateRanges = new List<NativeRange>();
@@ -1452,6 +1469,7 @@ public partial class VMAManager
                 foreach (var range in invalidateRanges)
                     TearDownNativeMappings(primary, range.Start, range.Length, false, true);
                 primary.AddressSpaceCodeCacheSequenceSeen = sequence;
+                ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this);
             }
         }
 
@@ -1518,6 +1536,7 @@ public partial class VMAManager
     public void UnmapMappingRange(Inode inode, long start, long len, bool evenCows, IReadOnlyList<Engine> engines)
     {
         if (len <= 0) return;
+        using var retirement = EnterRetirementScope();
 #if !FIBER_NATIVE_KERNEL
         long end;
         try
@@ -1606,6 +1625,7 @@ public partial class VMAManager
             TearDownNativeMappings(primary, range.Start, range.Length, false, true);
         }
         primary.AddressSpaceCodeCacheSequenceSeen = sequence;
+        ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this);
     }
 
     // A device staging allocation belongs to the current guest address space and is
@@ -2247,6 +2267,7 @@ public partial class VMAManager
     {
         resetCodeCacheRange = false;
         if (len == 0) return 0;
+        using var retirement = EnterRetirementScope();
 
         ulong end;
         try
@@ -2357,6 +2378,7 @@ public partial class VMAManager
     public int Munmap(ulong addr, ulong length, Engine engine)
     {
         if (length == 0) return 0;
+        using var retirement = EnterRetirementScope();
         HashSet<IntPtr>? unmappedHostPages = null;
         List<(AnonVma AnonVma, uint StartPageIndex, uint EndPageIndexExclusive)>? pendingObjectPageReleases = null;
         ulong end;
@@ -2576,6 +2598,7 @@ public partial class VMAManager
     {
         resetCodeCacheRange = false;
         if (len == 0) return 0;
+        using var retirement = EnterRetirementScope();
 
         ulong end;
         try
@@ -2790,6 +2813,7 @@ public partial class VMAManager
 
     public void Clear(Engine engine)
     {
+        using var retirement = EnterRetirementScope();
         ReleaseAllGuestPageLocks();
         foreach (var vma in _vmas)
         {
@@ -2946,6 +2970,7 @@ public partial class VMAManager
     internal int DropMappedCleanRecoverablePagesForPressure(Engine engine, int maxPages)
     {
         if (maxPages <= 0) return 0;
+        using var retirement = EnterRetirementScope();
 
         var sorted = PageMapping.SnapshotMappedPages();
         if (sorted.Length == 0) return 0;
@@ -3183,6 +3208,7 @@ public partial class VMAManager
 
     internal void MigrateVmaPages(VmArea sourceVma, ulong sourceStart, VmArea targetVma, ulong targetStart, ulong length, Engine engine)
     {
+        using var retirement = EnterRetirementScope();
 #if FIBER_NATIVE_KERNEL
         TransferPages(sourceVma, sourceStart, targetVma, targetStart, length, engine);
 #else
@@ -3282,6 +3308,7 @@ public partial class VMAManager
 
     internal int RemapFileRange(ulong addr, ulong size, long newOffset, ulong newPgoff, Engine engine)
     {
+        using var retirement = EnterRetirementScope();
 #if FIBER_NATIVE_KERNEL
         if (size > ulong.MaxValue - addr) return -(int)Errno.ENOMEM;
         var end = addr + size;
@@ -4153,6 +4180,7 @@ public partial class VMAManager
 
     private FaultResult HandleFaultDetailedCore(ulong addr, bool isWrite, Engine engine, bool autoLock)
     {
+        using var retirement = EnterRetirementScope();
         var vma = FindVmArea(addr) ?? TryExpandGrowDownVma(addr);
         if (vma == null)
         {
@@ -4252,6 +4280,7 @@ public partial class VMAManager
     internal void MigrateOverlayMappings(OverlayInode overlayInode, Inode newBackingInode,
         IReadOnlyList<Engine> engines)
     {
+        using var retirement = EnterRetirementScope();
         var invalidatedRanges = new List<NativeRange>();
         var replacementInode = newBackingInode as MappingBackedInode;
         if (replacementInode == null)
@@ -4299,6 +4328,7 @@ public partial class VMAManager
         foreach (var range in invalidatedRanges)
             TearDownNativeMappings(primary, range.Start, range.Length, false, true, preserveOwnerBinding: true);
         primary.AddressSpaceCodeCacheSequenceSeen = sequence;
+        ProcessAddressSpaceSync.UpdateInvalidationAcknowledgment(this);
     }
 
     internal bool PrefaultRange(ulong addr, ulong len, Engine engine, bool writeIntent)

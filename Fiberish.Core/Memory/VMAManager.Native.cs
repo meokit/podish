@@ -37,6 +37,7 @@ public partial class VMAManager
 
     private FaultResult RunNativeFault(VmArea vma, ulong addr, bool write, Engine engine, bool autoLock, bool ptrace)
     {
+        using var retirement = EnterRetirementScope();
         FaultAccess access = write ? FaultAccess.Store : 0;
         if (autoLock) access |= FaultAccess.AutoLock;
         if (ptrace) access |= FaultAccess.Ptrace;

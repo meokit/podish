@@ -228,7 +228,8 @@ pub unsafe extern "C" fn fk_reservation_drop(state: *mut RuntimeReservation) {
         drop(Box::from_raw(state));
     }
 }
-/// Action 0 reserves, 1 releases, 2 begins teardown. Teardown returns -1 when held, 0 if already disposed.
+/// Action 0 reserves, 1 releases, 2 begins teardown, 3 reports whether teardown could commit.
+/// Teardown returns -1 when held, 0 if already disposed.
 #[no_mangle]
 pub unsafe extern "C" fn fk_reservation_action(state: *mut RuntimeReservation, action: i32) -> i32 {
     let Some(state) = state.as_ref() else {
@@ -258,6 +259,7 @@ pub unsafe extern "C" fn fk_reservation_action(state: *mut RuntimeReservation, a
                 1
             }
         }
+        3 => i32::from(!s.disposed && !s.reserved),
         _ => 0,
     }
 }
@@ -668,11 +670,15 @@ mod tests {
             assert_eq!(fk_pressure_claim(state, 110, 10), 1);
             fk_pressure_drop(state);
             let reservation = fk_reservation_new();
+            assert_eq!(fk_reservation_action(reservation, 3), 1);
             assert_eq!(fk_reservation_action(reservation, 0), 1);
+            assert_eq!(fk_reservation_action(reservation, 3), 0);
             assert_eq!(fk_reservation_action(reservation, 2), -1);
             assert_eq!(fk_reservation_action(reservation, 1), 1);
+            assert_eq!(fk_reservation_action(reservation, 3), 1);
             assert_eq!(fk_reservation_action(reservation, 2), 1);
             assert_eq!(fk_reservation_action(reservation, 0), 0);
+            assert_eq!(fk_reservation_action(reservation, 3), 0);
             fk_reservation_drop(reservation);
         }
     }

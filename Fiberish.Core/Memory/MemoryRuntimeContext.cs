@@ -39,8 +39,9 @@ public sealed class MemoryRuntimeContext : IDisposable
     public MemoryRuntimeContext(HostMemoryMapGeometry hostMemoryMapGeometry)
     {
         HostMemoryMapGeometry = hostMemoryMapGeometry;
+        Lifetime = new MemoryLifetime();
         BackingPagePool = new BackingPagePool(this);
-        HostPages = new HostPageManager();
+        HostPages = new HostPageManager(Lifetime);
         AddressSpacePolicy = new AddressSpacePolicy();
         MemoryPressure = new MemoryPressureCoordinator(AddressSpacePolicy);
     }
@@ -55,6 +56,7 @@ public sealed class MemoryRuntimeContext : IDisposable
 
     public HostMemoryMapGeometry HostMemoryMapGeometry { get; }
     public BackingPagePool BackingPagePool { get; }
+    internal MemoryLifetime Lifetime { get; }
     internal HostPageManager HostPages { get; }
     internal HostMemoryLockTracker HostLocks { get; } = new();
     public AddressSpacePolicy AddressSpacePolicy { get; }
@@ -178,21 +180,34 @@ public sealed class MemoryRuntimeContext : IDisposable
     {
         lock (_externalReadGate)
         {
-#if FIBER_NATIVE_KERNEL
-            var disposeAction = _externalReadReservation.Action(2);
-            if (disposeAction == 0) return;
-            if (disposeAction < 0) throw new InvalidOperationException("External page read has not completed.");
-            _disposed = true;
-#else
             if (_disposed)
                 return;
+
+            // Reject before changing admission or any teardown state so a
+            // failed Dispose leaves the context usable for a later retry.
+#if FIBER_NATIVE_KERNEL
+            if (_externalReadReservation.Action(3) == 0)
+                throw new InvalidOperationException("External page read has not completed.");
+#else
             // A page pin survives process teardown, but cannot survive
             // destruction of the entire backing pool. Require the owner to
             // drain the external consumer before allowing runtime teardown.
             if (_externalReadReserved)
                 throw new InvalidOperationException("External page read has not completed.");
-            _disposed = true;
 #endif
+
+            // Close guest admission atomically only when no execution guard is
+            // active. Holding _externalReadGate keeps new external reservations
+            // out while guest admission and the reservation commit are linked.
+            if (!Lifetime.TryClose())
+                throw new InvalidOperationException(
+                    $"Cannot dispose memory runtime while {Lifetime.ActiveGuardCount} guest execution guard(s) remain active.");
+
+#if FIBER_NATIVE_KERNEL
+            if (_externalReadReservation.Action(2) != 1)
+                throw new InvalidOperationException("Could not commit memory runtime teardown.");
+#endif
+            _disposed = true;
         }
         if (_cpuRun != IntPtr.Zero)
         {
@@ -218,6 +233,7 @@ public sealed class MemoryRuntimeContext : IDisposable
         Inotify.Clear();
         AddressSpacePolicy.Dispose();
         HostLocks.Dispose();
+        Lifetime.Dispose();
         HostPages.Dispose();
         BackingPagePool.Dispose();
     }

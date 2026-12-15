@@ -399,6 +399,31 @@ binding takes over. Dirty file windows use an exclusive virtual end and
 an inclusive last backing page. Code-cache and write-protection sequences
 are independent of the mapping generation.
 
+### Backing page retirement during SMP execution
+
+The scheduler holds a reader guard for each participating memory context
+through execution and completion. [Rust](../Fiberish.Kernel/src/mm_lifetime.rs)
+records the reader epoch and the required invalidation sequence for each
+retired backing handle. A page can return to the pool after all older
+readers have left and registered engines have acknowledged the required
+address-space invalidation. A newer reader does not prolong an older
+retirement.
+
+[Address-space operations](../Fiberish.Core/Memory/ProcessAddressSpaceSync.cs)
+hold a short guard across shared mapping synchronization, the mapping
+edit and publication of any code-cache reset. This covers unmap, fixed
+replacement, file remap, protection changes and `MADV_DONTNEED`. Publication
+updates pending retirements for that address space before the guard
+leaves. An edit that publishes no reset creates no future acknowledgment
+requirement.
+
+[The managed adapter](../Fiberish.Core/Memory/MemoryLifetime.cs) retains the
+backing handles and releases them outside the Rust lock. A short output
+buffer returns the required capacity without consuming any tokens.
+Teardown rejects live readers before destroying the page pools. These
+guards cover page backing. Engine and JIT code lifetimes still use their
+own synchronization.
+
 ### File and mapping lifetime
 
 * Path traversal preserves the byte spelling of each component. The directory
