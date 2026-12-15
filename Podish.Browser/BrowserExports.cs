@@ -209,6 +209,9 @@ public static partial class BrowserExports
             context.SetLogObserver(EmitManagedLog);
             var spec = new PodishRunSpec
             {
+#if FIBER_AARCH64_SMP
+                AArch64VirtualCpuCount = KernelScheduler.BrowserCpuCount,
+#endif
                 Name = "browser-snapshot-linux", Hostname = "browser-snapshot-linux", Rootfs = imageJsonUrl,
                 Exe = exe, ExeArgs = args, NetworkMode = NetworkMode.Host,
                 BrowserCheckpoint = controller,
