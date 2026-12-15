@@ -201,7 +201,7 @@ See the [migration plan](native-rust-roadmap.md) for the scope and verification 
 | [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge, flock and cross-inode wait graph | Owner references and wake callbacks |
 | [pipe](../Fiberish.Kernel/src/pipe.rs) | Ring storage, FIFO endpoint generations, capacity, per-user page charges, async subscribers, packets, splice reservations and readiness | Buffer transfers, reader roots and wait delivery |
 | [epoll](../Fiberish.Kernel/src/epoll.rs) | Interest masks, nested epoll graph, edges, one-shot state and ready queue rotation | Driver polling, listener subscriptions and wait dispatch |
-| [event](../Fiberish.Kernel/src/event.rs) | eventfd counters, timerfd expiration and readiness | Clock conversion, timer registration and notifications |
+| [event](../Fiberish.Kernel/src/event.rs) | Native eventfd counters and shared Native and Browser timerfd generations, deadlines, expiration counts and readiness | Round timespec values up to wheel milliseconds, register callbacks, restore absolute deadlines and notify waiters |
 
 The C++ CPU/JIT and C# devices, host drivers, Binder implementation,
 remaining filesystem providers, Linux syscall decoding and global scheduler
