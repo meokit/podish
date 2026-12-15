@@ -3,12 +3,37 @@
 
 #include <algorithm>
 #include <chrono>
+#if FIBERCPU_AARCH64_WASM_JIT
+#include "jit/arm_direct_jit.h"
+#endif
 #if defined(__EMSCRIPTEN_PTHREADS__)
 #include <emscripten/atomic.h>
 #endif
 
 namespace {
 alignas(64) uint32_t words[fiberish::BrowserControlWordCount]{};
+
+// Runnable-path host interrupt bits mirrored from
+// Podish.Browser/frontend/public/interrupt-controller.mjs and
+// Podish.Browser/BrowserSabInterop.cs. Only managed runnable-path actions that
+// PollPendingInterrupts consumes between slices are actionable renewal stops.
+// Idle-only and page-consumed bits are deliberately omitted so a stale idle
+// flag cannot suppress renewal permanently:
+//   1 << 1 OutputReady, 1 << 5 LogReady, 1 << 9 TunnelOutput,
+//   1 << 11 DerpOutput, 1 << 13 ControlOutput: worker -> page/runtime-pump
+//     notifications consumed outside the managed runnable path.
+//   1 << 3 Timer, 1 << 4 SchedulerWake, 1 << 7 TimerControl: idle-path
+//     wake/timer bits that may remain set while runnable.
+//   1 << 14 JitReady: coalesced hint only; JIT readiness is checked below via
+//     the shared sequence/driver state rather than the possibly stale bit.
+constexpr uint32_t RenewalInputReady = 1u << 0;
+constexpr uint32_t RenewalOutputDrained = 1u << 2;
+constexpr uint32_t RenewalHttpRpc = 1u << 6;
+constexpr uint32_t RenewalTunnel = 1u << 8;
+constexpr uint32_t RenewalDerp = 1u << 10;
+constexpr uint32_t RenewalControl = 1u << 12;
+constexpr uint32_t RenewalRunnableMask =
+    RenewalInputReady | RenewalOutputDrained | RenewalHttpRpc | RenewalTunnel | RenewalDerp | RenewalControl;
 
 uint32_t Load(unsigned index) { return __atomic_load_n(&words[index], __ATOMIC_SEQ_CST); }
 
@@ -35,6 +60,29 @@ bool BrowserJitNeedsReceipt() {
 
 uintptr_t X86_BrowserSharedControlAddress() { return reinterpret_cast<uintptr_t>(words); }
 uint32_t X86_BrowserIrqTake(uint32_t mask) { return Take(mask); }
+
+// Read-only probe for managed mode-3 renewal. Workers may be active: it only
+// performs atomic loads, never clears or consumes an IRQ, and never invokes
+// PollWasmJit/ArmWasmJitPoll/ReapWasmAsync or host interrupt callbacks. Each
+// call performs a fresh load so an IRQ arriving between slices is observed at
+// the next renewal boundary.
+int X86_BrowserRenewalPending() {
+    // A flag may arrive after this load and before the caller renews; the next
+    // per-slice check observes it. Leaving the flag untouched preserves the
+    // scheduler's normal runnable PollPendingInterrupts consumption.
+    if (Load(fiberish::BrowserIrqFlags) & RenewalRunnableMask) return 1;
+#if FIBERCPU_AARCH64_WASM_JIT
+    if (fiberish::BrowserJitDriverReady()) {
+        // Driver active: pure shared-sequence reads, no JS boundary.
+        if (fiberish::BrowserJitNeedsReceipt()) return 1;
+    } else if (fiberish::ArmWasmJitNeedsEventLoop()) {
+        // Standalone qualification path without the independent driver; this
+        // is the existing read-only async-capacity query (no Poll/Reap).
+        return 1;
+    }
+#endif
+    return 0;
+}
 
 void X86_BrowserIrqSignal(uint32_t bits) {
     if (!bits) return;

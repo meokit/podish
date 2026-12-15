@@ -187,6 +187,39 @@ unsafe fn slice_service(target: *mut u8) -> i32 {
     unsafe { slice_i32(target, SLICE_SERVICE) }
 }
 
+/// True when the completed lane's own kernel slot records no direct kernel
+/// activity. C++ resets these activity fields when preparing each lane record.
+/// Raw test targets with `kernel.enabled == 0` also satisfy this check when no
+/// kernel work occurred. Only the completed target is read.
+unsafe fn kernel_activity_clear(target: *mut u8) -> bool {
+    unsafe {
+        // C++ resets an idle hint to -1. Zero-initialized raw ABI test targets
+        // use 0; treat both as idle and detect real hints on nonzero values.
+        let fd_hint = slice_kernel_i32(target, std::mem::offset_of!(BrowserKernel, fd_hint));
+        (fd_hint == -1 || fd_hint == 0)
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, last_pc)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, identities)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, fallbacks)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, queries)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, clocks)) == 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, address)) == 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, ticket)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, mask)) == 0
+            && slice_kernel_i32(target, std::mem::offset_of!(BrowserKernel, created)) == 0
+            && slice_kernel_i32(target, std::mem::offset_of!(BrowserKernel, woken)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, futexes)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, fd_calls)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, reads)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, dups)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, closes)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, preads)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, cross_closes)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, page_reads)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, deferred_nr)) == 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, deferred_reason)) == 0
+    }
+}
+
 unsafe fn primary_slice(base: *mut u8, lane: usize) -> *mut u8 {
     unsafe { base.add(lane * SLICE_STRIDE) }
 }
@@ -1071,6 +1104,10 @@ unsafe fn continuation_aliases_running(
 
 struct BrowserRound {
     count: u32,
+    /// True only for a full hosted pool submission: at least two pool lanes,
+    /// count equals the configured pool lane count, and every primary lane is
+    /// active with no holes.
+    full_active: bool,
     plan: *mut BrowserLeasePlan,
     fresh_cap: u32,
     cand_base: *mut u8,
@@ -1087,6 +1124,10 @@ struct BrowserRound {
     failed: bool,
     stop_new: bool,
     fresh_jobs: u32,
+    /// Set once any completion retires its lane without a fresh tracked job
+    /// (renewal or bounded continuation). No further mode-3 renewal is allowed
+    /// for this submission after that point.
+    renewal_closed: bool,
 }
 
 fn within_horizon(round: &BrowserRound) -> bool {
@@ -1303,8 +1344,11 @@ unsafe fn begin_round(
             write_slice_u32(target, SLICE_EXECUTED_WORK, 0);
         }
     }
+    let all_lanes = (1u32 << count) - 1;
+    let full_active = core.lanes >= 2 && count == core.lanes as u32 && active_mask == all_lanes;
     let mut round = BrowserRound {
         count,
+        full_active,
         plan,
         fresh_cap,
         cand_base,
@@ -1321,6 +1365,7 @@ unsafe fn begin_round(
         failed: false,
         stop_new: false,
         fresh_jobs: 0,
+        renewal_closed: false,
     };
     for lane in 0..count as usize {
         if active_mask & (1u32 << lane) == 0 {
@@ -1357,6 +1402,7 @@ fn process_completion(
     core: &Arc<BrowserPoolCore>,
     round: &mut BrowserRound,
     completion: TrackedCompletion,
+    allow_renewal: bool,
 ) {
     let lane = completion.lane() as usize;
     if lane >= MAX_LANES as usize
@@ -1370,6 +1416,15 @@ fn process_completion(
         }
         return;
     }
+    let all_lanes_mask = (1u32 << round.count) - 1;
+    let renewal_window = allow_renewal
+        && round.full_active
+        && round.plan.is_null()
+        && !round.renewal_closed
+        && !round.failed
+        && !round.stop_new
+        && round.running == all_lanes_mask
+        && core.pool.state() == PoolState::Running;
     let expected_generation = round.lanes[lane].submission_generation;
     let expected_payload = round.lanes[lane].payload;
     let envelope_valid = completion.pool_generation() == core.generation
@@ -1377,6 +1432,10 @@ fn process_completion(
         && completion.payload() == expected_payload;
     let phase = completion.phase();
     round.running &= !(1u32 << lane);
+    let prior_renewal_closed = round.renewal_closed;
+    // Any completion retires its lane unless it successfully starts a fresh
+    // tracked job below; success restores the previous open/closed state.
+    round.renewal_closed = true;
     let was_initial = round.lanes[lane].initial;
     if round.failed {
         return;
@@ -1434,6 +1493,52 @@ fn process_completion(
         round.lanes[lane].available_cpu = result.pinned_cpu;
         round.lanes[lane].allow_leases = primary_can_followup(&result);
     }
+    let mode3_live_stop = if allow_renewal {
+        core.stop_requested(lane as u32)
+    } else {
+        0
+    };
+    if allow_renewal {
+        // Live stop is respected even when the ordinary 2ms horizon has
+        // already elapsed.
+        if mode3_live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS) != 0 {
+            round.stop_new = true;
+            return;
+        }
+        if renewal_window
+            && !round.failed
+            && !round.stop_new
+            && round.lanes[lane].is_primary_target
+            && pure_budget_can_continue(&result)
+            && result.stop_requested == 0
+            && unsafe { slice_u32(target, SLICE_CONTINUATION_LIMIT) } > 0
+            && unsafe { kernel_activity_clear(target) }
+        {
+            // One fresh tracked resubmission of the same primary target on
+            // the same lane, beyond the ordinary per-lane slice/continuation
+            // caps and wall horizon. Account it against the ordinary budgets
+            // so later mode-1/mode-0 calls never gain extra continuation.
+            round.lanes[lane].continuation_count =
+                round.lanes[lane].continuation_count.saturating_add(1);
+            round.fresh_jobs = round.fresh_jobs.saturating_add(1);
+            let payload = encode_primary(lane, round.lanes[lane].job_pinned_cpu);
+            if start_tracked_job(
+                core,
+                &mut round.lanes,
+                &mut round.running,
+                lane,
+                payload,
+                false,
+            ) {
+                round.renewal_closed = prior_renewal_closed;
+            } else {
+                round.failed = true;
+                round.stop_new = true;
+                core.pool.stop();
+            }
+            return;
+        }
+    }
     if round.failed
         || round.stop_new
         || round.fresh_jobs >= round.fresh_cap
@@ -1441,7 +1546,11 @@ fn process_completion(
     {
         return;
     }
-    let live_stop = core.stop_requested(lane as u32);
+    let live_stop = if allow_renewal {
+        mode3_live_stop
+    } else {
+        core.stop_requested(lane as u32)
+    };
     if live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS) != 0 {
         round.stop_new = true;
         return;
@@ -1498,6 +1607,7 @@ fn process_completion(
                     false,
                 ) {
                     round.fresh_jobs = round.fresh_jobs.saturating_add(1);
+                    round.renewal_closed = prior_renewal_closed;
                     scheduled = true;
                 } else {
                     round.failed = true;
@@ -1546,6 +1656,7 @@ fn process_completion(
                 core.pool.stop();
             } else {
                 round.fresh_jobs = round.fresh_jobs.saturating_add(1);
+                round.renewal_closed = prior_renewal_closed;
             }
         }
     }
@@ -1575,14 +1686,18 @@ fn pending_or_drained(core: &Arc<BrowserPoolCore>, round: &BrowserRound) -> i32 
 /// completion. Reaching that closed-and-drained state with stale `running` bits
 /// is treated as failure with all started tickets gone rather than waiting again
 /// forever on a failed/closed pool.
-fn wait_and_process_one(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound) -> bool {
+fn wait_and_process_one(
+    core: &Arc<BrowserPoolCore>,
+    round: &mut BrowserRound,
+    allow_renewal: bool,
+) -> bool {
     let Some(completion) = core.pool.wait_any() else {
         round.failed = true;
         round.stop_new = true;
         round.running = 0;
         return false;
     };
-    process_completion(core, round, completion);
+    process_completion(core, round, completion, allow_renewal);
     true
 }
 
@@ -1591,7 +1706,7 @@ fn wait_and_process_one(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound) -
 fn drain_round(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound) -> i32 {
     round.stop_new = true;
     while round.running != 0 {
-        if !wait_and_process_one(core, round) {
+        if !wait_and_process_one(core, round, false) {
             break;
         }
     }
@@ -1607,16 +1722,22 @@ fn advance_owned_round(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound, mo
             let Some(completion) = core.pool.take_any() else {
                 return 2;
             };
-            process_completion(core, round, completion);
+            process_completion(core, round, completion, false);
             pending_or_drained(core, round)
         }
         1 => {
-            if !wait_and_process_one(core, round) {
+            if !wait_and_process_one(core, round, false) {
                 return 0;
             }
             pending_or_drained(core, round)
         }
         2 => drain_round(core, round),
+        3 => {
+            if !wait_and_process_one(core, round, true) {
+                return 0;
+            }
+            pending_or_drained(core, round)
+        }
         _ => -1,
     }
 }
@@ -1691,10 +1812,18 @@ pub unsafe extern "C" fn fk_browser_pool_begin(
 /// Advance one active owner submission.
 ///
 /// Modes: 0 nonblocking try one completion; 1 wait for one completion; 2 stop
-/// admitting fresh jobs and drain all started jobs to terminal. Returns -1 for
+/// admitting fresh jobs and drain all started jobs to terminal; 3
+/// WaitRenewOne, like mode 1, consumes at most one tracked completion via a
+/// level wait and, only for an eligible full hosted pure-budget AArch64 round,
+/// allows one fresh tracked resubmission of the same primary target on the same
+/// lane beyond the ordinary per-lane work/slice caps and wall horizon. Once any
+/// lane retires without renewing, no later mode-3 call renews this submission.
+/// Mode 3 ineligible behaves like mode 1 using the prior bounded policy; it
+/// never grants later calls extra continuation budget. Returns -1 for
 /// invalid/busy/stale calls without touching state, 0 failure fully drained,
 /// 1 success fully drained, 2 pending with no progress, 3 pending after
-/// processing one completion (possibly resubmitted).
+/// processing one completion (possibly resubmitted). Modes 4 and above are
+/// invalid.
 ///
 /// # Safety
 /// `handle` must be a live pointer returned by `fk_browser_pool_create` and
@@ -1710,7 +1839,7 @@ pub unsafe extern "C" fn fk_browser_pool_advance(
     ticket: u64,
     mode: u32,
 ) -> i32 {
-    if handle.is_null() || ticket == 0 || ticket == RESERVED_TICKET || mode > 2 {
+    if handle.is_null() || ticket == 0 || ticket == RESERVED_TICKET || mode > 3 {
         return -1;
     }
     let handle = unsafe { &*handle.cast::<BrowserPoolHandle>() };

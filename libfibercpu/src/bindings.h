@@ -34,6 +34,15 @@ uintptr_t X86_BrowserSharedControlAddress();
 uint32_t X86_BrowserIrqTake(uint32_t mask);
 uint32_t X86_BrowserIrqWait(uint32_t mask, int timeout_ms);
 void X86_BrowserIrqSignal(uint32_t bits);
+// Read-only host/JIT pending probe for managed Browser mode-3 renewal. Safe
+// while workers are active: atomically loads BrowserIrqFlags without
+// consuming/clearing any IRQ, and checks JIT receipt/event-loop state without
+// PollWasmJit/Reap or host callbacks. Nonzero means actionable runnable-path
+// host work (input ready, output drained, HTTP RPC, tunnel/DERP/control) or
+// JIT work is pending. Idle-only IRQ bits (timer, scheduler wake, timer control)
+// and page-consumed output/log/JIT-ready hint bits are ignored so stale flags
+// cannot disable renewal permanently.
+int X86_BrowserRenewalPending();
 
 typedef struct {
     uint32_t guest_page;
@@ -193,9 +202,18 @@ BrowserSmpPool* AArch64_CreateBrowserPoolChecked(int lanes, uint32_t version, ui
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool);
 uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget,
                                    uint32_t max_us, AArch64_RoundStop* stop, BrowserLeasePlan* plan);
-// mode: 0 nonblocking try one completion, 1 wait for one completion, 2 drain all started jobs.
-// Returns -1 invalid/stale/busy, 0 failure drained, 1 success drained, 2 pending no progress,
-// 3 pending after one completion.
+// mode: 0 nonblocking try one completion, 1 wait for one completion, 2 drain all
+// started jobs (always terminal), 3 WaitRenewOne: like mode 1, wait for at most one
+// tracked completion and, only for an eligible full hosted pure-budget AArch64
+// round (no plan/leases/mixed/stepping, positive continuation limit, all primary
+// lanes active and outstanding, no failure/stop/kernel activity), permit one fresh
+// tracked resubmission of the same primary target on the same lane beyond the
+// ordinary per-lane caps and wall horizon. Once any lane retires without renewing,
+// no later mode-3 call renews the submission. Ineligible mode 3 behaves like mode 1
+// using the prior bounded policy and never grants later calls extra budget. Modes
+// 4 and above are invalid. Returns -1 invalid/stale/busy, 0 failure drained,
+// 1 success drained, 2 pending no progress, 3 pending after one completion
+// (possibly resubmitted).
 int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t mode);
 #endif
 // Only the faulting callback may install. The caller owns a fresh pooled

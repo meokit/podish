@@ -112,8 +112,12 @@ bool BrowserLane::Execute(BrowserSmpSlice* target, uint64_t task, uint64_t dispa
     FiberCpuSliceResultV1 result{};
     const bool request_valid = task != 0 && dispatch_generation != 0 && address_space != 0;
     const int ok = request_valid ? FiberCpu_RunSliceV1(&request, &result) : 0;
-    const auto elapsed = static_cast<uint32_t>((emscripten_get_now() - start) * 1000);
     constexpr uint32_t kMaxElapsed = ~uint32_t{0};
+    const double elapsed_now = (emscripten_get_now() - start) * 1000.0;
+    const uint32_t elapsed =
+        !(elapsed_now > 0.0)
+            ? 0u
+            : (elapsed_now >= static_cast<double>(kMaxElapsed) ? kMaxElapsed : static_cast<uint32_t>(elapsed_now));
     target->elapsed_us = elapsed > kMaxElapsed - target->elapsed_us ? kMaxElapsed : target->elapsed_us + elapsed;
     const bool accepted = ok == 1 && result.size == sizeof(FiberCpuSliceResultV1) &&
                           result.version == FIBER_CPU_SLICE_ABI_VERSION && result.exit <= FIBER_CPU_SLICE_EXIT_STOP &&
@@ -350,6 +354,11 @@ extern "C" BrowserPoolHandle* fk_browser_pool_create(uint32_t lanes, const Brows
 extern "C" int32_t fk_browser_pool_destroy(BrowserPoolHandle* handle);
 extern "C" uint64_t fk_browser_pool_begin(BrowserPoolHandle* handle, uint32_t active_mask, uint32_t count,
                                           size_t payload, BrowserLeasePlan* plan, uint64_t dispatch_generation);
+// mode: 0 try one completion, 1 wait one completion, 2 drain all started jobs,
+// 3 WaitRenewOne (wait one completion and permit one same-primary renewal in an
+// eligible full hosted pure-budget round). Modes 4+ are rejected. Returns -1
+// invalid/stale/busy, 0 failure drained, 1 success drained, 2 pending no
+// progress, 3 pending after one completion (possibly resubmitted).
 extern "C" int fk_browser_pool_advance(BrowserPoolHandle* handle, uint64_t ticket, uint32_t mode);
 extern "C" void fk_browser_pool_resume(uint32_t resume_id);
 extern "C" int fk_browser_pool_failed_lane(BrowserPoolHandle* handle);
@@ -748,6 +757,7 @@ uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices
         kernel.identities = kernel.fallbacks = kernel.queries = kernel.clocks = 0;
         kernel.address = kernel.ticket = 0;
         kernel.mask = kernel.futexes = kernel.fd_calls = 0;
+        kernel.reads = 0;
         kernel.fd_hint = -1;
         kernel.dups = kernel.closes = kernel.preads = 0;
         kernel.cross_closes = kernel.page_reads = 0;
@@ -793,11 +803,17 @@ uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices
     return ticket;
 }
 
+// mode: 0 nonblocking try one completion, 1 wait for one completion, 2 drain
+// all started jobs (always terminal), 3 WaitRenewOne (like mode 1, consuming at
+// most one completion via level wait, with one fresh same-lane primary renewal
+// only for an eligible full hosted pure-budget round). Modes 4+ are invalid.
+// Returns -1 invalid/stale/busy, 0 failure drained, 1 success drained, 2 pending
+// no progress, 3 pending after one completion (possibly resubmitted).
 int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t mode) {
     if (!pool) return -1;
     if (!BrowserOwnerThread(pool)) return -1;
     if (fiberish::browser_lane) return -1;
-    if (!pool->rust || pool->orphaned || ticket == 0 || mode > 2) return -1;
+    if (!pool->rust || pool->orphaned || ticket == 0 || mode > 3) return -1;
     auto& submission = pool->active;
     if (submission.state.load(std::memory_order_acquire) != BrowserActiveSubmission::Active ||
         submission.ticket.load(std::memory_order_acquire) != ticket)

@@ -308,6 +308,45 @@ struct ProbeIndependentGate {
     }
 };
 
+struct ProbeRenewGate {
+    static constexpr uint32_t MaxLanes = 4;
+    static constexpr uint32_t NoHeldLane = 0xffffffffu;
+    std::atomic<uint32_t> execute[MaxLanes];
+    std::atomic<unsigned> thread[MaxLanes];
+    std::atomic<unsigned> expected_thread[MaxLanes];
+    std::atomic<uint32_t> held_entered;
+    std::atomic<uint32_t> held_returned;
+    std::atomic<uint32_t> release;
+    std::atomic<uint32_t> timed_out;
+    std::atomic<uint32_t> violation;
+    uint32_t lanes = 0;
+    uint32_t held_lane = NoHeldLane;
+    uint32_t fast_lane = 0;
+    uint32_t held_allowed = 1;
+
+    void reset(uint32_t lane_count, uint32_t held, uint32_t fast) {
+        lanes = lane_count;
+        held_lane = held;
+        fast_lane = fast;
+        held_allowed = 1;
+        for (uint32_t i = 0; i < MaxLanes; ++i) {
+            execute[i].store(0, std::memory_order_relaxed);
+            thread[i].store(0, std::memory_order_relaxed);
+            expected_thread[i].store(0, std::memory_order_relaxed);
+        }
+        held_entered.store(0, std::memory_order_relaxed);
+        held_returned.store(0, std::memory_order_relaxed);
+        release.store(0, std::memory_order_relaxed);
+        timed_out.store(0, std::memory_order_relaxed);
+        violation.store(0, std::memory_order_relaxed);
+    }
+
+    void bind_threads(const uint32_t* threads) {
+        for (uint32_t i = 0; i < MaxLanes; ++i)
+            expected_thread[i].store(threads[i], std::memory_order_release);
+    }
+};
+
 struct ProbePoolHookState {
     int bind[4]{};
     int pump[4]{};
@@ -322,6 +361,8 @@ struct ProbePoolHookState {
     unsigned execute_thread[4]{};
     unsigned close_thread[4]{};
     ProbeIndependentGate* independent = nullptr;
+    ProbeRenewGate* renew = nullptr;
+    int stop_requested_value = 0;
     int reentrant_armed = 0;
     int reentrant_fired = 0;
     void* reentrant_handle = nullptr;
@@ -384,6 +425,55 @@ static size_t ProbeEncodedPrimaryPayload(uint32_t lane) {
     // Production encodes primary kind 0, target index lane, and pinned CPU.
     // All probe targets have enabled=0, so the coordinator pins lane to lane.
     return (static_cast<size_t>(lane) << 2) | (static_cast<size_t>(lane) << 6);
+}
+
+static int ProbeRenewExecute(ProbePoolHookState* state, uint32_t lane, size_t payload, BrowserStepResult* out) {
+    auto& gate = *state->renew;
+    if (!out) {
+        gate.violation.fetch_or(1u, std::memory_order_relaxed);
+        return 0;
+    }
+    *out = {};
+    if (lane >= ProbeRenewGate::MaxLanes || lane >= gate.lanes) {
+        gate.violation.fetch_or(1u, std::memory_order_relaxed);
+        return 0;
+    }
+    if (payload != ProbeEncodedPrimaryPayload(lane))
+        gate.violation.fetch_or(32u, std::memory_order_relaxed);
+    const uint32_t count = gate.execute[lane].fetch_add(1, std::memory_order_acq_rel) + 1;
+    const unsigned observed_thread = ProbeThreadId();
+    gate.thread[lane].store(observed_thread, std::memory_order_release);
+    const unsigned expected_thread = gate.expected_thread[lane].load(std::memory_order_acquire);
+    if (expected_thread != 0 && observed_thread != expected_thread)
+        gate.violation.fetch_or(2u, std::memory_order_relaxed);
+    if (lane == gate.held_lane) {
+        if (count > gate.held_allowed)
+            gate.violation.fetch_or(4u, std::memory_order_relaxed);
+        gate.held_entered.store(1, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            if (gate.release.load(std::memory_order_acquire) != 0)
+                break;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                gate.timed_out.store(1, std::memory_order_release);
+                break;
+            }
+            std::this_thread::yield();
+        }
+        gate.held_returned.store(1, std::memory_order_release);
+    }
+    // Clean positive-work pure BUDGET for every primary execution. No slice
+    // reads here: only owner-published outputs are read after terminal.
+    out->accepted = 1u;
+    out->exit = 0u; // FIBER_CPU_SLICE_EXIT_BUDGET
+    out->consumed_work = 1u;
+    out->stop_requested = 0u;
+    out->service = 0;
+    out->interrupt_vector = -1;
+    out->promoted = 0u;
+    out->tid = 100 + static_cast<int32_t>(lane);
+    out->pinned_cpu = lane;
+    return 1;
 }
 
 static int ProbeIndependentExecute(ProbePoolHookState* state, uint32_t lane, size_t payload, BrowserStepResult* out) {
@@ -512,6 +602,8 @@ extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t paylo
     }
     if (state && state->independent)
         return ProbeIndependentExecute(state, lane, payload, out);
+    if (state && state->renew)
+        return ProbeRenewExecute(state, lane, payload, out);
     int ok = 0;
     if (state && lane < 4)
         ok = state->fail_lane >= 0 && lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
@@ -536,7 +628,7 @@ extern "C" int ProbePoolStopRequestedHook(void* context, uint32_t lane) {
             fk_browser_pool_begin(state->reentrant_handle, state->reentrant_mask, state->reentrant_count,
                                   state->reentrant_payload, nullptr, state->reentrant_generation);
     }
-    return 0;
+    return state->stop_requested_value;
 }
 
 ProbePoolHooks ProbePoolHooksFor(ProbePoolHookState* state) {
@@ -2009,7 +2101,7 @@ void TestBrowserPendingDispatch() {
         require_gate(AArch64_AdvanceBrowserRound(pool, ticket + 1, 1) == -1, "wrong-ticket");
         if (previous_pool_ticket != 0)
             require_gate(AArch64_AdvanceBrowserRound(pool, previous_pool_ticket, 0) == -1, "foreign-ticket");
-        require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 3) == -1, "invalid-mode3");
+        require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 4) == -1, "invalid-mode4");
         require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 0xffffffffu) == -1, "invalid-mode-max");
 
         require_gate(AArch64_BeginBrowserRound(pool, slices, static_cast<int>(lane_count), 64, 0, stop, nullptr) == 0,
@@ -2069,6 +2161,16 @@ void TestBrowserPendingDispatch() {
         assert(AArch64_AdvanceBrowserRound(pool, empty_ticket, 1) == 1);
         assert(AArch64_AdvanceBrowserRound(pool, empty_ticket, 1) == -1);
         assert(AArch64_AdvanceBrowserRound(pool, ticket, 1) == -1);
+        // Real C++ API mode 3 on a valid zero-active ticket is accepted and
+        // reaches the same clean drained terminal state as mode 1.
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t empty_renew_ticket =
+            AArch64_BeginBrowserRound(pool, holes, static_cast<int>(lane_count), 16, 0, stop, nullptr);
+        assert(empty_renew_ticket != 0);
+        note_ticket(empty_renew_ticket);
+        assert(AArch64_AdvanceBrowserRound(pool, empty_renew_ticket, 3) == 1);
+        assert(AArch64_AdvanceBrowserRound(pool, empty_renew_ticket, 3) == -1);
+        assert(AArch64_AdvanceBrowserRound(pool, ticket, 3) == -1);
 
         AArch64_DestroyBrowserPool(pool);
         assert(ProbeLivePthreadCountJs() == 0);
@@ -2079,7 +2181,8 @@ void TestBrowserPendingDispatch() {
         X86_DestroyRun(run);
         std::printf("[b28] browser pending dispatch progress lanes=%u held_lane=%u\n", lane_count, held_lane);
     }
-    assert(ticket_count == 4);
+    assert(ticket_count == 6);
+    std::printf("[b28] browser cpp mode3 zero-active ok lanes=2,4\n");
     std::printf("[b28] browser pending dispatch ok lanes=2,4\n");
 }
 
@@ -2145,6 +2248,469 @@ void TestBrowserActiveDestroy() {
         X86_DestroyRun(run);
     }
     std::printf("[b28] browser active destroy ok lanes=2,4\n");
+}
+
+void TestBrowserRenewalPending() {
+    // BrowserSabInterop.cs: IrqInputReady = 1 << 0, IrqOutputDrained = 1 << 2.
+    constexpr uint32_t InputReady = 1u << 0;
+    constexpr uint32_t OutputDrained = 1u << 2;
+    assert(X86_BrowserRenewalPending() == 0);
+    X86_BrowserIrqSignal(InputReady);
+    assert(X86_BrowserRenewalPending() != 0);
+    assert(X86_BrowserRenewalPending() != 0);
+    assert(X86_BrowserIrqTake(InputReady) == InputReady);
+    assert(X86_BrowserIrqTake(InputReady) == 0);
+    assert(X86_BrowserRenewalPending() == 0);
+    X86_BrowserIrqSignal(OutputDrained);
+    assert(X86_BrowserRenewalPending() != 0);
+    assert(X86_BrowserRenewalPending() != 0);
+    assert(X86_BrowserIrqTake(OutputDrained) == OutputDrained);
+    assert(X86_BrowserIrqTake(OutputDrained) == 0);
+    assert(X86_BrowserRenewalPending() == 0);
+    std::printf("[b28] browser renewal pending ok input=1 output_drained=4\n");
+}
+
+void TestBrowserMode3Renewal() {
+    assert(ProbeLivePthreadCountJs() == 0);
+    constexpr uint32_t FreshCompletionTarget = 12;
+    // One initial completion plus the fresh resubmission after the 12th
+    // fresh completion must have started; this proves at least 12 fresh
+    // completions were consumed by mode 3 owner visits before release.
+    constexpr uint32_t FastExecuteThreshold = 1u + FreshCompletionTarget + 1u;
+    for (uint32_t lane_count : {2u, 4u}) {
+        const uint32_t held_lane = lane_count - 1;
+        const uint32_t fast_lane = 0;
+        const uint32_t active_mask = (1u << lane_count) - 1u;
+        ProbeRenewGate gate;
+        ProbePoolHookState state{};
+        state.owner_thread = ProbeThreadId();
+        state.renew = &gate;
+        auto hooks = ProbePoolHooksFor(&state);
+        uint32_t threads[4]{};
+        int32_t status = -1;
+        void* pool = fk_browser_pool_create(lane_count, &hooks, threads, &status);
+        assert(pool && status == 1);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(lane_count));
+        gate.reset(lane_count, held_lane, fast_lane);
+        gate.bind_threads(threads);
+        uint32_t owner_calls = 0;
+        auto release_gate = [&] { gate.release.store(1, std::memory_order_release); };
+        auto require_mode3 = [&](bool condition, const char* check) {
+            if (!condition) {
+                release_gate();
+                std::printf(
+                    "[b28] mode3-failure lanes=%u check=%s owner_calls=%u execute=%u,%u,%u,%u "
+                    "held_entered=%u held_returned=%u release=%u violation=0x%x timed_out=%u\n",
+                    lane_count, check, owner_calls, gate.execute[0].load(std::memory_order_acquire),
+                    gate.execute[1].load(std::memory_order_acquire), gate.execute[2].load(std::memory_order_acquire),
+                    gate.execute[3].load(std::memory_order_acquire), gate.held_entered.load(std::memory_order_acquire),
+                    gate.held_returned.load(std::memory_order_acquire), gate.release.load(std::memory_order_acquire),
+                    gate.violation.load(std::memory_order_acquire), gate.timed_out.load(std::memory_order_acquire));
+                assert(condition);
+            }
+        };
+        auto init_full = [&](BrowserSmpSlice* target, uintptr_t base, uint32_t continuation_limit,
+                             uint32_t round_max_us) {
+            for (uint32_t i = 0; i < 4; ++i)
+                target[i] = {};
+            for (uint32_t i = 0; i < lane_count; ++i) {
+                target[i].state = reinterpret_cast<EmuState*>(base * (i + 1));
+                target[i].kernel.tid = 100 + static_cast<int32_t>(i);
+                target[i].kernel.enabled = 0;
+                target[i].continuation_limit = continuation_limit;
+                target[i].round_max_us = round_max_us;
+            }
+        };
+
+        BrowserSmpSlice slices[4]{};
+        // Old 2ms continuation horizon expires during the bounded wait below
+        // before the first mode 3 owner visit.
+        init_full(slices, 0x9000, 1, 1000);
+        const uint64_t ticket =
+            fk_browser_pool_begin(pool, active_mask, lane_count, reinterpret_cast<size_t>(slices), nullptr, 1);
+        if (!ticket)
+            std::printf("[b28] mode3-begin-failure lanes=%u\n", lane_count);
+        require_mode3(ticket != 0, "begin");
+        if (!ticket)
+            return;
+
+        const auto held_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (gate.held_entered.load(std::memory_order_acquire) == 0 &&
+               std::chrono::steady_clock::now() < held_deadline)
+            std::this_thread::yield();
+        require_mode3(gate.held_entered.load(std::memory_order_acquire) == 1, "held-entered");
+        // Bounded wait (not a timing assertion) to make the legacy 2ms
+        // continuation horizon deterministically expired before mode 3.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        for (uint32_t step = 0;; ++step) {
+            const uint32_t fast_started = gate.execute[fast_lane].load(std::memory_order_acquire);
+            bool all_started = true;
+            for (uint32_t i = 0; i < lane_count; ++i)
+                if (gate.execute[i].load(std::memory_order_acquire) == 0)
+                    all_started = false;
+            if (fast_started >= FastExecuteThreshold && all_started)
+                break;
+            if (step >= 1'000'000u) {
+                require_mode3(false, "step-bound");
+                return;
+            }
+            const int rc = fk_browser_pool_advance(pool, ticket, 3);
+            ++owner_calls;
+            if (rc != 3) {
+                release_gate();
+                std::printf(
+                    "[b28] mode3-advance-failure lanes=%u rc=%d owner_calls=%u fast=%u execute=%u,%u,%u,%u\n",
+                    lane_count, rc, owner_calls, gate.execute[fast_lane].load(std::memory_order_acquire),
+                    gate.execute[0].load(std::memory_order_acquire), gate.execute[1].load(std::memory_order_acquire),
+                    gate.execute[2].load(std::memory_order_acquire), gate.execute[3].load(std::memory_order_acquire));
+                assert(rc == 3);
+            }
+            if (gate.violation.load(std::memory_order_acquire) != 0 ||
+                gate.timed_out.load(std::memory_order_acquire) != 0) {
+                require_mode3(false, "worker-failure");
+                return;
+            }
+        }
+        for (uint32_t i = 0; i < lane_count; ++i)
+            require_mode3(gate.execute[i].load(std::memory_order_acquire) >= 1, "all-lanes-executed");
+        require_mode3(gate.violation.load(std::memory_order_acquire) == 0, "violation");
+        require_mode3(gate.timed_out.load(std::memory_order_acquire) == 0, "timed-out");
+        require_mode3(gate.held_entered.load(std::memory_order_acquire) == 1, "held-entered-before-release");
+        require_mode3(gate.held_returned.load(std::memory_order_acquire) == 0, "held-still-blocked");
+        require_mode3(gate.release.load(std::memory_order_acquire) == 0, "release-still-closed");
+        require_mode3(gate.execute[held_lane].load(std::memory_order_acquire) == 1, "held-single-execute");
+        require_mode3(gate.execute[fast_lane].load(std::memory_order_acquire) >= FastExecuteThreshold,
+                      "fast-fresh-completions");
+        require_mode3(owner_calls >= 1u + FreshCompletionTarget, "owner-calls");
+        require_mode3(gate.thread[held_lane].load(std::memory_order_acquire) == threads[held_lane], "held-thread");
+        require_mode3(gate.thread[fast_lane].load(std::memory_order_acquire) == threads[fast_lane], "fast-thread");
+
+        const uint32_t fast_before_release = gate.execute[fast_lane].load(std::memory_order_acquire);
+        release_gate();
+        uint32_t before_mode2[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_mode2[i] = gate.execute[i].load(std::memory_order_acquire);
+        const int drain_rc = fk_browser_pool_advance(pool, ticket, 2);
+        if (drain_rc != 1)
+            std::printf("[b28] mode3-drain-failure lanes=%u rc=%d\n", lane_count, drain_rc);
+        assert(drain_rc == 1);
+        for (uint32_t mode : {0u, 1u, 2u, 3u}) {
+            const int stale_rc = fk_browser_pool_advance(pool, ticket, mode);
+            assert(stale_rc == -1);
+        }
+
+        uint32_t after_mode2[4]{};
+        uint32_t total_drain_delta = 0;
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            after_mode2[i] = gate.execute[i].load(std::memory_order_acquire);
+            assert(after_mode2[i] >= before_mode2[i]);
+            assert(after_mode2[i] - before_mode2[i] <= 1u);
+            total_drain_delta += after_mode2[i] - before_mode2[i];
+            assert(gate.held_entered.load(std::memory_order_acquire) == 1);
+            assert(gate.held_returned.load(std::memory_order_acquire) == 1);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            assert(slices[i].state == reinterpret_cast<EmuState*>(uintptr_t{0x9000} * (i + 1)));
+            assert(slices[i].kernel.tid == 100 + static_cast<int32_t>(i));
+            assert(slices[i].continuation_limit == 1);
+            assert(slices[i].executed_lane == i + 1);
+            assert(slices[i].executed_work == after_mode2[i]);
+            assert(slices[i].service == 0);
+            assert(state.execute[i] == static_cast<int>(after_mode2[i]));
+            assert(state.execute_thread[i] == threads[i]);
+            assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+        }
+        assert(total_drain_delta <= lane_count);
+        assert(after_mode2[fast_lane] >= FastExecuteThreshold);
+        assert(after_mode2[fast_lane] >= fast_before_release);
+        assert(after_mode2[held_lane] == 1u);
+        std::printf("[b28] browser mode3 renew progress lanes=%u fast=%u owner_calls=%u\n", lane_count,
+                    after_mode2[fast_lane], owner_calls);
+
+        // Same pool reuse after mode 2 drain.
+        int before_reuse[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_reuse[i] = state.execute[i];
+        gate.reset(lane_count, ProbeRenewGate::NoHeldLane, fast_lane);
+        gate.bind_threads(threads);
+        BrowserSmpSlice reuse[4]{};
+        init_full(reuse, 0xa000, 0, 0);
+        const int reuse_rc =
+            ProbePoolRunSync(pool, active_mask, lane_count, reinterpret_cast<size_t>(reuse), nullptr, 2);
+        assert(reuse_rc == 1);
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            assert(gate.execute[i].load(std::memory_order_acquire) == 1);
+            assert(state.execute[i] == before_reuse[i] + 1);
+            assert(state.execute_thread[i] == threads[i]);
+            assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            assert(reuse[i].state == reinterpret_cast<EmuState*>(uintptr_t{0xa000} * (i + 1)));
+            assert(reuse[i].kernel.tid == 100 + static_cast<int32_t>(i));
+            assert(reuse[i].executed_lane == i + 1);
+            assert(reuse[i].executed_work == 1);
+            assert(reuse[i].service == 0);
+        }
+
+        // Ineligible partial active mask (hole): mode 3 uses prior bounded mode
+        // 1 policy, renewing once for continuation_limit=1 then draining.
+        int before_partial[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_partial[i] = state.execute[i];
+        gate.reset(lane_count, ProbeRenewGate::NoHeldLane, fast_lane);
+        gate.bind_threads(threads);
+        BrowserSmpSlice partial[4]{};
+        partial[0].state = reinterpret_cast<EmuState*>(uintptr_t{0xb000});
+        partial[0].kernel.tid = 100;
+        partial[0].continuation_limit = 1;
+        partial[0].round_max_us = 0;
+        const uint64_t partial_ticket =
+            fk_browser_pool_begin(pool, 1u, lane_count, reinterpret_cast<size_t>(partial), nullptr, 3);
+        assert(partial_ticket != 0);
+        assert(fk_browser_pool_advance(pool, partial_ticket, 3) == 3);
+        assert(fk_browser_pool_advance(pool, partial_ticket, 3) == 1);
+        assert(fk_browser_pool_advance(pool, partial_ticket, 3) == -1);
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            const uint32_t expected = i == 0 ? 2u : 0u;
+            assert(gate.execute[i].load(std::memory_order_acquire) == expected);
+            assert(state.execute[i] == before_partial[i] + static_cast<int>(expected));
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            if (i == 0) {
+                assert(partial[i].executed_lane == 1);
+                assert(partial[i].executed_work == 2);
+                assert(partial[i].service == 0);
+                assert(state.execute_thread[i] == threads[i]);
+                assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+            } else {
+                assert(partial[i].state == nullptr);
+                assert(partial[i].kernel.tid == 0);
+                assert(partial[i].executed_lane == 0);
+                assert(partial[i].executed_work == 0);
+            }
+        }
+
+        // Ineligible full pool without positive continuation permission: mode
+        // 3 behaves like mode 1, consuming one completion per call without
+        // resubmission and returning 1 on the final completion.
+        int before_no_perm[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_no_perm[i] = state.execute[i];
+        gate.reset(lane_count, ProbeRenewGate::NoHeldLane, fast_lane);
+        gate.bind_threads(threads);
+        BrowserSmpSlice no_perm[4]{};
+        init_full(no_perm, 0xc000, 0, 0);
+        const uint64_t no_perm_ticket =
+            fk_browser_pool_begin(pool, active_mask, lane_count, reinterpret_cast<size_t>(no_perm), nullptr, 4);
+        assert(no_perm_ticket != 0);
+        uint32_t no_perm_calls = 0;
+        int no_perm_rc = 3;
+        while (no_perm_rc == 3) {
+            no_perm_rc = fk_browser_pool_advance(pool, no_perm_ticket, 3);
+            ++no_perm_calls;
+            assert(no_perm_calls <= lane_count);
+            assert(no_perm_rc == 3 || no_perm_rc == 1);
+        }
+        assert(no_perm_rc == 1);
+        assert(no_perm_calls == lane_count);
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            assert(gate.execute[i].load(std::memory_order_acquire) == 1);
+            assert(state.execute[i] == before_no_perm[i] + 1);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            assert(no_perm[i].state == reinterpret_cast<EmuState*>(uintptr_t{0xc000} * (i + 1)));
+            assert(no_perm[i].executed_lane == i + 1);
+            assert(no_perm[i].executed_work == 1);
+            assert(no_perm[i].service == 0);
+            assert(state.execute_thread[i] == threads[i]);
+            assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+        }
+
+        // One mode 3 renewal must not grant later mode 1 calls extra
+        // continuation budget. The first mode 3 visit renews at most one role;
+        // subsequent mode 1 calls use the bounded per-slice cap only.
+        int before_later[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_later[i] = state.execute[i];
+        gate.reset(lane_count, ProbeRenewGate::NoHeldLane, fast_lane);
+        gate.bind_threads(threads);
+        BrowserSmpSlice later[4]{};
+        init_full(later, 0xd000, 1, 0);
+        const uint64_t later_ticket =
+            fk_browser_pool_begin(pool, active_mask, lane_count, reinterpret_cast<size_t>(later), nullptr, 5);
+        assert(later_ticket != 0);
+        assert(fk_browser_pool_advance(pool, later_ticket, 3) == 3);
+        uint32_t later_calls = 0;
+        int later_rc = 3;
+        while (later_rc == 3) {
+            later_rc = fk_browser_pool_advance(pool, later_ticket, 1);
+            ++later_calls;
+            assert(later_calls <= 4u * lane_count + 4u);
+            assert(later_rc == 3 || later_rc == 1);
+        }
+        assert(later_rc == 1);
+        uint32_t later_executions = 0;
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            const uint32_t executions = gate.execute[i].load(std::memory_order_acquire);
+            later_executions += executions;
+            assert(executions == 2u);
+            assert(state.execute[i] == before_later[i] + 2);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            assert(later[i].state == reinterpret_cast<EmuState*>(uintptr_t{0xd000} * (i + 1)));
+            assert(later[i].executed_lane == i + 1);
+            assert(later[i].executed_work == 2u);
+            assert(later[i].service == 0);
+            assert(state.execute_thread[i] == threads[i]);
+            assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+        }
+        assert(later_executions == 2u * lane_count);
+
+        // Live stop hook returns urgent bit 2 while the completed result has
+        // stop_requested=0. All full lanes are otherwise renewal-eligible;
+        // mode 3 must retire them with zero resubmissions and one execution each.
+        int before_stop[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_stop[i] = state.execute[i];
+        gate.reset(lane_count, ProbeRenewGate::NoHeldLane, fast_lane);
+        gate.bind_threads(threads);
+        BrowserSmpSlice stop_slices[4]{};
+        init_full(stop_slices, 0xe000, 1, 0);
+        state.stop_requested_value = 2;
+        const uint64_t stop_ticket =
+            fk_browser_pool_begin(pool, active_mask, lane_count, reinterpret_cast<size_t>(stop_slices), nullptr, 6);
+        assert(stop_ticket != 0);
+        uint32_t stop_calls = 0;
+        int stop_rc = 3;
+        while (stop_rc == 3) {
+            stop_rc = fk_browser_pool_advance(pool, stop_ticket, 3);
+            ++stop_calls;
+            assert(stop_calls <= lane_count);
+            assert(stop_rc == 3 || stop_rc == 1);
+        }
+        assert(stop_rc == 1);
+        assert(stop_calls == lane_count);
+        assert(fk_browser_pool_advance(pool, stop_ticket, 3) == -1);
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            assert(gate.execute[i].load(std::memory_order_acquire) == 1);
+            assert(state.execute[i] == before_stop[i] + 1);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            assert(stop_slices[i].state == reinterpret_cast<EmuState*>(uintptr_t{0xe000} * (i + 1)));
+            assert(stop_slices[i].executed_lane == i + 1);
+            assert(stop_slices[i].executed_work == 1);
+            assert(stop_slices[i].service == 0);
+            assert(state.execute_thread[i] == threads[i]);
+            assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+        }
+        state.stop_requested_value = 0;
+        std::printf("[b28] browser mode3 stop progress lanes=%u calls=%u\n", lane_count, stop_calls);
+
+        // Same pool reuse after live-stop drain.
+        int before_stop_reuse[4]{};
+        for (uint32_t i = 0; i < lane_count; ++i)
+            before_stop_reuse[i] = state.execute[i];
+        gate.reset(lane_count, ProbeRenewGate::NoHeldLane, fast_lane);
+        gate.bind_threads(threads);
+        BrowserSmpSlice stop_reuse[4]{};
+        init_full(stop_reuse, 0xf000, 0, 0);
+        const int stop_reuse_rc =
+            ProbePoolRunSync(pool, active_mask, lane_count, reinterpret_cast<size_t>(stop_reuse), nullptr, 7);
+        assert(stop_reuse_rc == 1);
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            assert(gate.execute[i].load(std::memory_order_acquire) == 1);
+            assert(state.execute[i] == before_stop_reuse[i] + 1);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            assert(stop_reuse[i].state == reinterpret_cast<EmuState*>(uintptr_t{0xf000} * (i + 1)));
+            assert(stop_reuse[i].executed_lane == i + 1);
+            assert(stop_reuse[i].executed_work == 1);
+            assert(stop_reuse[i].service == 0);
+            assert(state.execute_thread[i] == threads[i]);
+            assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+        }
+
+        // Once lane 0 retires without renewing (continuation_limit=0) while
+        // lane 1 (continuation_limit=1) is held, later mode 3 calls must fall
+        // back to bounded mode 1 policy: one ordinary continuation for lane 1.
+        if (lane_count == 2) {
+            int before_closure[4]{};
+            for (uint32_t i = 0; i < lane_count; ++i)
+                before_closure[i] = state.execute[i];
+            gate.reset(lane_count, 1u, fast_lane);
+            gate.held_allowed = 2;
+            gate.bind_threads(threads);
+            BrowserSmpSlice closure[4]{};
+            closure[0].state = reinterpret_cast<EmuState*>(uintptr_t{0x12000});
+            closure[0].kernel.tid = 100;
+            closure[0].continuation_limit = 0;
+            closure[0].round_max_us = 0;
+            closure[1].state = reinterpret_cast<EmuState*>(uintptr_t{0x24000});
+            closure[1].kernel.tid = 101;
+            closure[1].continuation_limit = 1;
+            closure[1].round_max_us = 0;
+            const uint64_t closure_ticket =
+                fk_browser_pool_begin(pool, active_mask, lane_count, reinterpret_cast<size_t>(closure), nullptr, 8);
+            assert(closure_ticket != 0);
+            const auto closure_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (gate.held_entered.load(std::memory_order_acquire) == 0 &&
+                   std::chrono::steady_clock::now() < closure_deadline)
+                std::this_thread::yield();
+            assert(gate.held_entered.load(std::memory_order_acquire) == 1);
+            const int retire_rc = fk_browser_pool_advance(pool, closure_ticket, 3);
+            if (retire_rc != 3)
+                std::printf("[b28] mode3-retire-failure rc=%d lane0=%u lane1=%u\n", retire_rc,
+                            gate.execute[0].load(std::memory_order_acquire),
+                            gate.execute[1].load(std::memory_order_acquire));
+            assert(retire_rc == 3);
+            assert(gate.execute[0].load(std::memory_order_acquire) == 1);
+            assert(gate.execute[1].load(std::memory_order_acquire) == 1);
+            assert(gate.held_returned.load(std::memory_order_acquire) == 0);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            gate.release.store(1, std::memory_order_release);
+            const int ordinary_rc = fk_browser_pool_advance(pool, closure_ticket, 3);
+            if (ordinary_rc != 3)
+                std::printf("[b28] mode3-retire-ordinary-failure rc=%d lane0=%u lane1=%u\n", ordinary_rc,
+                            gate.execute[0].load(std::memory_order_acquire),
+                            gate.execute[1].load(std::memory_order_acquire));
+            assert(ordinary_rc == 3);
+            const int closed_rc = fk_browser_pool_advance(pool, closure_ticket, 3);
+            if (closed_rc != 1)
+                std::printf("[b28] mode3-retire-close-failure rc=%d lane0=%u lane1=%u\n", closed_rc,
+                            gate.execute[0].load(std::memory_order_acquire),
+                            gate.execute[1].load(std::memory_order_acquire));
+            assert(closed_rc == 1);
+            assert(fk_browser_pool_advance(pool, closure_ticket, 3) == -1);
+            for (uint32_t i = 0; i < lane_count; ++i) {
+                const uint32_t expected = i == 0 ? 1u : 2u;
+                assert(gate.execute[i].load(std::memory_order_acquire) == expected);
+                assert(state.execute[i] == before_closure[i] + static_cast<int>(expected));
+                assert(gate.held_entered.load(std::memory_order_acquire) == 1);
+                assert(gate.held_returned.load(std::memory_order_acquire) == 1);
+                assert(gate.violation.load(std::memory_order_acquire) == 0);
+                assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+                assert(closure[i].state == reinterpret_cast<EmuState*>(uintptr_t{0x12000} * (i + 1)));
+                assert(closure[i].executed_lane == i + 1);
+                assert(closure[i].executed_work == expected);
+                assert(closure[i].service == 0);
+                assert(state.execute_thread[i] == threads[i]);
+                assert(gate.thread[i].load(std::memory_order_acquire) == threads[i]);
+            }
+        }
+
+        assert(fk_browser_pool_destroy(pool) == 1);
+        for (uint32_t i = 0; i < lane_count; ++i) {
+            assert(state.close[i] == 1 && state.retire[i] == 1);
+            assert(state.close_thread[i] == threads[i]);
+        }
+        assert(ProbeLivePthreadCountJs() == 0);
+    }
+    std::printf("[b28] browser mode3 renewal ok lanes=2,4 fresh_min=12\n");
+    std::printf("[b28] browser mode3 drain reuse ok lanes=2,4\n");
+    std::printf("[b28] browser mode3 stop negative ok lanes=2,4\n");
+    std::printf("[b28] browser mode3 retire closure ok lanes=2\n");
 }
 #endif
 
@@ -2321,6 +2887,7 @@ void Measure(bool memory) {
 int RunArmMemoryTests(int argc, char** argv);
 extern "C" int fiber_smp_probe_run();
 extern "C" int SmpProbe() {
+    TestBrowserRenewalPending();
     assert(RunArmMemoryTests(0, nullptr) == 0);
     TestWorkerSyscalls();
     TestWorkerWrites();
@@ -2348,6 +2915,7 @@ int main() {
     TestBrowserIndependentLaneJobs();
     TestBrowserPendingDispatch();
     TestBrowserActiveDestroy();
+    TestBrowserMode3Renewal();
     const int rust_probe = fiber_smp_probe_run();
     std::printf("Rust thread probe returned %d\n", rust_probe);
     assert(rust_probe == 0);
