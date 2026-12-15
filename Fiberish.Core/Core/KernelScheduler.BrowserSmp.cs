@@ -117,7 +117,7 @@ public partial class KernelScheduler
         private static unsafe T* Pointer<T>(T[] array) where T : unmanaged =>
             array.Length == 0 ? null : (T*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array));
 
-        public unsafe void Run(int count, bool allowContinuation)
+        public unsafe void Run(int count, bool allowContinuation, GuestRenewalWindow renewalWindow)
         {
             if (_roundActive)
                 throw new InvalidOperationException("A Browser vCPU round is already active.");
@@ -126,7 +126,7 @@ public partial class KernelScheduler
             _roundActive = true;
             try
             {
-                RunRound(count, allowContinuation);
+                RunRound(count, allowContinuation, renewalWindow);
             }
             finally
             {
@@ -144,6 +144,19 @@ public partial class KernelScheduler
             !_scheduler.Running ||
             _scheduler._urgentGuestStop ||
             _scheduler.TimerSystem.HasLiveTimerDueWithinTwoTicks();
+
+        private static bool BrowserPrimaryRequestsEligible(AArch64Native.BrowserSlice[] work, int count)
+        {
+            if (count < 2 || count != work.Length) return false;
+            for (var index = 0; index < count; ++index)
+            {
+                var slice = work[index];
+                if (slice.State == 0 || slice.Service != 0 || slice.Kernel.Enabled != 1 ||
+                    slice.ContinuationLimit == 0)
+                    return false;
+            }
+            return true;
+        }
 
         private bool DrainBrowserRound(ulong ticket, BrowserServiceProfile? profile)
         {
@@ -170,7 +183,7 @@ public partial class KernelScheduler
             return false;
         }
 
-        private unsafe void RunRound(int count, bool allowContinuation)
+        private unsafe void RunRound(int count, bool allowContinuation, GuestRenewalWindow renewalWindow)
         {
             var work = _work;
             var candidates = _candidates;
@@ -237,6 +250,12 @@ public partial class KernelScheduler
                     for (var i = 0; i < count; ++i)
                         work[i].Kernel.ProfileCounts = (ulong)(nuint)(counters + i * AArch64Native.BrowserProfileSlots);
                 var planActive = _browserLeases.Begin(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr);
+                var renewal = new GuestRenewalPolicy(
+                    !planActive &&
+                    _scheduler.CanRenewAArch64Round(Slices, count, work.Length) &&
+                    BrowserPrimaryRequestsEligible(work, count),
+                    renewalWindow);
+                var renewing = renewal.Eligible && _scheduler.OwnerAllowsGuestRenewal(renewal.Window);
                 var roundSucceeded = false;
                 var terminal = true;
                 ulong ticket = 0;
@@ -249,8 +268,10 @@ public partial class KernelScheduler
                     terminal = false;
                     while (true)
                     {
-                        var status = AArch64Native.AdvanceBrowserRound(_pool, ticket,
-                            AArch64Native.BrowserAdvanceWait);
+                        var mode = renewing
+                            ? AArch64Native.BrowserAdvanceWaitRenewOne
+                            : AArch64Native.BrowserAdvanceWait;
+                        var status = AArch64Native.AdvanceBrowserRound(_pool, ticket, mode);
                         if (status == AArch64Native.BrowserAdvanceSuccess)
                         {
                             terminal = true;
@@ -264,7 +285,21 @@ public partial class KernelScheduler
                         }
                         if (status is not (AArch64Native.BrowserAdvancePending or AArch64Native.BrowserAdvanceProgress))
                             throw new InvalidOperationException("Invalid Browser vCPU advance.");
+                        if (mode == AArch64Native.BrowserAdvanceWaitRenewOne &&
+                            status == AArch64Native.BrowserAdvanceProgress)
+                            _scheduler.RecordGuestRenewalAdvance();
                         profile?.OwnerPendingReturn();
+                        if (renewing)
+                        {
+                            if (_scheduler.OwnerAllowsGuestRenewal(renewal.Window))
+                                continue;
+                            AArch64Native.RequestUrgentRoundStop(execution.Stop);
+                            roundSucceeded = DrainBrowserRound(ticket, profile);
+                            terminal = true;
+                            if (!roundSucceeded)
+                                throw new InvalidOperationException("Invalid Browser vCPU round.");
+                            break;
+                        }
                         if (OwnerNeedsUrgentDrain())
                         {
                             AArch64Native.RequestUrgentRoundStop(execution.Stop);
@@ -414,7 +449,8 @@ public partial class KernelScheduler
                                   $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes} rust_fd={_fdCalls} " +
                                   $"rust_dups={_dups} rust_closes={_closes} rust_preads={_preads} rust_reads={_reads} " +
                                   $"rust_io_submitted={_scheduler.BrowserIoSubmitted} rust_io_adopted={_scheduler.BrowserIoAdopted} " +
-                                  $"rust_cross_closes={_crossCloses} rust_page_reads={_pageReads}");
+                                  $"rust_cross_closes={_crossCloses} rust_page_reads={_pageReads} " +
+                                  $"renewal_advances={_scheduler.GuestRenewalAdvances}");
             }
         }
     }

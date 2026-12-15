@@ -12,6 +12,87 @@ public partial class KernelScheduler
 {
     private const int ParallelInstructionLimit = 250_000;
     private const ulong SharedAddressSpaceContinuationLimit = 1_000_000;
+
+    private readonly struct GuestRenewalWindow
+    {
+        internal readonly bool Sliced;
+        internal readonly long MaxTicks;
+        internal readonly double SliceDeadlineMs;
+
+        internal GuestRenewalWindow(bool sliced, long maxTicks, double sliceDeadlineMs)
+        {
+            Sliced = sliced;
+            MaxTicks = maxTicks;
+            SliceDeadlineMs = sliceDeadlineMs;
+        }
+    }
+
+    private readonly struct GuestRenewalPolicy
+    {
+        internal readonly bool Eligible;
+        internal readonly GuestRenewalWindow Window;
+
+        internal GuestRenewalPolicy(bool eligible, GuestRenewalWindow window)
+        {
+            Eligible = eligible;
+            Window = window;
+        }
+    }
+
+    private bool OwnerAllowsGuestRenewal(GuestRenewalWindow window)
+    {
+        if (!Running || _urgentGuestStop) return false;
+        if (HasPendingWakeWork() || _dependencies.Count != 0) return false;
+        if (_timerSystem.HasTimers || HasForegroundLatencyGrace || _cooperativeHostOperations != 0) return false;
+#if PODISH_BROWSER_SYNC
+        if (HasSynchronousHostReplies || _browserCheckpointPaused) return false;
+#if FIBER_GUEST_AARCH64
+        if (AArch64Native.BrowserRenewalPending() != 0) return false;
+#endif
+#endif
+        if (window.MaxTicks > 0 && CurrentSchedulerTick >= window.MaxTicks) return false;
+        if (window.Sliced && _sw.Elapsed.TotalMilliseconds >= window.SliceDeadlineMs) return false;
+        return true;
+    }
+
+#if FIBER_AARCH64_SMP
+    private bool CanRenewAArch64Round(GuestSlice[] slices, int count, int capacity)
+    {
+        if (count < 2 || capacity != count || slices.Length != count)
+            return false;
+        if (slices[0].Task is not { } first) return false;
+        var process = first.Process;
+        var memory = process?.Mem;
+        var syscalls = process?.Syscalls;
+        if (process == null || memory == null || syscalls == null) return false;
+        var identity = first.CPU.CurrentMmuIdentityInternal;
+        if (identity == 0 || memory.AddressSpaceIdentity != identity ||
+            process.NeedsCpuTimeAccounting || process.PendingProcessSignals != 0 ||
+            syscalls.Strace || syscalls.ParallelSyscallDispatching != null ||
+            syscalls.Futex.HasPendingWaiters)
+            return false;
+        for (var index = 0; index < count; ++index)
+        {
+            var slice = slices[index];
+            if (slice.Stepping || slice.Task is not { } task) return false;
+#if FIBER_GUEST_I386
+            if (slice.MixedOwner) return false;
+#endif
+            if (!task.CPU.IsAArch64 || task.CPU.State == 0 || !ReferenceEquals(task.CPU.Owner, task) ||
+                !ReferenceEquals(task.Process, process) || !ReferenceEquals(task.Process.Mem, memory) ||
+                task.CPU.CurrentMmuIdentityInternal != identity ||
+                task.Status != FiberTaskStatus.Running || task.Exited || task.IsRetiring ||
+                task.Ptrace != null || task.PtraceInSyscall || task.PtraceResumeSignal != null ||
+                task.SeccompFilters != null || task.PendingSyscall != null ||
+                task.PendingWideSyscall != null || task.Continuation != null ||
+                task.PendingSignals != 0 || task.InterruptingSignal != null ||
+                task.IsRealtime || task.InteractiveSelection || task.HasInteractiveBurstBudget ||
+                !task.TryEnterGuestRun())
+                return false;
+        }
+        return true;
+    }
+#endif
 #if FIBER_AARCH64_SMP
     private Engine? _soloAArch64Engine;
 #endif
@@ -226,8 +307,10 @@ public partial class KernelScheduler
             }
     }
 
-    private void RunAArch64GuestRound(GuestVirtualCpus cpus, FiberTask firstTask, bool foregroundDispatch)
+    private void RunAArch64GuestRound(GuestVirtualCpus cpus, FiberTask firstTask, bool foregroundDispatch,
+        bool sliced, long maxTicks, double sliceDeadline)
     {
+        var renewalWindow = new GuestRenewalWindow(sliced, maxTicks, sliceDeadline);
         var count = 0;
         var remainingAttempts = cpus.Slices.Length;
         var task = firstTask;
@@ -319,7 +402,7 @@ public partial class KernelScheduler
             // Keep the lifetime pins active through lane follow-ups, futex wakes
             // and managed slice completion, not only the native CPU call.
             using var completionLifetime = cpus.EnterGuestScope();
-            cpus.Run(count, allowContinuation);
+            cpus.Run(count, allowContinuation, renewalWindow);
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
             var resumedTasks = cpus.Completions.Consume(cpus.Slices, count);
             FinishParallelFutexes(cpus, count, resumedTasks);
@@ -576,7 +659,7 @@ public partial class KernelScheduler
         public bool UrgentStop => _scheduler._urgentGuestStop;
 #endif
 
-        public void Run(int count, bool allowContinuation)
+        public void Run(int count, bool allowContinuation, GuestRenewalWindow renewalWindow)
         {
             var oneSharedAddressSpace = AssignParallelFaultModes(count, null);
             PrepareParallelCodeCaches(count, mixedOwner: false);
@@ -602,7 +685,7 @@ public partial class KernelScheduler
                 using var execution = _scheduler.BeginGuestExecution(
                     memoryContext: memoryContext, additionalContexts: extraContexts);
                 RoundStop = execution.Stop;
-                RunWorkers(count, continuationLimit);
+                RunWorkers(count, continuationLimit, renewalWindow, allowRenewal: true);
 #if FIBER_NATIVE_KERNEL
             }
             finally
@@ -642,7 +725,7 @@ public partial class KernelScheduler
             using var execution = _scheduler.BeginGuestExecution(memoryContext: memoryContext,
                 additionalContexts: extraContexts);
             RoundStop = execution.Stop;
-            RunWorkers(count, continuationLimit);
+            RunWorkers(count, continuationLimit, new GuestRenewalWindow(false, -1, 0), allowRenewal: false);
             return true;
         }
 #endif
@@ -684,12 +767,18 @@ public partial class KernelScheduler
             return result;
         }
 
-        private int AdvanceWorkers(ulong generation)
+        private int AdvanceWorkers(ulong generation, GuestRenewalPolicy renewal)
         {
             var urgent = VisitOwnerUrgentStop();
+            var renewing = !urgent && renewal.Eligible &&
+                           _scheduler.OwnerAllowsGuestRenewal(renewal.Window);
             while (true)
             {
-                var mode = urgent ? NativeCpuPool.AdvanceUrgentDrain : NativeCpuPool.AdvanceWaitOne;
+                var mode = urgent
+                    ? NativeCpuPool.AdvanceUrgentDrain
+                    : renewing
+                        ? NativeCpuPool.AdvanceWaitRenewOne
+                        : NativeCpuPool.AdvanceWaitOne;
                 var result = _pool.Advance(generation, mode);
                 if (result is NativeCpuPool.AdvanceDrainedSuccess or NativeCpuPool.AdvanceDrainedFailed)
                     return result;
@@ -699,13 +788,39 @@ public partial class KernelScheduler
                 if (result != NativeCpuPool.AdvancePending &&
                     result != NativeCpuPool.AdvancePendingProgress)
                     throw new InvalidOperationException("Native Rust CPU pool rejected the active round generation.");
+                if (mode == NativeCpuPool.AdvanceWaitRenewOne &&
+                    result == NativeCpuPool.AdvancePendingProgress)
+                    _scheduler.RecordGuestRenewalAdvance();
                 // One completion (or a pending step) retired; visit the managed
                 // owner read-only before requesting the next native advance.
                 urgent |= VisitOwnerUrgentStop();
+                if (renewing && !urgent && !_scheduler.OwnerAllowsGuestRenewal(renewal.Window))
+                {
+                    GuestSmpNative.RequestUrgentStop(RoundStop);
+                    urgent = true;
+                }
             }
         }
 
-        private void RunWorkers(int count, ulong continuationLimit)
+#if FIBER_AARCH64_SMP && FIBER_NATIVE_KERNEL
+        private static bool NativePrimaryRequestsEligible(NativeRoundBuffers buffers, int capacity)
+        {
+            if (buffers.Count != capacity) return false;
+            for (var lane = 0; lane < capacity; ++lane)
+            {
+                var request = buffers.Requests[lane];
+                if (request.Cpu == 0 || request.Task == 0 || request.Budget == 0 ||
+                    request.Kind != NativeCpuAbi.KindAArch64Cooperative ||
+                    request.Lane != (uint)lane || request.LaneCount != (uint)capacity ||
+                    (request.Flags & (NativeCpuAbi.FlagStepping | NativeCpuAbi.FlagMixedOwner)) != 0)
+                    return false;
+            }
+            return true;
+        }
+#endif
+
+        private void RunWorkers(int count, ulong continuationLimit, GuestRenewalWindow renewalWindow,
+            bool allowRenewal)
         {
             var capacity = Slices.Length;
             var submission = _pool.NextSubmission();
@@ -723,6 +838,19 @@ public partial class KernelScheduler
                         followup: false);
                 }
                 buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
+#if FIBER_AARCH64_SMP
+                var noFollowup = plan == null;
+#if FIBER_NATIVE_KERNEL
+                if (LocalWaits.HasPlan || Leases.Active) noFollowup = false;
+#endif
+                var renewal = new GuestRenewalPolicy(
+                    allowRenewal && noFollowup && continuationLimit > 0 &&
+                    _scheduler.CanRenewAArch64Round(Slices, count, capacity) &&
+                    NativePrimaryRequestsEligible(buffers, capacity),
+                    renewalWindow);
+#else
+                var renewal = new GuestRenewalPolicy(false, renewalWindow);
+#endif
                 generation = _pool.Begin(buffers, continuationLimit);
                 if (generation == 0)
                     throw new InvalidOperationException("Native Rust CPU pool rejected the round.");
@@ -739,7 +867,7 @@ public partial class KernelScheduler
                 }
                 else
                 {
-                    endResult = AdvanceWorkers(generation);
+                    endResult = AdvanceWorkers(generation, renewal);
                 }
                 generationOpen = false;
                 CompleteRequests(buffers, capacity, inlineResult, endResult);

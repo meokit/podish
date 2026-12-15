@@ -156,11 +156,25 @@ public partial class KernelScheduler : IDisposable
 
     public long CurrentTick => _timerSystem.CurrentTick;
 
+    internal long CurrentSchedulerTick => Math.Max(_timerSystem.CurrentTick,
+        TickMath.SaturatingAddTick(_timerTickOffset, _sw.ElapsedMilliseconds));
+
     /// <summary>Milliseconds since scheduler start; matches the reference used by timer deadlines.</summary>
     public long CurrentRealTick => _sw.ElapsedMilliseconds;
 
     /// <summary>Number of native wait-handle Set calls issued by the scheduler.</summary>
     internal long WakeSetCount => Interlocked.Read(ref _wakeSetCount);
+
+    private long _guestRenewalAdvances;
+
+    /// <summary>
+    /// Mode-3 owner visits whose Advance returned 3 after consuming one tracked
+    /// completion with jobs still outstanding. This counts permitted renew calls,
+    /// not a guarantee that a lane actually renewed.
+    /// </summary>
+    internal long GuestRenewalAdvances => Interlocked.Read(ref _guestRenewalAdvances);
+
+    private void RecordGuestRenewalAdvance() => Interlocked.Increment(ref _guestRenewalAdvances);
     internal TimeWheel TimerSystem => _timerSystem;
 #if FIBER_NATIVE_KERNEL
     internal NativePipeBudget PipeBudget { get; } = new();
@@ -1540,7 +1554,7 @@ public partial class KernelScheduler : IDisposable
 #if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
                         var roundStart = Stopwatch.GetTimestamp();
 #endif
-                        RunAArch64GuestRound(virtualCpus, task, foregroundDispatch);
+                        RunAArch64GuestRound(virtualCpus, task, foregroundDispatch, sliced, maxTicks, deadline);
 #if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
                         bootProfile.RecordRound(roundStart);
 #endif

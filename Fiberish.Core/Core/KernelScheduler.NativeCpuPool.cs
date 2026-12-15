@@ -195,6 +195,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     internal const uint AdvanceTry = 0;
     internal const uint AdvanceWaitOne = 1;
     internal const uint AdvanceUrgentDrain = 2;
+    internal const uint AdvanceWaitRenewOne = 3;
     internal const int AdvanceRejected = -1;
     internal const int AdvanceDrainedFailed = 0;
     internal const int AdvanceDrainedSuccess = 1;
@@ -440,7 +441,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
 
     internal int Advance(ulong generation, uint mode)
     {
-        if (mode > AdvanceUrgentDrain) return AdvanceRejected;
+        if (mode > AdvanceWaitRenewOne) return AdvanceRejected;
         if (!TryEnterOwnerCall()) return AdvanceRejected;
         try
         {
@@ -454,7 +455,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
 
     private int AdvanceCore(ulong generation, uint mode)
     {
-        if (mode > AdvanceUrgentDrain) return AdvanceRejected;
+        if (mode > AdvanceWaitRenewOne) return AdvanceRejected;
         nint handle;
         lock (_gate)
         {

@@ -66,6 +66,32 @@ public sealed class NativeCpuLaneTests
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void NativeCpuPoolZeroActiveRoundWaitRenewOneRetires(int lanes)
+    {
+        Assert.Equal(3u, NativeCpuPool.AdvanceWaitRenewOne);
+        var pool = new NativeCpuPool(lanes, 0);
+        ulong generation = 0;
+        try
+        {
+            var buffers = pool.AcquireRound(null);
+            generation = pool.Begin(buffers);
+            Assert.NotEqual(0UL, generation);
+            Assert.Equal(generation, pool.CurrentGeneration);
+            var result = pool.Advance(generation, NativeCpuPool.AdvanceWaitRenewOne);
+            Assert.True(result == 1, $"mode 3 returned {result}");
+            Assert.Equal(0UL, pool.CurrentGeneration);
+            pool.ReleaseRound();
+            generation = 0;
+        }
+        finally
+        {
+            CleanupNativeCpuPool(pool, generation);
+        }
+    }
+
     [Fact]
     public void NativeCpuPoolAdvanceRejectionsPreserveActiveRoundAndAllowReuse()
     {
@@ -89,7 +115,7 @@ public sealed class NativeCpuLaneTests
             Assert.Equal(AdvanceSentinel, buffers.Results[0].Pc);
             Assert.Equal(-1, pool.Advance(0UL, AdvanceWait));
             Assert.Equal(-1, pool.Advance(original + 1, AdvanceWait));
-            Assert.Equal(-1, pool.Advance(original, 3));
+            Assert.Equal(-1, pool.Advance(original, 4));
             Assert.Equal(-1, pool.Advance(original, uint.MaxValue));
             Assert.Equal(original, pool.CurrentGeneration);
             Assert.Same(buffers, pool.CurrentBuffers);
@@ -345,6 +371,114 @@ public sealed class NativeCpuLaneTests
         }
     }
 
+    [Fact]
+    public void NativeCpuPoolWaitRenewOneSurvivesOrdinaryCapsOnSharedAArch64Loops()
+    {
+        using var memory = new MemoryRuntimeContext();
+        using var firstCpu = new Engine(memory);
+        using var secondCpu = new Engine(memory);
+        using var scheduler = new KernelScheduler(2);
+        using var lifetime = memory.Lifetime.EnterGuestExecution();
+        var code = Words(0xd2800540, 0x14000000); // mov x0, #42; b .
+        var (_, task0, task1) = NativeCpuRenewalTests.CreateSharedLoops(
+            memory, scheduler, firstCpu, secondCpu, code, counter: 0, firstTid: 244);
+        var previous0 = task0.Status;
+        var previous1 = task1.Status;
+        var pool = new NativeCpuPool(2, 0);
+        nint stop = 0;
+        ulong generation = 0;
+        var prepared = new bool[2];
+        const ulong ContinuationLimit = 1_000_000UL;
+        try
+        {
+            task0.Status = FiberTaskStatus.Running;
+            task1.Status = FiberTaskStatus.Running;
+            stop = GuestSmpNative.CreateRoundStop();
+            Assert.NotEqual(0, stop);
+            GuestSmpNative.BeginRound(stop, 0, 0);
+            var buffers = pool.AcquireRound(null);
+            var submission = pool.NextSubmission();
+            AArch64Native.PrepareStagedFaultPages(task0.CPU.State);
+            prepared[0] = true;
+            Assert.True(PrepareCooperativeRequest(buffers, 0, 2, submission, stop, task0,
+                budget: 250_000, shared: true));
+            prepared[1] = true;
+            Assert.True(PrepareCooperativeRequest(buffers, 1, 2, submission, stop, task1,
+                budget: 250_000, shared: true));
+
+            generation = pool.Begin(buffers, ContinuationLimit);
+            Assert.NotEqual(0UL, generation);
+            Assert.Equal(generation, pool.CurrentGeneration);
+            for (var index = 0; index < 32; ++index)
+            {
+                var result = pool.Advance(generation, NativeCpuPool.AdvanceWaitRenewOne);
+                Assert.True(result == 3, $"renewal advance {index} returned {result}");
+                Assert.Equal(generation, pool.CurrentGeneration);
+            }
+
+            var drained = pool.Advance(generation, AdvanceDrain);
+            Assert.True(drained == 1, $"mode 2 drain returned {drained}");
+            Assert.Equal(0UL, pool.CurrentGeneration);
+            var work = (ulong)buffers.Results[0].ConsumedWork + buffers.Results[1].ConsumedWork;
+            Assert.True(work > ContinuationLimit * 2,
+                $"cumulative work {work} did not exceed ordinary continuation caps");
+            for (var lane = 0; lane < 2; ++lane)
+            {
+                var task = lane == 0 ? task0 : task1;
+                var result = buffers.Results[lane];
+                Assert.Equal(NativeCpuAbi.ResultSize, result.Size);
+                Assert.Equal(NativeCpuAbi.Version, result.Version);
+                Assert.True(result.Exit <= NativeCpuAbi.ExitStop);
+                Assert.Equal((uint)lane, result.Lane);
+                Assert.Equal((uint)lane, result.PinnedCpu);
+                Assert.Equal((ulong)task.NativeState.DangerousGetHandle(), result.Task);
+                Assert.Equal(submission, result.DispatchGeneration);
+                Assert.Equal(task.Process.Mem.AddressSpaceIdentity, result.AddressSpaceGeneration);
+                Assert.True(result.ConsumedWork > 0);
+                Assert.True(result.Pc > Code);
+                Assert.Equal(42UL, task.CPU.ReadArmRegister(0));
+            }
+
+            pool.ReleaseRound();
+            generation = 0;
+            GuestSmpNative.DestroyRoundStop(stop);
+            stop = 0;
+        }
+        finally
+        {
+            try
+            {
+                if (generation != 0 && pool.CurrentGeneration != 0)
+                {
+                    if (stop != 0) GuestSmpNative.RequestUrgentStop(stop);
+                    _ = pool.Advance(generation, AdvanceDrain);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    pool.ReleaseRound();
+                }
+                finally
+                {
+                    try
+                    {
+                        pool.Dispose();
+                    }
+                    finally
+                    {
+                        if (prepared[0]) task0.CPU.EndStructuredAArch64Slice();
+                        if (prepared[1]) task1.CPU.EndStructuredAArch64Slice();
+                        task0.Status = previous0;
+                        task1.Status = previous1;
+                        if (stop != 0) GuestSmpNative.DestroyRoundStop(stop);
+                    }
+                }
+            }
+        }
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(4)]
@@ -416,7 +550,7 @@ public sealed class NativeCpuLaneTests
 
 #if FIBER_AARCH64_SMP
     private static bool PrepareCooperativeRequest(NativeRoundBuffers buffers, int lane, int lanes, ulong submission,
-        nint stop, FiberTask task)
+        nint stop, FiberTask task, ulong budget = 64, bool shared = false)
     {
         var request = new NativeSliceRequest
         {
@@ -429,17 +563,18 @@ public sealed class NativeCpuLaneTests
             Task = (ulong)task.NativeState.DangerousGetHandle(),
             DispatchGeneration = submission,
             AddressSpaceGeneration = task.Process.Mem.AddressSpaceIdentity,
-            Budget = 64,
+            Budget = budget,
             Lane = (uint)lane,
             LaneCount = (uint)lanes,
             CacheLane = 0,
             PinnedCpu = (uint)lane
         };
-        var canonical = AArch64Native.PrepareParallelCodeCache(task.CPU.State, lanes, 1) != 0;
+        var canonical = AArch64Native.PrepareParallelCodeCache(task.CPU.State, lanes, shared ? 0 : 1) != 0;
         request.CacheLane = canonical ? 0u : (uint)lane;
         buffers.Requests[lane] = request;
+        var faultMode = shared ? Engine.ParallelFaultMode.Shared : Engine.ParallelFaultMode.Exclusive;
         return task.CPU.BeginStructuredAArch64Slice(task, stepping: false, mixedOwner: false,
-            Engine.ParallelFaultMode.Exclusive, localResume: false, ref buffers.Requests[lane],
+            faultMode, localResume: false, ref buffers.Requests[lane],
             ref buffers.KernelRound(lane), buffers.KernelRoundPointer(lane));
     }
 #endif
