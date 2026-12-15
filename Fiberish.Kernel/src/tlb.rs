@@ -16,6 +16,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+mod abi;
+
 /// Maximum number of page tokens retained for a reader behind the cursor.
 pub const TLB_CAPACITY: usize = 1024;
 

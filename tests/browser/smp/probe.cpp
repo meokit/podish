@@ -13,6 +13,7 @@
 #include <thread>
 
 #ifdef __EMSCRIPTEN__
+#include "../../native/tlb_api_test.h"
 #include "browser_smp.h"
 #include <emscripten/emscripten.h>
 #include <pthread.h>
@@ -3753,6 +3754,8 @@ int main() {
     TestBrowserActiveDestroy();
     TestBrowserMode3Renewal();
     TestBrowserStopTrace();
+    FkTlbApiV1Test();
+    std::printf("[b32] tlb api v1 ok\n");
     const int rust_probe = fiber_smp_probe_run();
     std::printf("Rust thread probe returned %d\n", rust_probe);
     assert(rust_probe == 0);

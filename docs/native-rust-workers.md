@@ -239,7 +239,7 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 生产代码目前仍使用 [MmuCore 的 C++ 环形日志](../libfibercpu/src/mem/mmu.h)。切换前保留现有映射写入限制。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。
 
-**链接与初始化。** 计划由 [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)提供一张带版本和大小的 C 函数表。宿主在首次创建 `MmuCore` 前安装，C++ 校验并保存表，之后拒绝替换。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，表及其代码的生命周期须覆盖所有核心。
+**链接与初始化。** [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)已提供带版本和大小的 C 函数表。下一步由宿主在首次创建 `MmuCore` 前安装，C++ 校验并保存表，之后拒绝替换。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，表及其代码的生命周期须覆盖所有核心。
 
 - Native 动态库分别加载 `fibercpu` 和 `fiberish_netstack`。可沿用 [传入 Rust 入口地址](../Fiberish.Core/Core/Engine.AArch64Smp.cs) 的做法，安装入口须覆盖单核、i386 和 AArch64。
 - [NativeAOT](../Podish.Cli/Podish.Cli.csproj)、[Browser](../Podish.Browser/Podish.Browser.csproj) 和 [Browser SMP 探针](../tests/browser/smp/Probe.csproj) 已链接两个归档。每个进程或 Wasm 实例只保留一份 Rust 内核。
@@ -252,6 +252,24 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 3. [混合 ISA 兼容性检查](../libfibercpu/src/bindings.cpp) 只读取已提交的序号，不推进任何引擎游标。[缓存命中路径](../libfibercpu/src/mem/mmu_impl.h) 也会检查失效。序号未变时避免加锁、分配和复制页列表，实测 Native 与 Browser 的调用开销。
 
 **切换验收。** 用两个共享核心的引擎预热数据 TLB，交错发布并撤销页面访问权限，检查旧映射无法再读写。分别覆盖恰好 1024 页、落后 1025 页、重新挂接核心和 ISA 切换。独立运行 i386、AArch64 和混合架构回归，再跑 Browser pthread 探针。现有 [TestArmShootdownOverflow](../tests/native/aarch64_smp_memory_test.cpp) 检查 JIT 代码块失效，数据页权限需要单独断言。
+
+### B32g、B32h 在 Native 和 Browser 验证 TLB 函数表
+
+[Rust 入口](../Fiberish.Kernel/src/tlb/abi.rs) `fk_tlb_api_v1` 只接受当前平台的 `sizeof(FkTlbApiV1)`。同一张只读表提供创建、销毁、查询游标、发布页列表、发布全量刷新和读取变更六个操作。[C 头文件](../libfibercpu/src/mem/tlb_api.h)与 Rust 分别校验字段偏移。表在 64 位 Native 上占 56 字节，在 wasm32 上占 32 字节。游标和读取结果在两端分别占 16 和 24 字节。
+
+同一日志允许并发读写。调用方须在最后一次调用结束后销毁句柄，并确保输入可读、输出独占可写、页数组已初始化，各缓冲区与日志存储互不重叠。接口可以拒绝空指针、错位、越界长度和存储重叠，无法识别所有悬垂指针。读取直接写入调用方的页数组，只有 `Pages` 修改有效前缀。调用失败时保留原输出，禁止推进读取游标。
+
+[两端共用的 C++ 测试](../tests/native/tlb_api_test.h)通过真实函数指针检查不同日志的相同序号、重复页、短缓冲区、容量边界和全量刷新后的追赶。macOS 可从仓库根目录运行以下命令。
+
+```sh
+cargo +1.99.1 build --locked --release --manifest-path Fiberish.Netstack/Cargo.toml --lib
+c++ -std=c++23 -DNDEBUG -O2 -Ilibfibercpu/src tests/native/tlb_api_test.cpp \
+    "$PWD/Fiberish.Netstack/target/release/libfiberish_netstack.dylib" \
+    -o Fiberish.Netstack/target/release/tlb_api_test
+Fiberish.Netstack/target/release/tlb_api_test
+```
+
+[Chrome 探针](../tests/browser/smp/run.py)每次启动须恰好输出一条 `[b32] tlb api v1 ok`。目前只有测试调用该表，生产引擎尚未安装它。数据页访问权限仍需在引擎接入后按 B32e 验证。
 
 ### B33a 宿主请求的启动与完成
 
