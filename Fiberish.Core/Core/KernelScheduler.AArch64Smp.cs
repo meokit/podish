@@ -1039,14 +1039,19 @@ public partial class KernelScheduler
             if (task.CPU.IsAArch64)
             {
 #if FIBER_AARCH64_SMP
+#if FIBER_GUEST_I386
+                var mixedOwner = slice.MixedOwner;
+#else
+                const bool mixedOwner = false;
+#endif
                 request.Kind = NativeCpuAbi.KindAArch64Cooperative;
                 request.Flags = (slice.Stepping ? NativeCpuAbi.FlagStepping : 0) |
-                                (slice.MixedOwner ? NativeCpuAbi.FlagMixedOwner : 0) |
+                                (mixedOwner ? NativeCpuAbi.FlagMixedOwner : 0) |
                                 NativeCpuAbi.FlagNativeServices;
                 request.CacheLane = slice.CanonicalCacheLane ? 0u : (uint)lane;
                 buffers.Requests[lane] = request;
 #if FIBER_GUEST_AARCH64
-                task.CPU.BeginStructuredAArch64Slice(task, slice.Stepping, slice.MixedOwner,
+                task.CPU.BeginStructuredAArch64Slice(task, slice.Stepping, mixedOwner,
                     slice.FaultMode, localResume, ref buffers.Requests[lane],
                     ref buffers.KernelRound(lane), buffers.KernelRoundPointer(lane));
 #endif
