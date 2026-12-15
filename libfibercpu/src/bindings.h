@@ -171,10 +171,11 @@ typedef struct BrowserSmpSlice {
 static_assert(offsetof(BrowserSmpSlice, kernel) == 32);
 #endif
 typedef struct BrowserSmpPool BrowserSmpPool;
+typedef struct BrowserLeasePlan BrowserLeasePlan;
 BrowserSmpPool* AArch64_CreateBrowserPool(int lanes);
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool);
 int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget, uint32_t max_us,
-                            AArch64_RoundStop* stop);
+                            AArch64_RoundStop* stop, BrowserLeasePlan* plan);
 #endif
 // Only the faulting callback may install. The caller owns a fresh pooled
 // backing and sets shared whenever another scheduled engine uses the MMU.

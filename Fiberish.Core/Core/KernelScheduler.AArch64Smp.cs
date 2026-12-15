@@ -227,6 +227,7 @@ public partial class KernelScheduler
             var resumedTasks = cpus.Completions.Consume(cpus.Slices, count);
             FinishParallelFutexes(cpus, count, resumedTasks);
 #elif PODISH_BROWSER_SYNC
+            var browserLeases = cpus.BrowserLeaseCompletions;
             FinishParallelFutexes(cpus, count);
 #endif
 
@@ -255,6 +256,8 @@ public partial class KernelScheduler
                     resumed.CompleteParallelGuestSlice(false);
                 CheckProcessCpuAccounting(resumed.Process);
             }
+#elif PODISH_BROWSER_SYNC
+            cpus.CompleteBrowserLeases(browserLeases);
 #endif
         }
         finally
@@ -262,6 +265,7 @@ public partial class KernelScheduler
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
             cpus.Completions.ClearCompleted();
 #elif PODISH_BROWSER_SYNC
+            cpus.ReleaseBrowserLeases();
             BrowserServices?.EndRound();
 #endif
             for (var index = 0; index < count; ++index)

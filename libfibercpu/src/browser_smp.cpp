@@ -10,6 +10,7 @@
 #include "aarch64/block.h"
 #include "aarch64/browser_decode_cache.h"
 #include "bindings.h"
+#include "guest_round_stop.h"
 #include "jit/arm_direct_jit.h"
 #include "state.h"
 
@@ -75,7 +76,16 @@ extern "C" int32_t fk_browser_word(uint64_t address, uint32_t* word) {
 
 bool BrowserLane::Expired() const { return max_us && emscripten_get_now() >= deadline; }
 
-void BrowserLane::Execute() {
+bool BrowserLane::Execute(BrowserSmpSlice* target, uint64_t task, uint64_t dispatch_generation, uint32_t pinned_cpu,
+                          BrowserStepResult* out) {
+    if (!out) return false;
+    *out = {};
+    if (!target || !target->state || !stop) {
+        out->exit = FIBER_CPU_SLICE_EXIT_FAILURE;
+        return false;
+    }
+    BrowserSmpSlice* previous = slice;
+    slice = target;
     browser_lane = this;
     const auto start = emscripten_get_now();
     deadline = start + max_us * 0.001;
@@ -83,23 +93,47 @@ void BrowserLane::Execute() {
     // cooperative mode with no Native services, mixed-owner, stepping or
     // local-futex-resume capabilities.
     constexpr uint32_t kBrowserSliceFlags = 0;
+    const uintptr_t address_space = target->state->mmu.page_directory_identity();
     FiberCpuSliceRequestV1 request{};
     request.size = static_cast<uint32_t>(sizeof(FiberCpuSliceRequestV1));
     request.version = FIBER_CPU_SLICE_ABI_VERSION;
     request.kind = FIBER_CPU_SLICE_AARCH64_COOPERATIVE;
     request.flags = kBrowserSliceFlags;
-    request.cpu = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slice->state));
+    request.cpu = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target->state));
     request.stop = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stop));
+    request.task = task;
+    request.dispatch_generation = dispatch_generation;
+    request.address_space_generation = static_cast<uint64_t>(address_space);
     request.budget = budget;
     request.lane = static_cast<uint32_t>(index);
     request.lane_count = static_cast<uint32_t>(lanes);
     request.cache_lane = static_cast<uint32_t>(index);
-    request.pinned_cpu = static_cast<uint32_t>(index);
+    request.pinned_cpu = pinned_cpu;
     FiberCpuSliceResultV1 result{};
-    const int ok = FiberCpu_RunSliceV1(&request, &result);
-    slice->elapsed_us = static_cast<uint32_t>((emscripten_get_now() - start) * 1000);
-    if (!ok) BrowserDefer(-1);
+    const bool request_valid = task != 0 && dispatch_generation != 0 && address_space != 0;
+    const int ok = request_valid ? FiberCpu_RunSliceV1(&request, &result) : 0;
+    target->elapsed_us = static_cast<uint32_t>((emscripten_get_now() - start) * 1000);
+    const bool accepted = ok == 1 && result.size == sizeof(FiberCpuSliceResultV1) &&
+                          result.version == FIBER_CPU_SLICE_ABI_VERSION && result.exit <= FIBER_CPU_SLICE_EXIT_STOP &&
+                          result.task == request.task && result.dispatch_generation == request.dispatch_generation &&
+                          result.address_space_generation == request.address_space_generation &&
+                          result.lane == request.lane && result.pinned_cpu == request.pinned_cpu;
+    out->accepted = accepted ? 1u : 0u;
+    out->exit = accepted ? result.exit : static_cast<uint32_t>(FIBER_CPU_SLICE_EXIT_FAILURE);
+    out->consumed_work = result.consumed_work;
+    out->stop_requested = result.stop_requested;
+    out->deferred_interrupts = result.deferred_interrupts;
+    out->deferred_faults = result.deferred_faults;
+    out->interrupt_vector = result.interrupt_vector;
+    out->promoted = promote ? 1u : 0u;
+    out->tid = target->kernel.tid;
+    out->pinned_cpu = pinned_cpu;
+    out->reserved = 0;
+    if (!accepted) BrowserDefer(-1);
+    out->service = target->service;
     browser_lane = nullptr;
+    slice = previous;
+    return accepted;
 }
 
 void BrowserLane::Retire() {
@@ -148,6 +182,7 @@ EM_JS(void, ReportLinkedCache, (int index, unsigned lookups, unsigned installs),
 EM_JS(int, DecodeCacheEnabled, (), {
     return globalThis.location?.href && new URL(globalThis.location.href).searchParams.get('decodeCache') === '1';
 });
+
 
 EM_JS(int, LocalModuleCacheEnabled, (), {
     return !globalThis.location?.href || new URL(globalThis.location.href).searchParams.get('moduleCache') !== '0';
@@ -304,12 +339,16 @@ struct BrowserPoolHooks {
     void (*close)(void* context, uint32_t lane);
     void (*retire)(void* context, uint32_t lane);
     int (*pending)(void* context, uint32_t lane);
+    int (*execute_v2)(void* context, uint32_t lane, size_t payload, BrowserStepResult* out);
+    int (*followup)(void* context, uint32_t lane, uint32_t slot, uint32_t pinned_cpu, BrowserStepResult* out);
+    int (*stop_requested)(void* context, uint32_t lane);
 };
 
 extern "C" BrowserPoolHandle* fk_browser_pool_create(uint32_t lanes, const BrowserPoolHooks* hooks, uint32_t* threads,
                                                      int32_t* status);
 extern "C" int32_t fk_browser_pool_destroy(BrowserPoolHandle* handle);
-extern "C" int fk_browser_pool_run(BrowserPoolHandle* handle, uint32_t active_mask, uint32_t count, size_t payload);
+extern "C" int fk_browser_pool_run(BrowserPoolHandle* handle, uint32_t active_mask, uint32_t count, size_t payload,
+                                   BrowserLeasePlan* plan, uint64_t dispatch_generation);
 extern "C" void fk_browser_pool_resume(uint32_t resume_id);
 extern "C" int fk_browser_pool_failed_lane(BrowserPoolHandle* handle);
 extern "C" uint32_t fk_browser_pool_lanes(BrowserPoolHandle* handle);
@@ -321,6 +360,8 @@ struct BrowserSmpPool {
     unsigned pending[MaxLanes]{};
     int lane_count = 0;
     BrowserPoolHandle* rust = nullptr;
+    std::atomic<BrowserLeasePlan*> lease_plan{nullptr};
+    std::atomic<uint64_t> dispatch_generation{0};
 };
 
 namespace {
@@ -355,14 +396,47 @@ int BrowserHookPump(void* context, uint32_t lane, uint32_t resume_id) {
     return 1;
 }
 
-int BrowserHookExecute(void* context, uint32_t lane, size_t payload) {
+int BrowserHookExecuteV2(void* context, uint32_t lane, size_t payload, BrowserStepResult* out) {
+    if (out) *out = {};
     (void)payload;
     auto* pool = static_cast<BrowserSmpPool*>(context);
-    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count) || !out) return 0;
+    auto& browser_lane = pool->lanes[lane];
+    if (!browser_lane.slice || !browser_lane.slice->state) return 0;
+    auto* slice = browser_lane.slice;
+    const uint32_t pinned_cpu = slice->kernel.enabled != 0 ? slice->kernel.cpu : static_cast<uint32_t>(lane);
+    const uint64_t task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slice->state));
+    const uint64_t generation = pool->dispatch_generation.load(std::memory_order_acquire);
+    return browser_lane.Execute(slice, task, generation, pinned_cpu, out) ? 1 : 0;
+}
+
+int BrowserHookExecute(void* context, uint32_t lane, size_t payload) {
+    BrowserStepResult result{};
+    return BrowserHookExecuteV2(context, lane, payload, &result);
+}
+
+int BrowserHookFollowup(void* context, uint32_t lane, uint32_t slot, uint32_t pinned_cpu, BrowserStepResult* out) {
+    if (out) *out = {};
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count) || !out) return 0;
+    auto* plan = pool->lease_plan.load(std::memory_order_acquire);
+    if (!plan) return 0;
     auto& browser_lane = pool->lanes[lane];
     if (!browser_lane.slice) return 0;
-    browser_lane.Execute();
-    return 1;
+    if (slot >= plan->candidate_count) return 0;
+    auto* candidate = &plan->candidates[slot];
+    if (!candidate->state) return 0;
+    candidate->kernel.cpu = pinned_cpu;
+    const uint64_t task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(candidate->state));
+    const uint64_t generation = pool->dispatch_generation.load(std::memory_order_acquire);
+    return browser_lane.Execute(candidate, task, generation, pinned_cpu, out) ? 1 : 0;
+}
+
+int BrowserHookStopRequested(void* context, uint32_t lane) {
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
+    auto* stop = pool->lanes[lane].stop;
+    return stop ? static_cast<int>(stop->requested.load(std::memory_order_relaxed)) : 0;
 }
 
 void BrowserHookClose(void* context, uint32_t lane) {
@@ -407,7 +481,10 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
                            BrowserHookExecute,
                            BrowserHookClose,
                            BrowserHookRetire,
-                           BrowserHookPending};
+                           BrowserHookPending,
+                           BrowserHookExecuteV2,
+                           BrowserHookFollowup,
+                           BrowserHookStopRequested};
     pthread_t threads[MaxLanes]{};
     int32_t status = 0;
     pool->rust =
@@ -453,17 +530,56 @@ void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
     delete pool;
 }
 
+static bool BrowserStateEligible(EmuState* state) {
+    return state && state->arm && state->mmu.has_arm_address_space() && !state->mmu.has_arm_mem_hook() &&
+           !state->mem_hook && !state->native_execution_active && state->mmu.page_directory_identity() != 0;
+}
+
+static bool ValidateBrowserLeasePlan(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count,
+                                     const BrowserLeasePlan* plan) {
+    if (!plan) return true;
+    if (count != pool->lane_count || plan->reserved != 0 || !plan->candidates || !plan->leases || !plan->generation ||
+        plan->candidate_count < 1 || plan->candidate_count > static_cast<uint32_t>(count) ||
+        plan->candidate_count > static_cast<uint32_t>(MaxLanes))
+        return false;
+    for (int lane = 0; lane < MaxLanes; ++lane)
+        if (plan->slot[lane] != -1) return false;
+    for (int i = 0; i < count; ++i) {
+        auto* state = slices[i].state;
+        if (!state || slices[i].kernel.enabled == 0 || !BrowserStateEligible(state) || slices[i].kernel.tid <= 0)
+            return false;
+        for (int j = 0; j < i; ++j) {
+            if (state == slices[j].state || slices[i].kernel.tid == slices[j].kernel.tid) return false;
+        }
+    }
+    for (uint32_t slot = 0; slot < plan->candidate_count; ++slot) {
+        const auto& candidate = plan->candidates[slot];
+        auto* state = candidate.state;
+        if (!state || candidate.kernel.enabled != 0 || !BrowserStateEligible(state) || candidate.kernel.tid <= 0)
+            return false;
+        for (int i = 0; i < count; ++i) {
+            if (state == slices[i].state || candidate.kernel.tid == slices[i].kernel.tid) return false;
+        }
+        for (uint32_t prior = 0; prior < slot; ++prior) {
+            if (state == plan->candidates[prior].state || candidate.kernel.tid == plan->candidates[prior].kernel.tid)
+                return false;
+        }
+    }
+    return true;
+}
+
 int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget, uint32_t max_us,
-                            AArch64_RoundStop* stop) {
+                            AArch64_RoundStop* stop, BrowserLeasePlan* plan) {
     if (!pool || !pool->rust || !slices || !stop || !budget || count < 1 || count > pool->lane_count ||
         fiberish::browser_lane)
         return 0;
+    if (!ValidateBrowserLeasePlan(pool, slices, count, plan)) return 0;
     uint32_t active = 0;
     for (int i = 0; i < count; ++i) {
         auto* state = slices[i].state;
         if (!state) continue;
         if (!state->arm || !state->mmu.has_arm_address_space() || state->mmu.has_arm_mem_hook() || state->mem_hook ||
-            state->native_execution_active)
+            state->native_execution_active || !state->mmu.page_directory_identity())
             return 0;
         for (int j = 0; j < i; ++j)
             if (state == slices[j].state) return 0;
@@ -491,8 +607,19 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
         lane.budget = budget;
         lane.max_us = max_us;
     }
-    const int ok =
-        fk_browser_pool_run(pool->rust, active, static_cast<uint32_t>(count), reinterpret_cast<size_t>(slices));
+    uint64_t dispatch_generation = pool->dispatch_generation.load(std::memory_order_relaxed) + 1;
+    if (dispatch_generation == 0) dispatch_generation = 1;
+    pool->dispatch_generation.store(dispatch_generation, std::memory_order_release);
+    pool->lease_plan.store(plan, std::memory_order_release);
+    if (plan) {
+        for (int i = 0; i < MaxLanes; ++i) {
+            plan->first_work[i] = 0;
+            plan->next_work[i] = 0;
+        }
+    }
+    const int ok = fk_browser_pool_run(pool->rust, active, static_cast<uint32_t>(count),
+                                       reinterpret_cast<size_t>(slices), plan, dispatch_generation);
+    pool->lease_plan.store(nullptr, std::memory_order_release);
     // Publish promotions only after the final unguarded access has retired.
     // A new generation invalidates warm translations, even on dormant tasks.
     for (int i = 0; i < count; ++i) {

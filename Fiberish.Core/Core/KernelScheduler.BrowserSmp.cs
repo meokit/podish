@@ -20,6 +20,7 @@ public partial class KernelScheduler
         private long _dups, _closes, _reads, _preads, _crossCloses, _pageReads;
         private readonly NativeFutex?[] _borrowedTables;
         private readonly SyscallManager.SharedFdTable?[] _borrowedFds;
+        private readonly BrowserLeases _browserLeases;
         private int _reportedJit, _reportedPeer;
         private long _installs, _reuses, _localReuses, _evictions, _repeated, _migrations;
 
@@ -36,12 +37,11 @@ public partial class KernelScheduler
 
         public GuestVirtualCpus(KernelScheduler scheduler, int count)
         {
-            if (System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.BrowserSlice>() !=
-                32 + AArch64Native.BrowserKernel.AbiSize)
-                throw new InvalidOperationException("Unexpected Browser vCPU slice layout.");
+            AArch64Native.ValidateBrowserLeasePlanAbi();
             _scheduler = scheduler;
             _borrowedTables = new NativeFutex?[count];
             _borrowedFds = new SyscallManager.SharedFdTable?[count];
+            _browserLeases = new BrowserLeases(_profile);
             Slices = new GuestSlice[count];
             Staged = new (FiberTask, bool)[count];
             for (int i = 0; i < count; ++i) Slices[i] = new GuestSlice(i);
@@ -61,6 +61,8 @@ public partial class KernelScheduler
                     ? new() { Service = 2 }
                     : new() { State = task.CPU.State, Kernel = task.CPU.PrepareBrowserKernel(task) };
             }
+            var candidates = stackalloc AArch64Native.BrowserSlice[AArch64Native.BrowserLeasePlan.MaxLanes];
+            var leasePlan = default(AArch64Native.BrowserLeasePlan);
             // Amortize the Worker barrier on hot JIT loops. Stop earlier for
             // host IRQs, deferred services or two milliseconds of guest work.
             const uint instructions = 6_000_000;
@@ -95,8 +97,20 @@ public partial class KernelScheduler
                     if (counters != null)
                         for (var i = 0; i < count; ++i)
                             work[i].Kernel.ProfileCounts = (ulong)(nuint)(counters + i * AArch64Native.BrowserProfileSlots);
-                    if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop) == 0)
-                        throw new InvalidOperationException("Invalid Browser vCPU round.");
+                    var planActive = _browserLeases.Begin(_scheduler, Slices, count, work, candidates, &leasePlan);
+                    var roundSucceeded = false;
+                    try
+                    {
+                        if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop,
+                                planActive ? &leasePlan : null) == 0)
+                            throw new InvalidOperationException("Invalid Browser vCPU round.");
+                        roundSucceeded = true;
+                    }
+                    finally
+                    {
+                        if (planActive)
+                            _browserLeases.End(_scheduler, Slices, count, candidates, &leasePlan, roundSucceeded);
+                    }
                 }
                 if (profile != null)
                 {
@@ -104,6 +118,9 @@ public partial class KernelScheduler
                     for (var i = 0; i < count; ++i)
                         if (work[i].Service == 1)
                             profile.Joined(joined, i, Slices[i].Task!, work[i].Kernel);
+                    foreach (var leased in _browserLeases.Completions)
+                        if (leased.Result.Service == 1)
+                            profile.Joined(joined, leased.Lane, leased.Task, leased.Result.Kernel);
                 }
                 for (var i = 0; i < count; ++i)
                 {
@@ -132,46 +149,73 @@ public partial class KernelScheduler
             for (int i = 0; i < count; ++i)
             {
                 Slices[i].FinishBrowserSlice(work[i]);
-                if (_profile)
-                {
-                    _identities += work[i].Kernel.Identities;
-                    _queries += work[i].Kernel.Queries;
-                    _clocks += work[i].Kernel.Clocks;
-                    _futexes += work[i].Kernel.Futexes;
-                    _fdCalls += work[i].Kernel.FdCalls;
-                    _dups += work[i].Kernel.Dups;
-                    _closes += work[i].Kernel.Closes;
-                    _reads += work[i].Kernel.Reads;
-                    _preads += work[i].Kernel.Preads;
-                    _crossCloses += work[i].Kernel.CrossCloses;
-                    _pageReads += work[i].Kernel.PageReads;
-                    if (work[i].Kernel.Ticket != 0) ++_parks;
-                    _wakes += work[i].Kernel.Woken;
-                    if (work[i].Service == 1) ++_fallbacks;
-                }
-                if (!_profile || work[i].JitInstalls == 0) continue;
-                _installs += work[i].JitInstalls;
-                _reuses += work[i].JitPeerReuses;
-                _localReuses += work[i].JitLocalReuses;
-                _evictions += work[i].JitEvictions;
-                if ((_reportedJit & (1 << i)) == 0)
-                {
-                    _reportedJit |= 1 << i;
-                    Console.WriteLine($"[browser-smp] lane={i} jit_installed");
-                }
-                if ((_reportedPeer & (1 << i)) == 0 && work[i].JitPeerReuses > 0)
-                {
-                    _reportedPeer |= 1 << i;
-                    Console.WriteLine($"[browser-smp] lane={i} jit_peer_reused");
-                }
+                AccountBrowserSlice(i, work[i]);
+            }
+            foreach (var leased in _browserLeases.Completions)
+                AccountBrowserSlice(leased.Lane, leased.Result);
+        }
+
+        private void AccountBrowserSlice(int lane, in AArch64Native.BrowserSlice result)
+        {
+            if (_profile)
+            {
+                _identities += result.Kernel.Identities;
+                _queries += result.Kernel.Queries;
+                _clocks += result.Kernel.Clocks;
+                _futexes += result.Kernel.Futexes;
+                _fdCalls += result.Kernel.FdCalls;
+                _dups += result.Kernel.Dups;
+                _closes += result.Kernel.Closes;
+                _reads += result.Kernel.Reads;
+                _preads += result.Kernel.Preads;
+                _crossCloses += result.Kernel.CrossCloses;
+                _pageReads += result.Kernel.PageReads;
+                if (result.Kernel.Ticket != 0) ++_parks;
+                _wakes += result.Kernel.Woken;
+                if (result.Service == 1) ++_fallbacks;
+            }
+            if (!_profile || result.JitInstalls == 0) return;
+            _installs += result.JitInstalls;
+            _reuses += result.JitPeerReuses;
+            _localReuses += result.JitLocalReuses;
+            _evictions += result.JitEvictions;
+            if ((_reportedJit & (1 << lane)) == 0)
+            {
+                _reportedJit |= 1 << lane;
+                Console.WriteLine($"[browser-smp] lane={lane} jit_installed");
+            }
+            if ((_reportedPeer & (1 << lane)) == 0 && result.JitPeerReuses > 0)
+            {
+                _reportedPeer |= 1 << lane;
+                Console.WriteLine($"[browser-smp] lane={lane} jit_peer_reused");
             }
         }
+
+        public ArraySegment<BrowserLeaseCompletion> BrowserLeaseCompletions => _browserLeases.Completions;
+
+        public void CompleteBrowserLeases(ArraySegment<BrowserLeaseCompletion> completions)
+        {
+            foreach (var leased in completions)
+            {
+                leased.Failure?.Throw();
+                var task = leased.Task;
+                if (task is not { Exited: false, IsRetiring: false }) continue;
+                task.LastGuestHostThreadId = leased.Lane + 1;
+                task.AddCpuTime(leased.CpuTimeNs);
+                using (_scheduler.EnterGuestTaskContext(task))
+                    task.CompleteParallelGuestSlice(false);
+                _scheduler.CheckProcessCpuAccounting(task.Process);
+            }
+        }
+
+        public void ReleaseBrowserLeases() => _browserLeases.Release();
 
         public void Dispose()
         {
             if (_pool == 0) return;
             AArch64Native.DestroyBrowserPool(_pool);
             _pool = 0;
+            _browserLeases.Dispose();
             if (_profile)
             {
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +

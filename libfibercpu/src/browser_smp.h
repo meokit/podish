@@ -3,10 +3,53 @@
 #if FIBERCPU_BROWSER_SMP
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 struct BrowserSmpSlice;
 struct AArch64_RoundStop;
+
+struct BrowserStepResult {
+    uint32_t accepted;
+    uint32_t exit;
+    uint32_t consumed_work;
+    uint32_t stop_requested;
+    uint64_t deferred_interrupts;
+    uint64_t deferred_faults;
+    int32_t service;
+    int32_t interrupt_vector;
+    uint32_t promoted;
+    int32_t tid;
+    uint32_t pinned_cpu;
+    uint32_t reserved;
+};
+static_assert(sizeof(BrowserStepResult) == 56);
+static_assert(offsetof(BrowserStepResult, deferred_interrupts) == 16);
+static_assert(offsetof(BrowserStepResult, service) == 32);
+static_assert(offsetof(BrowserStepResult, promoted) == 40);
+static_assert(offsetof(BrowserStepResult, pinned_cpu) == 48);
+
+// Wasm32 shared plan layout. Keep in sync with Fiberish.Cpu.Native.AArch64Native.BrowserLeasePlan.
+struct BrowserLeasePlan {
+    BrowserSmpSlice* candidates;
+    uint32_t candidate_count;
+    void* leases;
+    uint32_t reserved;
+    uint64_t generation;
+    uint32_t first_work[4];
+    int32_t slot[4];
+    uint32_t next_work[4];
+};
+#if defined(__wasm32__)
+static_assert(sizeof(BrowserLeasePlan) == 72);
+static_assert(offsetof(BrowserLeasePlan, candidate_count) == 4);
+static_assert(offsetof(BrowserLeasePlan, leases) == 8);
+static_assert(offsetof(BrowserLeasePlan, reserved) == 12);
+static_assert(offsetof(BrowserLeasePlan, generation) == 16);
+static_assert(offsetof(BrowserLeasePlan, first_work) == 24);
+static_assert(offsetof(BrowserLeasePlan, slot) == 40);
+static_assert(offsetof(BrowserLeasePlan, next_work) == 56);
+#endif
 
 namespace fiberish {
 namespace aarch64::detail {
@@ -63,7 +106,8 @@ struct BrowserLane {
     uint32_t fused_pairs[2]{};
     double emit_ms = 0, install_ms = 0;
 #endif
-    void Execute();
+    bool Execute(BrowserSmpSlice* target, uint64_t task, uint64_t dispatch_generation, uint32_t pinned_cpu,
+                 BrowserStepResult* out);
     void Retire();
 };
 inline thread_local BrowserLane* browser_lane = nullptr;

@@ -46,6 +46,130 @@ internal static unsafe partial class AArch64Native
         internal BrowserKernel Kernel;
     }
 
+    [StructLayout(LayoutKind.Explicit, Size = AbiSize)]
+    internal unsafe struct BrowserLeasePlan
+    {
+        internal const int AbiSize = 72;
+        internal const int MaxLanes = 4;
+
+        // wasm32 pointers are 4 bytes; keep the unmanaged layout stable on
+        // every compiler host.
+        [FieldOffset(0)] internal uint Candidates;
+        [FieldOffset(4)] internal uint CandidateCount;
+        [FieldOffset(8)] internal uint Leases;
+        [FieldOffset(12)] internal uint Reserved;
+        [FieldOffset(16)] internal ulong Generation;
+        [FieldOffset(24)] internal uint FirstWork0;
+        [FieldOffset(28)] internal uint FirstWork1;
+        [FieldOffset(32)] internal uint FirstWork2;
+        [FieldOffset(36)] internal uint FirstWork3;
+        [FieldOffset(40)] internal int Slot0;
+        [FieldOffset(44)] internal int Slot1;
+        [FieldOffset(48)] internal int Slot2;
+        [FieldOffset(52)] internal int Slot3;
+        [FieldOffset(56)] internal uint NextWork0;
+        [FieldOffset(60)] internal uint NextWork1;
+        [FieldOffset(64)] internal uint NextWork2;
+        [FieldOffset(68)] internal uint NextWork3;
+
+        internal uint GetFirstWork(int lane) => lane switch
+        {
+            0 => FirstWork0,
+            1 => FirstWork1,
+            2 => FirstWork2,
+            3 => FirstWork3,
+            _ => throw new ArgumentOutOfRangeException(nameof(lane))
+        };
+
+        internal void SetFirstWork(int lane, uint value)
+        {
+            switch (lane)
+            {
+                case 0: FirstWork0 = value; break;
+                case 1: FirstWork1 = value; break;
+                case 2: FirstWork2 = value; break;
+                case 3: FirstWork3 = value; break;
+                default: throw new ArgumentOutOfRangeException(nameof(lane));
+            }
+        }
+
+        internal int GetSlot(int lane) => lane switch
+        {
+            0 => Slot0,
+            1 => Slot1,
+            2 => Slot2,
+            3 => Slot3,
+            _ => throw new ArgumentOutOfRangeException(nameof(lane))
+        };
+
+        internal void SetSlot(int lane, int value)
+        {
+            switch (lane)
+            {
+                case 0: Slot0 = value; break;
+                case 1: Slot1 = value; break;
+                case 2: Slot2 = value; break;
+                case 3: Slot3 = value; break;
+                default: throw new ArgumentOutOfRangeException(nameof(lane));
+            }
+        }
+
+        internal uint GetNextWork(int lane) => lane switch
+        {
+            0 => NextWork0,
+            1 => NextWork1,
+            2 => NextWork2,
+            3 => NextWork3,
+            _ => throw new ArgumentOutOfRangeException(nameof(lane))
+        };
+
+        internal void SetNextWork(int lane, uint value)
+        {
+            switch (lane)
+            {
+                case 0: NextWork0 = value; break;
+                case 1: NextWork1 = value; break;
+                case 2: NextWork2 = value; break;
+                case 3: NextWork3 = value; break;
+                default: throw new ArgumentOutOfRangeException(nameof(lane));
+            }
+        }
+
+        internal void Reset(BrowserSlice* candidates, nint leases, uint candidateCount, ulong generation)
+        {
+            Candidates = (uint)(nuint)candidates;
+            CandidateCount = candidateCount;
+            Leases = (uint)(nuint)leases;
+            Reserved = 0;
+            Generation = generation;
+            FirstWork0 = FirstWork1 = FirstWork2 = FirstWork3 = 0;
+            Slot0 = Slot1 = Slot2 = Slot3 = -1;
+            NextWork0 = NextWork1 = NextWork2 = NextWork3 = 0;
+        }
+    }
+
+    internal static void ValidateBrowserLeasePlanAbi()
+    {
+        var plan = default(BrowserLeasePlan);
+        var start = (byte*)&plan;
+        if (System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserLeasePlan>() != BrowserLeasePlan.AbiSize ||
+            System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserSlice>() != 32 + BrowserKernel.AbiSize ||
+            System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserKernel>() != BrowserKernel.AbiSize ||
+            sizeof(nint) != 4 ||
+            (byte*)&plan.Candidates - start != 0 ||
+            (byte*)&plan.CandidateCount - start != 4 ||
+            (byte*)&plan.Leases - start != 8 ||
+            (byte*)&plan.Reserved - start != 12 ||
+            (byte*)&plan.Generation - start != 16 ||
+            (byte*)&plan.FirstWork0 - start != 24 ||
+            (byte*)&plan.FirstWork3 - start != 36 ||
+            (byte*)&plan.Slot0 - start != 40 ||
+            (byte*)&plan.Slot3 - start != 52 ||
+            (byte*)&plan.NextWork0 - start != 56 ||
+            (byte*)&plan.NextWork3 - start != 68)
+            throw new InvalidOperationException("Unexpected Browser lease plan ABI layout.");
+    }
+
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CreateBrowserPool")]
     internal static partial nint CreateBrowserPool(int lanes);
 
@@ -53,7 +177,8 @@ internal static unsafe partial class AArch64Native
     internal static partial void DestroyBrowserPool(nint pool);
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunBrowserRound")]
-    internal static partial int RunBrowserRound(nint pool, BrowserSlice* slices, int count, uint budget, uint maxUs, nint stop);
+    internal static partial int RunBrowserRound(nint pool, BrowserSlice* slices, int count, uint budget, uint maxUs, nint stop,
+        BrowserLeasePlan* plan);
 #endif
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunSliceWithMemoryMode")]
     internal static partial int RunSliceWithMemoryMode(nint state, ulong budget, int singleStep, int sharedMemory);
