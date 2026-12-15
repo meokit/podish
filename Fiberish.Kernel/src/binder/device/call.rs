@@ -3,10 +3,11 @@
 //! Mirrors the synchronous transaction path of `BinderDeviceInode.cs`
 //! `SendTransaction`, `FindCallingThread`, `CanTakeIncoming`, `ReadMessages`,
 //! `DropThread` and `Release` without guest memory, parcels, fd/object
-//! transfers, priority donation or FFI. The same queues also carry typed
-//! one-way events from `super::oneway` (no synchronous frame or call ID);
-//! guest wire transactions still accept only plain zero-size, zero-flag
-//! synchronous forms.
+//! transfers or FFI. Controlled delivery may install one scheduler priority
+//! donation edge for an authorized call (B34f-h); raw sends and takes never
+//! authorize or install one. The same queues also carry typed one-way events
+//! from `super::oneway` (no synchronous frame or call ID); guest wire
+//! transactions still accept only plain zero-size, zero-flag synchronous forms.
 //!
 //! All call state shares the existing per-device mutex. Thread-local event
 //! queues and transaction frames live inside `ThreadRecord`; process incoming
@@ -26,6 +27,8 @@ use super::{
     call_readable_member, process_eligible, BinderDevice, BinderError, BinderResult,
     ConnectionHandle, ConnectionRecord, DeviceId, LooperState, State, ThreadHandle, ThreadRecord,
 };
+use crate::exit::dispatch::priority::{BinderDonation, PriorityDonation};
+use crate::exit::TaskKey;
 
 /// Maximum queued call-protocol events per thread or connection incoming FIFO.
 /// Owed reply/dead completions are never dropped when this capacity is reached.
@@ -115,12 +118,18 @@ struct CallRecord {
     target_thread: Option<ThreadHandle>,
     parent: Option<CallId>,
     delivered: bool,
+    /// Only a controlled `DispatchBinder` send authorizes priority inheritance
+    /// for this synchronous call.
+    authorized: bool,
 }
 
 #[derive(Default)]
 pub(super) struct CallState {
     next_generation: u64,
     records: HashMap<u64, CallRecord>,
+    /// Live Binder-delivery donations keyed by exact call generation. Entries
+    /// exist only while the delivered call keeps its exact edge.
+    donations: HashMap<u64, PriorityDonation>,
 }
 
 impl State {
@@ -250,8 +259,15 @@ impl State {
         }
     }
 
-    fn retire_call(&mut self, call: CallId) {
+    fn retire_call(&mut self, call: CallId, wakes: &mut WakeBatch) {
         self.calls.records.remove(&call.generation());
+        self.detach_donation(call, wakes);
+    }
+
+    fn detach_donation(&mut self, call: CallId, wakes: &mut WakeBatch) {
+        if let Some(donation) = self.calls.donations.remove(&call.generation()) {
+            wakes.push_donation(donation);
+        }
     }
 
     fn find_calling_thread(
@@ -290,6 +306,7 @@ impl State {
         device: DeviceId,
         thread: ThreadHandle,
         body: BinderTransaction,
+        authorized: bool,
         wakes: &mut WakeBatch,
     ) -> BinderResult<()> {
         Self::validate_transaction_body(&body)?;
@@ -354,6 +371,7 @@ impl State {
                 target_thread,
                 parent,
                 delivered: false,
+                authorized,
             },
         );
         self.member_mut(thread)
@@ -409,7 +427,7 @@ impl State {
             .map(|record| record.sender)
             .filter(|&sender| self.member_live(sender));
         self.pop_top_incoming(thread, call);
-        self.retire_call(call);
+        self.retire_call(call, wakes);
         let Some(sender) = sender else {
             self.push_local_event(thread, CallEvent::DeadReply, wakes);
             return Ok(());
@@ -475,7 +493,7 @@ impl State {
                 );
                 debug_assert!(pushed, "live sender membership was verified");
             }
-            self.retire_call(call);
+            self.retire_call(call, wakes);
         }
     }
 
@@ -494,7 +512,11 @@ impl State {
             if frame.outgoing {
                 if !record.delivered {
                     self.remove_queued_transaction(record.target, record.target_thread, frame.call);
-                    self.retire_call(frame.call);
+                    self.retire_call(frame.call, wakes);
+                } else {
+                    // The delivered call record and receiver frame survive
+                    // sender retirement, but its donation must not.
+                    self.detach_donation(frame.call, wakes);
                 }
             } else {
                 if self.member_live(record.sender) {
@@ -505,7 +527,7 @@ impl State {
                     );
                     debug_assert!(pushed, "live sender membership was verified");
                 }
-                self.retire_call(frame.call);
+                self.retire_call(frame.call, wakes);
             }
         }
         self.cleanup_queued_transactions(events, wakes);
@@ -547,36 +569,83 @@ impl BinderDevice {
         thread: ThreadHandle,
         allow_spawn: bool,
     ) -> BinderResult<Option<CallDelivery>> {
+        self.take_call_delivery_inner(thread, allow_spawn, None)
+    }
+
+    /// One take implementation for raw and controlled delivery. The selected
+    /// member, local-first FIFO, looper spawn latch and frame delivery are
+    /// shared; only a qualifying authorized controlled transaction installs
+    /// its exact donation immediately before the infallible pop and delivery.
+    fn take_call_delivery_inner(
+        &self,
+        thread: ThreadHandle,
+        allow_spawn: bool,
+        controlled: Option<(TaskKey, &mut BinderDonation<'_>)>,
+    ) -> BinderResult<Option<CallDelivery>> {
         if thread.connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
         let mut state = self.state.lock().unwrap();
         let (queued, spawn_looper) = {
-            let connection = state.connection_mut(thread.connection.generation)?;
-            let member = connection
-                .threads
+            let State {
+                connections, calls, ..
+            } = &mut *state;
+            let connection = connections
+                .get_mut(&thread.connection.generation)
+                .ok_or(BinderError::PermissionDenied)?;
+            let ConnectionRecord {
+                threads,
+                incoming,
+                eligible_waiters,
+                registered_loopers,
+                max_registered_loopers,
+                looper_requested,
+                ..
+            } = connection;
+            let member = threads
                 .get_mut(&thread.tid)
                 .filter(|member| member.matches(thread))
                 .ok_or(BinderError::Invalid)?;
-            let queued = if let Some(event) = member.events.pop_front() {
-                Some(event)
-            } else if process_eligible(member) {
-                connection.incoming.pop_front()
-            } else {
-                None
-            };
-            let Some(queued) = queued else {
-                return Ok(None);
-            };
-            // Taking a readable event implies this member's own wait was
-            // already detached when the event became readable.
             let spawn_looper = allow_spawn
                 && member.looper != LooperState::None
-                && connection.eligible_waiters.is_empty()
-                && connection.registered_loopers < connection.max_registered_loopers
-                && !connection.looper_requested;
+                && eligible_waiters.is_empty()
+                && *registered_loopers < *max_registered_loopers
+                && !*looper_requested;
+            let queue = if !member.events.is_empty() {
+                &mut member.events
+            } else if process_eligible(member) && !incoming.is_empty() {
+                incoming
+            } else {
+                return Ok(None);
+            };
+            let event = queue
+                .front()
+                .expect("selected call queue is nonempty")
+                .event;
+            if let (Some((owner, donation)), CallEvent::Transaction { call, sender, .. }) =
+                (controlled, event)
+            {
+                let authorized = calls
+                    .records
+                    .get(&call.generation())
+                    .is_some_and(|record| record.authorized && record.sender == sender);
+                if authorized {
+                    let donor = TaskKey {
+                        tid: sender.tid(),
+                        epoch: sender.epoch(),
+                    };
+                    let guard = donation
+                        .donate(donor, owner)
+                        .map_err(|_| BinderError::Overflow)?;
+                    if let Some(guard) = guard {
+                        let previous = calls.donations.insert(call.generation(), guard);
+                        debug_assert!(previous.is_none(), "one donation per delivered call");
+                    }
+                }
+            }
+            let queued = queue.pop_front().expect("selected call queue is nonempty");
             if spawn_looper {
-                connection.looper_requested = true;
+                *looper_requested = true;
             }
             (queued, spawn_looper)
         };
@@ -585,6 +654,56 @@ impl BinderDevice {
             event: queued.event,
             spawn_looper,
         }))
+    }
+
+    /// Controlled delivery used by `DispatchBinder`. Same event, looper,
+    /// spawn and FIFO rules as `take_call_delivery`, plus priority inheritance
+    /// for an authorized synchronous transaction. `donation` operates on the
+    /// coordinator state locked by the caller; this method only takes the
+    /// device lock, never the coordinator lock.
+    pub(crate) fn take_call_delivery_controlled(
+        &self,
+        thread: ThreadHandle,
+        allow_spawn: bool,
+        owner: TaskKey,
+        donation: &mut BinderDonation<'_>,
+    ) -> BinderResult<Option<CallDelivery>> {
+        self.take_call_delivery_inner(thread, allow_spawn, Some((owner, donation)))
+    }
+
+    /// Apply one controlled synchronous transaction using the same validation
+    /// and errors as `apply_command(Transaction)`, marking the resulting call
+    /// record authorized for priority inheritance on a later controlled take.
+    /// The returned wake batch is collected under the device lock and must be
+    /// woken only after both the device and coordinator locks are released.
+    pub(crate) fn send_call_authorized(
+        &self,
+        thread: ThreadHandle,
+        body: BinderTransaction,
+    ) -> (BinderResult<()>, WakeBatch) {
+        let mut wakes = WakeBatch::new();
+        let result = if thread.connection.device != self.id {
+            Err(BinderError::PermissionDenied)
+        } else {
+            let mut state = self.state.lock().unwrap();
+            let validated = state
+                .connection(thread.connection.generation)
+                .and_then(|connection| connection.exact_member(thread).map(|_| ()));
+            match validated {
+                Ok(()) => state.apply_transaction_command(self.id, thread, body, true, &mut wakes),
+                Err(error) => Err(error),
+            }
+        };
+        (result, wakes)
+    }
+
+    /// Remove all remaining live delivery donations without touching device
+    /// state, waits or unrelated edges. Called by `DispatchBinder::drop` before
+    /// its device reference is released; the caller drops the returned map
+    /// outside the device lock.
+    pub(crate) fn take_call_donations(&self) -> HashMap<u64, PriorityDonation> {
+        let mut state = self.state.lock().unwrap();
+        std::mem::take(&mut state.calls.donations)
     }
 
     /// Nonconsuming readability check for a live member's call events.

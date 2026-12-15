@@ -899,7 +899,7 @@ impl BinderDevice {
                     unreachable!("looper commands handled before locking")
                 }
                 BinderCommand::Transaction(transaction) => {
-                    state.apply_transaction_command(self.id, thread, transaction, wakes)
+                    state.apply_transaction_command(self.id, thread, transaction, false, wakes)
                 }
                 BinderCommand::Reply(transaction) => {
                     state.apply_reply_command(thread, transaction, wakes)

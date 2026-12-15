@@ -167,6 +167,12 @@ try {
     )
     require(sum(mark == b34_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust priority probe evidence: {b34_marker}; log={rust_thread_marks}")
+    binder_priority_marker = (
+        "[b34] browser rust binder priority ok queued=10 delivered=300 "
+        "replied=10 order=server,medium,server owner_pump=none"
+    )
+    require(sum(mark == binder_priority_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust binder priority probe evidence: {binder_priority_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

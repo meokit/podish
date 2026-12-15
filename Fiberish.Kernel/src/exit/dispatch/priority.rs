@@ -49,6 +49,25 @@ impl PriorityState {
         self.nodes.get(&key).map(|node| node.effective)
     }
 
+    fn add_edge_checked(
+        &mut self,
+        donor: TaskKey,
+        owner: TaskKey,
+        donor_base: i32,
+        owner_base: i32,
+    ) -> Result<Option<u64>, EdgeTokenExhausted> {
+        if donor == owner {
+            return Ok(None);
+        }
+        // Allocate the checked per-session token before mutating the graph.
+        let Some(edge) = self.take_edge_token() else {
+            return Err(EdgeTokenExhausted);
+        };
+        self.insert_edge(edge, donor, owner, donor_base, owner_base);
+        Ok(Some(edge))
+    }
+
+    #[cfg(test)]
     pub(super) fn add_edge(
         &mut self,
         donor: TaskKey,
@@ -56,12 +75,25 @@ impl PriorityState {
         donor_base: i32,
         owner_base: i32,
     ) -> Option<u64> {
-        if donor == owner {
-            return None;
-        }
-        // Allocate the checked per-session token before mutating the graph.
+        self.add_edge_checked(donor, owner, donor_base, owner_base)
+            .ok()
+            .flatten()
+    }
+
+    fn take_edge_token(&mut self) -> Option<u64> {
         let edge = self.next_edge.checked_add(1)?;
         self.next_edge = edge;
+        Some(edge)
+    }
+
+    fn insert_edge(
+        &mut self,
+        edge: u64,
+        donor: TaskKey,
+        owner: TaskKey,
+        donor_base: i32,
+        owner_base: i32,
+    ) {
         self.ensure_node(donor, donor_base);
         self.ensure_node(owner, owner_base);
         let donor_node = self.nodes.get_mut(&donor).expect("donor priority node");
@@ -71,7 +103,6 @@ impl PriorityState {
         let previous = owner_node.incoming.insert(edge, donor);
         debug_assert!(previous.is_none(), "priority edge token is unique");
         self.recompute_from([owner]);
-        Some(edge)
     }
 
     pub(super) fn remove_edge(&mut self, donor: TaskKey, owner: TaskKey, edge: u64) {
@@ -222,6 +253,83 @@ impl PriorityState {
     }
 }
 
+/// Returned when an eligible priority edge cannot allocate a checked token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EdgeTokenExhausted;
+
+/// Validate both live task endpoints for a priority edge and read their
+/// immutable base ranks. Does not mutate the graph.
+fn edge_bases(state: &crate::exit::State, donor: TaskKey, owner: TaskKey) -> Option<(i32, i32)> {
+    if donor == owner || !state.is_live(donor) || !state.is_live(owner) {
+        return None;
+    }
+    let dispatch = state.dispatch.as_deref()?;
+    let donor_entry = dispatch.entries.get(&donor)?;
+    if matches!(donor_entry.phase, Phase::Closing) {
+        return None;
+    }
+    let owner_entry = dispatch.entries.get(&owner)?;
+    if matches!(owner_entry.phase, Phase::Closing) {
+        return None;
+    }
+    Some((donor_entry.spec.rank, owner_entry.spec.rank))
+}
+
+/// Bind one exact edge under an already-held coordinator lock. Same endpoints
+/// or non-live/closing endpoints return `Ok(None)`; exhausted checked tokens
+/// return `Err` before any graph mutation. On success the returned guard owns
+/// exactly that edge.
+fn bind_edge_locked(
+    coordinator: &Arc<ExitCoordinator>,
+    state: &mut crate::exit::State,
+    donor: TaskKey,
+    owner: TaskKey,
+) -> Result<Option<PriorityDonation>, EdgeTokenExhausted> {
+    let Some((donor_base, owner_base)) = edge_bases(state, donor, owner) else {
+        return Ok(None);
+    };
+    let Some(dispatch) = state.dispatch.as_deref_mut() else {
+        return Ok(None);
+    };
+    let Some(edge) = dispatch
+        .priority
+        .add_edge_checked(donor, owner, donor_base, owner_base)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PriorityDonation {
+        coordinator: Arc::downgrade(coordinator),
+        donor,
+        owner,
+        edge,
+    }))
+}
+
+/// Locked request context for one controlled Binder delivery. The caller
+/// already holds the coordinator mutex and passes this through the Binder take
+/// while taking the device mutex, so coordinator -> Binder is the only order.
+pub(crate) struct BinderDonation<'a> {
+    coordinator: &'a Arc<ExitCoordinator>,
+    state: &'a mut crate::exit::State,
+}
+
+impl<'a> BinderDonation<'a> {
+    pub(super) fn new(
+        coordinator: &'a Arc<ExitCoordinator>,
+        state: &'a mut crate::exit::State,
+    ) -> Self {
+        Self { coordinator, state }
+    }
+
+    pub(crate) fn donate(
+        &mut self,
+        donor: TaskKey,
+        owner: TaskKey,
+    ) -> Result<Option<PriorityDonation>, EdgeTokenExhausted> {
+        bind_edge_locked(self.coordinator, self.state, donor, owner)
+    }
+}
+
 /// RAII edge from the donating task to the owner. Dropping it removes exactly
 /// this edge once; it retains neither endpoint task nor the coordinator.
 #[must_use = "dropping the donation immediately removes the priority edge"]
@@ -251,13 +359,10 @@ pub(crate) fn donate(
     donor: TaskKey,
     owner: TaskKey,
 ) -> Option<PriorityDonation> {
-    let edge = coordinator.bind_priority_edge(donor, owner)?;
-    Some(PriorityDonation {
-        coordinator: Arc::downgrade(coordinator),
-        donor,
-        owner,
-        edge,
-    })
+    let mut state = coordinator.lock();
+    bind_edge_locked(coordinator, &mut state, donor, owner)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn effective_rank(coordinator: &ExitCoordinator, key: TaskKey) -> Option<i32> {
@@ -265,31 +370,6 @@ pub(crate) fn effective_rank(coordinator: &ExitCoordinator, key: TaskKey) -> Opt
 }
 
 impl ExitCoordinator {
-    fn bind_priority_edge(&self, donor: TaskKey, owner: TaskKey) -> Option<u64> {
-        if donor == owner {
-            return None;
-        }
-        let mut state = self.lock();
-        if !state.is_live(donor) || !state.is_live(owner) {
-            return None;
-        }
-        let dispatch = state.dispatch.as_deref_mut()?;
-        let (donor_base, owner_base) = {
-            let donor_entry = dispatch.entries.get(&donor)?;
-            if matches!(donor_entry.phase, Phase::Closing) {
-                return None;
-            }
-            let owner_entry = dispatch.entries.get(&owner)?;
-            if matches!(owner_entry.phase, Phase::Closing) {
-                return None;
-            }
-            (donor_entry.spec.rank, owner_entry.spec.rank)
-        };
-        dispatch
-            .priority
-            .add_edge(donor, owner, donor_base, owner_base)
-    }
-
     fn effective_priority_rank(&self, key: TaskKey) -> Option<i32> {
         let state = self.lock();
         if !state.is_live(key) {
@@ -302,6 +382,16 @@ impl ExitCoordinator {
         }
         Some(dispatch.priority.effective(key).unwrap_or(entry.spec.rank))
     }
+}
+
+#[cfg(test)]
+pub(in crate::exit) fn set_next_edge_for_test(coordinator: &ExitCoordinator, next: u64) -> bool {
+    let mut state = coordinator.lock();
+    let Some(dispatch) = state.dispatch.as_deref_mut() else {
+        return false;
+    };
+    dispatch.priority.next_edge = next;
+    true
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@
 //! callbacks without owning a second scheduler or state table.
 use super::dispatch::service::{PageReadTicket, ServiceTicket};
 use super::{ensure_group_locked, ExitCoordinator, TaskKey};
-use crate::binder::{BinderDevice, BinderResult, ProcessIdentity, ThreadHandle};
+use crate::binder::{
+    BinderDevice, BinderResult, BinderTransaction, CallDelivery, ProcessIdentity, ThreadHandle,
+};
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
 use crate::exit::dispatch::priority::{self, PriorityDonation};
@@ -65,6 +67,11 @@ impl DispatchSession {
             device,
             clock,
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::exit) fn set_priority_edge_token_for_test(&self, next: u64) -> bool {
+        priority::set_next_edge_for_test(&self.coordinator, next)
     }
 
     /// Register one idle lane wait atomically with readiness and execution
@@ -306,11 +313,24 @@ impl DispatchGroup {
 
 /// A Binder device capability bound to one controlled session through a weak
 /// coordinator reference. Dropping it does not close the device or cancel
-/// registered waits; task cleanup does.
+/// registered waits; task cleanup does. It revokes every remaining priority
+/// donation installed by its controlled calls before releasing its device
+/// reference.
 pub struct DispatchBinder {
     coordinator: Weak<ExitCoordinator>,
     device: Arc<BinderDevice>,
     clock: Arc<AtomicI64>,
+}
+
+impl Drop for DispatchBinder {
+    fn drop(&mut self) {
+        // Take the donation map under the device mutex, then drop every guard
+        // outside both the device mutex and coordinator mutex. This must
+        // complete before the device Arc field is released so surviving raw
+        // device Arcs and CallWait values hold no live donation guards.
+        let donations = self.device.take_call_donations();
+        drop(donations);
+    }
 }
 
 impl DispatchBinder {
@@ -332,6 +352,46 @@ impl DispatchBinder {
             return Err(-22);
         };
         coordinator.wait_call(&self.device, &self.clock, run, thread)
+    }
+
+    /// Submit one controlled synchronous Binder transaction for this exact
+    /// live running ticket and thread. Uses the same plain zero-body behavior
+    /// and errors as `BinderDevice::apply_command(Transaction)` and marks the
+    /// resulting call record authorized for priority donation on controlled
+    /// delivery. Returns `-22` for invalid/stale/foreign-session run or
+    /// member/group mismatch and `-1` for a foreign device or closed
+    /// connection. Invalid attempts change no Binder state.
+    pub fn send_call(
+        &self,
+        run: RunTicket,
+        thread: ThreadHandle,
+        transaction: BinderTransaction,
+    ) -> Result<(), i32> {
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return Err(-22);
+        };
+        coordinator.send_call(&self.device, run, thread, transaction)
+    }
+
+    /// Take the next call delivery for this exact live running ticket and
+    /// thread with the same event, looper, spawn and FIFO rules as
+    /// `BinderDevice::take_call_delivery`. A successful take of an authorized
+    /// synchronous transaction installs one priority edge from the live
+    /// sending task to the receiving task before returning. An exhausted
+    /// priority edge token returns `-75` with event, frames and looper spawn
+    /// latch unchanged. Validation errors match `wait_call`: `-22` for
+    /// invalid/stale/mismatched run or membership, `-1` for a foreign device
+    /// or closed connection.
+    pub fn take_call_delivery(
+        &self,
+        run: RunTicket,
+        thread: ThreadHandle,
+        allow_spawn: bool,
+    ) -> Result<Option<CallDelivery>, i32> {
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return Err(-22);
+        };
+        coordinator.take_call_delivery(&self.device, run, thread, allow_spawn)
     }
 
     /// Consume this device's published retry hint exactly once for `run`.

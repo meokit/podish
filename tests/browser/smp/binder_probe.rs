@@ -26,6 +26,8 @@ const A_TID: i32 = 0x6702;
 const A_ENGINE: u64 = 0x7702;
 const I_TID: i32 = 0x6703;
 const I_ENGINE: u64 = 0x7703;
+const M_TID: i32 = 0x6704;
+const M_ENGINE: u64 = 0x7704;
 const SEND_CODE: u32 = 0x1122_3344;
 const REPLY_CODE: u32 = 0x5566_7788;
 const B_ARMED: u32 = 1;
@@ -64,6 +66,8 @@ struct Shared {
     stage: AtomicU32,
     a: OnceLock<(ThreadHandle, RunTicket)>,
     b: OnceLock<(ThreadHandle, RunTicket)>,
+    b_task: DispatchTask,
+    m_task: DispatchTask,
     call: OnceLock<CallId>,
 }
 
@@ -88,14 +92,22 @@ fn fresh(run: RunTicket, prior: RunTicket) -> Res<()> {
     check(ok, "resume generation")
 }
 
-fn run_one(s: &Shared, lane: u32, mut step: impl FnMut(RunTicket) -> Res<Disposition>) -> Res<()> {
+fn run_one(
+    s: &Shared,
+    lane: u32,
+    mut step: impl FnMut(RunTicket) -> Res<Disposition>,
+) -> Res<RunTicket> {
     let mut failure = None;
+    let mut ticket = None;
     let count = s.session.run_ready(
         lane,
         1,
         || NOW,
         |run| match step(run) {
-            Ok(disposition) => disposition,
+            Ok(disposition) => {
+                ticket = Some(run);
+                disposition
+            }
             Err(error) => {
                 failure.get_or_insert(error);
                 Disposition::Exit
@@ -105,7 +117,15 @@ fn run_one(s: &Shared, lane: u32, mut step: impl FnMut(RunTicket) -> Res<Disposi
     if let Some(error) = failure {
         return Err(error);
     }
-    check(count == 1, "run count")
+    check(count == 1, "run count")?;
+    ticket.ok_or_else(|| "missing ticket".to_string())
+}
+
+fn rank_is(task: &DispatchTask, want: i32, what: &str) -> Res<()> {
+    match task.effective_rank() {
+        Some(seen) if seen == want => Ok(()),
+        other => Err(format!("{what}: {other:?} != {want}")),
+    }
 }
 
 fn event(s: &Shared, th: ThreadHandle, what: &str) -> Res<Option<CallEvent>> {
@@ -162,6 +182,12 @@ fn bind(s: &Shared, dev: &BinderDevice, run: RunTicket, server: bool) -> Res<Thr
 fn worker1(s: &Shared) -> WorkerResult {
     let me = std::thread::current().id();
     let (dev, binder) = (s.binder.device(), &s.binder);
+    rank_is(&s.m_task, 150, "m base")?;
+    rank_is(&s.b_task, 10, "b base")?;
+    let m_prior = run_one(s, 1, |run| {
+        verify(s, run, (1, M_TID, M_ENGINE), me)?;
+        Ok(Disposition::Park)
+    })?;
     run_one(s, 1, |run| {
         verify(s, run, (1, B_TID, B_ENGINE), me)?;
         let th = bind(s, dev, run, true)?;
@@ -177,12 +203,18 @@ fn worker1(s: &Shared) -> WorkerResult {
     let state = *s.b.get().ok_or("missing b state")?;
     let (th, prior) = state;
     let (a_th, _) = *s.a.get().ok_or("missing a state")?;
-    run_one(s, 1, |run| {
+    let b_take = run_one(s, 1, |run| {
         verify(s, run, (1, B_TID, B_ENGINE), me)?;
         fresh(run, prior)?;
         resume_hint(s, run, state, "b hint")?;
-        let call = match event(s, th, "b txn")? {
-            Some(CallEvent::Transaction { call, sender, code }) => {
+        rank_is(&s.b_task, 10, "b pre-delivery")?;
+        let delivery = binder
+            .take_call_delivery(run, th, false)
+            .map_err(|e| err("b delivery", e))?
+            .ok_or_else(|| "missing b delivery".to_string())?;
+        check(!delivery.spawn_looper, "b spawn")?;
+        let call = match delivery.event {
+            CallEvent::Transaction { call, sender, code } => {
                 let ok = sender == a_th && code == SEND_CODE;
                 check(ok && call.device() == dev.id(), "b txn")?;
                 check(call.generation() > 0, "b call id")?;
@@ -191,10 +223,39 @@ fn worker1(s: &Shared) -> WorkerResult {
             other => return Err(err("b txn", other)),
         };
         check(event(s, th, "b extra")?.is_none(), "b dup take")?;
+        let info = dev.thread_info(th).map_err(|e| err("b info", e))?;
+        check(info.frame_depth == 1 && !info.waiting_for_reply, "b frame")?;
         check(s.call.set(call).is_ok(), "one call")?;
+        rank_is(&s.b_task, 300, "b boosted")?;
+        check(s.m_task.wake(NOW), "wake m")?;
+        Ok(Disposition::Requeue)
+    })?;
+    let b_replied = run_one(s, 1, |run| {
+        verify(s, run, (1, B_TID, B_ENGINE), me)?;
+        fresh(run, b_take)?;
+        rank_is(&s.b_task, 300, "b inherited")?;
         command(dev, th, BinderCommand::Reply(message(0, REPLY_CODE)))?;
+        rank_is(&s.b_task, 10, "b replied")?;
+        let info = dev.thread_info(th).map_err(|e| err("b info", e))?;
+        check(
+            info.frame_depth == 0 && !info.waiting_for_reply,
+            "b reply frame",
+        )?;
         complete(s, th, "b done")?;
         check(event(s, th, "b drain")?.is_none(), "b dup drain")?;
+        Ok(Disposition::Requeue)
+    })?;
+    run_one(s, 1, |run| {
+        verify(s, run, (1, M_TID, M_ENGINE), me)?;
+        fresh(run, m_prior)?;
+        rank_is(&s.m_task, 150, "m exit rank")?;
+        Ok(Disposition::Exit)
+    })?;
+    run_one(s, 1, |run| {
+        verify(s, run, (1, B_TID, B_ENGINE), me)?;
+        fresh(run, b_replied)?;
+        rank_is(&s.b_task, 10, "b final rank")?;
+        check(event(s, th, "b final")?.is_none(), "b final event")?;
         Ok(Disposition::Exit)
     })?;
     s.stage.store(B_EXITED, Release);
@@ -209,7 +270,10 @@ fn worker0(s: &Shared) -> WorkerResult {
         verify(s, run, (0, A_TID, A_ENGINE), me)?;
         let th = bind(s, dev, run, false)?;
         check(s.a.set((th, run)).is_ok(), "dup a state")?;
-        command(dev, th, BinderCommand::Transaction(message(0, SEND_CODE)))?;
+        binder
+            .send_call(run, th, message(0, SEND_CODE))
+            .map_err(|e| err("a send", e))?;
+        rank_is(&s.b_task, 10, "b queued")?;
         complete(s, th, "a sent")?;
         check(event(s, th, "a extra")?.is_none(), "a dup take")?;
         check(dev.call_readable(th) == Ok(false), "a readable")?;
@@ -282,7 +346,8 @@ fn run_probe() -> Res<()> {
     let caller = open(setup, identity, "caller")?;
     let task_a = admit(&group, A_TID, A_ENGINE, (1, 300, 0))?;
     let task_i = admit(&group, I_TID, I_ENGINE, (1, 101, 1))?;
-    let task_b = admit(&group, B_TID, B_ENGINE, (0b10, 300, 0))?;
+    let task_b = admit(&group, B_TID, B_ENGINE, (0b10, 10, 0))?;
+    let task_m = admit(&group, M_TID, M_ENGINE, (0b10, 150, 1))?;
     let shared = Arc::new(Shared {
         session,
         binder,
@@ -294,13 +359,21 @@ fn run_probe() -> Res<()> {
         stage: AtomicU32::new(0),
         a: OnceLock::new(),
         b: OnceLock::new(),
+        b_task: task_b,
+        m_task: task_m,
         call: OnceLock::new(),
     });
     let device = shared.binder.device();
     let validate = || -> Res<()> {
         let session = &shared.session;
-        for (name, task) in [("a", &task_a), ("i", &task_i), ("b", &task_b)] {
+        for (name, task) in [
+            ("a", &task_a),
+            ("i", &task_i),
+            ("b", &shared.b_task),
+            ("m", &shared.m_task),
+        ] {
             check(!task.wake(NOW) && !task.close(), name)?;
+            check(task.effective_rank().is_none(), name)?;
         }
         let idle = session.start_service().is_none();
         let page = session.start_page_read().is_none();
@@ -379,5 +452,6 @@ fn run_probe() -> Res<()> {
 pub(super) fn run() -> Res<()> {
     run_probe()?;
     println!("[b36] browser rust binder ok workers=distinct server=armed caller=parked same_lane=independent reply=matched hints=unique_once owner_pump=none");
+    println!("[b34] browser rust binder priority ok queued=10 delivered=300 replied=10 order=server,medium,server owner_pump=none");
     Ok(())
 }

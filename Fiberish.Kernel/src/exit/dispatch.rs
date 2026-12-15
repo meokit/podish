@@ -1170,3 +1170,9 @@ mod priority_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod priority_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod binder_priority_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod binder_priority_races;

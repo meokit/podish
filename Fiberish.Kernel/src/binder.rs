@@ -73,10 +73,13 @@
 //! arena, bounded payload snapshots, per-target in-flight/deferred ordering,
 //! target-buffer pins and owner-close cleanup. Guest wire commands are
 //! unchanged: `BC_FREE_BUFFER`, nonzero flags, nonempty bodies and
-//! scatter/gather still return `EOPNOTSUPP` through `apply_command`. Later
-//! stages cover priority donation and waiting primitives (B36b), arena and FD
-//! transfer (B36c), the managed switch and checkpoint restore (B36d), and guest
-//! ioctl entry.
+//! scatter/gather still return `EOPNOTSUPP` through `apply_command`. Controlled
+//! synchronous calls can additionally authorize one priority donation edge on
+//! delivery (B34f-h): only the `DispatchBinder` adapter marks a call record
+//! authorized and creates donations, while raw sends and takes create none.
+//! Raw committed replies, thread exits/retirement and connection closes still
+//! revoke installed donations. Later stages cover arena and FD transfer (B36c),
+//! the managed switch and checkpoint restore (B36d), and guest ioctl entry.
 
 mod command;
 mod device;

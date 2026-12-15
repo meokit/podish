@@ -16,6 +16,7 @@ use super::{
     call_readable_parts, process_eligible, BinderDevice, BinderError, BinderResult,
     ConnectionRecord, State, ThreadHandle,
 };
+use crate::exit::dispatch::priority::PriorityDonation;
 
 /// One-shot call-readiness registration. Dropping it cancels silently if the
 /// wait is still pending; an already detached wake still runs.
@@ -74,19 +75,33 @@ impl PendingWait {
     }
 }
 
-pub(super) struct WakeBatch(Vec<Waker>);
+pub(crate) struct WakeBatch {
+    wakers: Vec<Waker>,
+    donations: Vec<PriorityDonation>,
+}
 
 impl WakeBatch {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            wakers: Vec::new(),
+            donations: Vec::new(),
+        }
     }
 
     pub(super) fn push(&mut self, waker: Waker) {
-        self.0.push(waker);
+        self.wakers.push(waker);
     }
 
-    pub(super) fn wake(self) {
-        for waker in self.0 {
+    pub(super) fn push_donation(&mut self, donation: PriorityDonation) {
+        self.donations.push(donation);
+    }
+
+    /// Revoke detached donations before waking anyone. Called only after the
+    /// device mutex is released and without the coordinator mutex held.
+    pub(crate) fn wake(self) {
+        let Self { wakers, donations } = self;
+        drop(donations);
+        for waker in wakers {
             waker.wake();
         }
     }

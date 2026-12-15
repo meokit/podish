@@ -17,6 +17,8 @@
 //! while holding its own mutex, and dropping the private waker never calls
 //! back. No callbacks run under the coordinator lock.
 
+mod priority;
+
 use super::{
     cleanup_service, publish_and_wake, running_entry, submit_link, ServiceLinkTicket, INVALID,
 };
@@ -92,15 +94,8 @@ impl ExitCoordinator {
             tid: run.tid(),
             epoch: run.epoch(),
         };
-        // Resolve through Binder first so foreign devices and closed
-        // connections report EPERM independently of coordinator state.
-        let info = device
-            .connection_info(thread.connection())
-            .map_err(BinderError::errno)?;
-        if thread.tid() != run.tid() || thread.epoch() != run.epoch() {
-            return Err(INVALID);
-        }
-        let operation = self.reserve_binder_wait(run, thread, info.owner)?;
+        let owner = binder_connection_owner(device, run, thread)?;
+        let operation = self.reserve_binder_wait(run, thread, owner)?;
         let waker = Waker::from(Arc::new(CallWake {
             coordinator: Arc::downgrade(self),
             key,
@@ -125,22 +120,7 @@ impl ExitCoordinator {
             epoch: run.epoch(),
         };
         let mut state = self.lock();
-        if !state.is_live(key) {
-            return Err(INVALID);
-        }
-        let task_tgid = state
-            .tasks
-            .get(&key.tid)
-            .map(|slot| slot.tgid)
-            .ok_or(INVALID)?;
-        let group_epoch = state
-            .groups
-            .get(&task_tgid)
-            .map(|group| group.epoch)
-            .ok_or(INVALID)?;
-        if owner.tgid() != task_tgid || owner.epoch() != group_epoch {
-            return Err(INVALID);
-        }
+        validate_binder_identity(&state, key, owner)?;
         let dispatch = state.dispatch.as_deref_mut().ok_or(INVALID)?;
         let (entry, _) = running_entry(dispatch, key, run).ok_or(INVALID)?;
         submit_link(entry, Ok, |_: i64| ServiceLinkTicket::Binder(thread))
@@ -237,6 +217,66 @@ impl ExitCoordinator {
         drop(guard);
         Some(handle)
     }
+}
+
+/// Resolve a live connection and exact thread epoch for one controlled
+/// operation. Foreign devices and closed connections report `-1` before
+/// run/task/group checks, matching `wait_call`.
+fn binder_connection_owner(
+    device: &BinderDevice,
+    run: RunTicket,
+    thread: ThreadHandle,
+) -> Result<ProcessIdentity, i32> {
+    let info = device
+        .connection_info(thread.connection())
+        .map_err(BinderError::errno)?;
+    if thread.tid() != run.tid() || thread.epoch() != run.epoch() {
+        return Err(INVALID);
+    }
+    Ok(info.owner)
+}
+
+/// Validate one task key is live and still belongs to the connection owner's
+/// exact process group epoch.
+fn validate_binder_identity(
+    state: &crate::exit::State,
+    key: TaskKey,
+    owner: ProcessIdentity,
+) -> Result<(), i32> {
+    if !state.is_live(key) {
+        return Err(INVALID);
+    }
+    let task_tgid = state
+        .tasks
+        .get(&key.tid)
+        .map(|slot| slot.tgid)
+        .ok_or(INVALID)?;
+    let group_epoch = state
+        .groups
+        .get(&task_tgid)
+        .map(|group| group.epoch)
+        .ok_or(INVALID)?;
+    if owner.tgid() != task_tgid || owner.epoch() != group_epoch {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+/// Validate a controlled Binder operation's exact live current running ticket
+/// and return its task key. Uses `running_entry` once for runbook/entry/phase.
+fn validate_binder_run(
+    state: &mut crate::exit::State,
+    run: RunTicket,
+    owner: ProcessIdentity,
+) -> Result<TaskKey, i32> {
+    let key = TaskKey {
+        tid: run.tid(),
+        epoch: run.epoch(),
+    };
+    validate_binder_identity(state, key, owner)?;
+    let dispatch = state.dispatch.as_deref_mut().ok_or(INVALID)?;
+    running_entry(dispatch, key, run).ok_or(INVALID)?;
+    Ok(key)
 }
 
 #[cfg(test)]
