@@ -62,8 +62,17 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
         Type = type;
         Repository = repository;
         Payload = new NativeSilkPayload(repository.Options.QuotaBytes, repository.Options.InlineThresholdBytes);
+        if (repository.Options.PageCacheMode == SilkFsPageCacheMode.Software)
+        {
+            AsyncReader = repository.PayloadStore as ISilkAsyncPayloadReader;
+#if FIBER_NATIVE_KERNEL
+            if (repository.PayloadStore is NativeSilkPayloadStore native)
+                AsyncReader = new NativeSilkPayloadReader(native);
+#endif
+        }
     }
 
+    internal ISilkAsyncPayloadReader? AsyncReader { get; }
     public SilkRepository Repository { get; }
     public long QuotaBytes => Repository.Options.QuotaBytes;
     public long UsedBytes => Payload.UsedBytes;
@@ -124,8 +133,8 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
         try { FlushVolume(); }
         finally
         {
-            base.Shutdown();
-            DisposeMetadataSession();
+            try { base.Shutdown(); }
+            finally { DisposeMetadataSession(); }
         }
     }
 
@@ -279,6 +288,11 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
 
     private void DisposeMetadataSession()
     {
+#if FIBER_NATIVE_KERNEL
+        // Only the Native adapter belongs to this superblock. A supplied
+        // payload store (including the OPFS worker) has its own lifetime.
+        if (AsyncReader is NativeSilkPayloadReader native) native.Dispose();
+#endif
         lock (_metadataSessionGate)
         {
             if (_metadataSessionDisposed)
@@ -353,9 +367,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override bool SupportsMmap => Type == InodeType.File;
 
     private ISilkAsyncPayloadReader? AsyncPayloadReader =>
-        Type == InodeType.File && _inlineData == null && _repository.Options.PageCacheMode == SilkFsPageCacheMode.Software
-            ? _repository.PayloadStore as ISilkAsyncPayloadReader
-            : null;
+        Type == InodeType.File && _inlineData == null ? SilkSb.AsyncReader : null;
 
     public override bool SupportsAsyncRead => AsyncPayloadReader != null;
     public override bool SupportsAsyncMappingRead => SupportsAsyncRead;

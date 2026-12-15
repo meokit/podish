@@ -14,6 +14,8 @@ CASES = [
     ("native-vfs-mm", ("/dev/shm",)),
     ("native-vfs-mm", ("/tmp",)),
     ("native-vfs-mm", ("/data",)),
+    ("native-silk-read", ("seed",)),
+    ("native-silk-read", ("verify",)),
     ("native-futex", ()),
     ("smp-ready-stress", ("10000",)),
     ("smp-futex-stress", ("200",)),
@@ -49,14 +51,22 @@ def main():
                 subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-O3", "-static",
                                 "-pthread", "-s", "-o", guest, HERE / (name + ".c")], check=True)
             print(name, *argv, flush=True)
-            mounts = ["--data-volume", f"{volume}:/data"] if argv == ("/data",) else []
+            cold = name == "native-silk-read"
+            mounts = ["--data-volume", f"{volume}:/data"] if cold or argv == ("/data",) else []
+            env = dict(os.environ, PODISH_SKIP_BLOCKS_EXPORT="1")
+            if cold:
+                env.update(SILKFS_PAGE_CACHE_MODE="Software", SILKFS_INLINE_THRESHOLD_BYTES="4096")
             result = subprocess.run(
                 [*cli, "run", "--rm", "--rootfs", root, "--log-driver", "none", "--memory", "1G",
                  "--vcpus", str(args.vcpus), "-XX:JitMode=region", *mounts, "--", "/bin/" + name, *argv],
-                env=dict(os.environ, PODISH_SKIP_BLOCKS_EXPORT="1"), check=True, timeout=90,
+                env=env, check=True, timeout=90,
                 stdout=subprocess.PIPE, text=True)
             print(result.stdout.strip(), flush=True)
-            if mounts:
+            if cold and argv == ("seed",):
+                payloads = list((volume / "live").glob("*.bin"))
+                if len(payloads) != 1 or payloads[0].stat().st_size != 6 * 4096:
+                    raise RuntimeError("Cold-read guest did not persist its external payload")
+            elif mounts:
                 # Independently inspect the committed volume after the last close.
                 uri = (volume / "metadata.sqlite3").as_uri() + "?mode=ro"
                 with closing(sqlite3.connect(uri, uri=True)) as db:
