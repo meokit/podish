@@ -2251,22 +2251,123 @@ void TestBrowserActiveDestroy() {
 }
 
 void TestBrowserRenewalPending() {
-    // BrowserSabInterop.cs: IrqInputReady = 1 << 0, IrqOutputDrained = 1 << 2.
+    // BrowserSabInterop.cs / BrowserExports.cs: the managed waiter mask has
+    // input ready + output drained, optionally HTTP RPC, and the tunnel group
+    // (IrqTunnel | IrqDerp | IrqControl).
     constexpr uint32_t InputReady = 1u << 0;
     constexpr uint32_t OutputDrained = 1u << 2;
-    assert(X86_BrowserRenewalPending() == 0);
+    constexpr uint32_t HttpRpc = 1u << 6;
+    constexpr uint32_t Tunnel = 1u << 8;
+    constexpr uint32_t Derp = 1u << 10;
+    constexpr uint32_t Control = 1u << 12;
+    constexpr uint32_t TunnelGroup = Tunnel | Derp | Control;
+    constexpr uint32_t BaseMask = InputReady | OutputDrained;
+    constexpr uint32_t HttpMask = BaseMask | HttpRpc;
+    auto isPending = [](uint32_t mask) { return X86_BrowserRenewalPending(mask) != 0; };
+    auto expectIdle = [&] {
+        assert(!isPending(InputReady));
+        assert(!isPending(OutputDrained));
+        assert(!isPending(HttpRpc));
+        assert(!isPending(BaseMask));
+        assert(!isPending(HttpMask));
+        assert(!isPending(TunnelGroup));
+        assert(!isPending(BaseMask | TunnelGroup));
+        assert(!isPending(HttpMask | TunnelGroup));
+    };
+
+    expectIdle();
     X86_BrowserIrqSignal(InputReady);
-    assert(X86_BrowserRenewalPending() != 0);
-    assert(X86_BrowserRenewalPending() != 0);
+    assert(isPending(BaseMask));
+    assert(isPending(BaseMask));
     assert(X86_BrowserIrqTake(InputReady) == InputReady);
     assert(X86_BrowserIrqTake(InputReady) == 0);
-    assert(X86_BrowserRenewalPending() == 0);
+    assert(!isPending(BaseMask));
+
     X86_BrowserIrqSignal(OutputDrained);
-    assert(X86_BrowserRenewalPending() != 0);
-    assert(X86_BrowserRenewalPending() != 0);
+    assert(isPending(BaseMask));
+    assert(isPending(BaseMask));
     assert(X86_BrowserIrqTake(OutputDrained) == OutputDrained);
     assert(X86_BrowserIrqTake(OutputDrained) == 0);
-    assert(X86_BrowserRenewalPending() == 0);
+    assert(!isPending(BaseMask));
+
+    // HTTP_RPC is sticky, but a waiter mask that excludes it must ignore it.
+    X86_BrowserIrqSignal(HttpRpc);
+    assert(!isPending(BaseMask));
+    assert(!isPending(BaseMask));
+    assert(isPending(HttpMask));
+    assert(isPending(HttpMask));
+    assert(X86_BrowserIrqTake(HttpRpc) == HttpRpc);
+    assert(X86_BrowserIrqTake(HttpRpc) == 0);
+    assert(!isPending(HttpMask));
+
+    // Sticky HTTP_RPC combined with input: taking input clears only input.
+    X86_BrowserIrqSignal(HttpRpc | InputReady);
+    assert(isPending(BaseMask));
+    assert(isPending(HttpMask));
+    assert(X86_BrowserIrqTake(InputReady) == InputReady);
+    assert(X86_BrowserIrqTake(InputReady) == 0);
+    assert(!isPending(InputReady));
+    assert(!isPending(BaseMask));
+    assert(isPending(HttpRpc));
+    assert(isPending(HttpMask));
+    assert(X86_BrowserIrqTake(HttpRpc) == HttpRpc);
+    assert(X86_BrowserIrqTake(HttpRpc) == 0);
+    expectIdle();
+
+    // Sticky HTTP_RPC combined with output: taking output clears only output.
+    X86_BrowserIrqSignal(HttpRpc | OutputDrained);
+    assert(isPending(BaseMask));
+    assert(isPending(HttpMask));
+    assert(X86_BrowserIrqTake(OutputDrained) == OutputDrained);
+    assert(X86_BrowserIrqTake(OutputDrained) == 0);
+    assert(!isPending(OutputDrained));
+    assert(!isPending(BaseMask));
+    assert(isPending(HttpRpc));
+    assert(isPending(HttpMask));
+    assert(X86_BrowserIrqTake(HttpRpc) == HttpRpc);
+    assert(X86_BrowserIrqTake(HttpRpc) == 0);
+    expectIdle();
+
+    // Sticky HTTP_RPC combined with input and output clears independently.
+    X86_BrowserIrqSignal(HttpRpc | InputReady | OutputDrained);
+    assert(isPending(BaseMask));
+    assert(X86_BrowserIrqTake(InputReady) == InputReady);
+    assert(X86_BrowserIrqTake(InputReady) == 0);
+    assert(!isPending(InputReady));
+    assert(isPending(BaseMask));
+    assert(isPending(OutputDrained));
+    assert(isPending(HttpRpc));
+    assert(X86_BrowserIrqTake(OutputDrained) == OutputDrained);
+    assert(X86_BrowserIrqTake(OutputDrained) == 0);
+    assert(!isPending(OutputDrained));
+    assert(!isPending(BaseMask));
+    assert(isPending(HttpRpc));
+    assert(X86_BrowserIrqTake(HttpRpc) == HttpRpc);
+    assert(X86_BrowserIrqTake(HttpRpc) == 0);
+    expectIdle();
+
+    // The tunnel group is included or excluded as one waiter-mask group.
+    for (uint32_t bit : {Tunnel, Derp, Control}) {
+        X86_BrowserIrqSignal(bit);
+        assert(!isPending(BaseMask));
+        assert(!isPending(HttpMask));
+        assert(isPending(BaseMask | TunnelGroup));
+        assert(isPending(BaseMask | TunnelGroup));
+        assert(X86_BrowserIrqTake(TunnelGroup) == bit);
+        assert(X86_BrowserIrqTake(TunnelGroup) == 0);
+        assert(!isPending(BaseMask | TunnelGroup));
+    }
+    X86_BrowserIrqSignal(TunnelGroup | InputReady);
+    assert(isPending(BaseMask));
+    assert(X86_BrowserIrqTake(InputReady) == InputReady);
+    assert(X86_BrowserIrqTake(InputReady) == 0);
+    assert(!isPending(BaseMask));
+    assert(isPending(BaseMask | TunnelGroup));
+    assert(X86_BrowserIrqTake(TunnelGroup) == TunnelGroup);
+    assert(X86_BrowserIrqTake(TunnelGroup) == 0);
+    expectIdle();
+    assert(X86_BrowserIrqTake(0xffffffffu) == 0);
+    std::printf("[b28] browser renewal waiter mask ok base=5 http_rpc=64 tunnel_group=5376\n");
     std::printf("[b28] browser renewal pending ok input=1 output_drained=4\n");
 }
 

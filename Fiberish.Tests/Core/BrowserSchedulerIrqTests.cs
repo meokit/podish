@@ -14,6 +14,10 @@ public sealed class BrowserSchedulerHostCollection
 [Collection("BrowserSchedulerHost")]
 public sealed class BrowserSchedulerIrqTests
 {
+    [System.Runtime.CompilerServices.UnsafeAccessor(
+        System.Runtime.CompilerServices.UnsafeAccessorKind.Method, Name = "DrainEvents")]
+    private static extern bool DrainEvents(KernelScheduler scheduler);
+
     private const int InputReady = 1;
     private const int OutputDrained = 4;
     private const int Timer = 8;
@@ -170,5 +174,159 @@ public sealed class BrowserSchedulerIrqTests
         // Active polling does not steal an idle wake or an HTTP completion
         // that arrived before its waiter was registered.
         Assert.Equal(Timer | SchedulerWake | HttpRpc, flags);
+    }
+
+    [Fact]
+    public void RunnableInterruptMaskExcludesStickyHttpUntilRealHostIoWaiterAndConsumesOnce()
+    {
+        var deliveredMasks = new List<int>();
+        var flags = InputReady | OutputDrained | HttpRpc;
+        var dispatched = 0;
+        var flushed = 0;
+        BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
+            _ => { }, () => { }, bits => flags |= bits,
+            (_, _) => throw new InvalidOperationException("The runnable IRQ poll must not block."),
+            mask =>
+            {
+                deliveredMasks.Add(mask);
+                var matched = flags & mask;
+                flags &= ~matched;
+                return matched;
+            },
+            _ => { dispatched++; return 0; },
+            _ => { flushed++; return 0; });
+
+        var baseMask = InputReady | OutputDrained;
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.Equal(InputReady | OutputDrained | HttpRpc, flags);
+        Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+        Assert.Equal(baseMask, Assert.Single(deliveredMasks));
+        Assert.Equal(HttpRpc, flags);
+        Assert.Equal(1, dispatched);
+        Assert.Equal(1, flushed);
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+
+        using var memory = new MemoryRuntimeContext();
+        using var kernel = new KernelScheduler();
+        using var cpu = new Engine(memory);
+        var process = TestRuntimeFactory.CreateProcess(100, memory);
+        kernel.RegisterProcess(process);
+        var task = new FiberTask(101, process, cpu, kernel);
+        try
+        {
+            var wait = new BrowserSchedulerHostBridge.HostIoWait(task, -1);
+            var awaiter = wait.GetAwaiter();
+            var observed = WakeReason.None;
+            var completions = 0;
+            awaiter.OnCompleted(() =>
+            {
+                completions++;
+                observed = awaiter.GetResult();
+            });
+            var withHttp = baseMask | HttpRpc;
+            Assert.Equal(withHttp, BrowserSchedulerHostBridge.RunnableInterruptMask());
+            Assert.Equal(withHttp, BrowserSchedulerHostBridge.RunnableInterruptMask());
+
+            Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+            Assert.Equal(withHttp, deliveredMasks[^1]);
+            Assert.Equal(0, flags);
+            Assert.Equal(1, dispatched);
+            Assert.Equal(1, flushed);
+            Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+
+            Assert.True(DrainEvents(kernel));
+            Assert.Equal(1, completions);
+            Assert.Equal(WakeReason.IO, observed);
+
+            flags = HttpRpc;
+            Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+            Assert.Equal(baseMask, deliveredMasks[^1]);
+            Assert.Equal(HttpRpc, flags);
+            Assert.Equal(1, dispatched);
+            Assert.Equal(1, flushed);
+            Assert.False(DrainEvents(kernel));
+            Assert.Equal(1, completions);
+            Assert.Equal(WakeReason.IO, observed);
+        }
+        finally
+        {
+            kernel.DetachTask(task);
+        }
+    }
+
+    [Fact]
+    public void RunnableInterruptMaskIncludesSchedulerWakeOnlyWhenRequested()
+    {
+        var deliveredMasks = new List<int>();
+        var flags = InputReady | OutputDrained | Timer | SchedulerWake | HttpRpc;
+        BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
+            _ => { }, () => { }, bits => flags |= bits,
+            (_, _) => throw new InvalidOperationException("The runnable IRQ poll must not block."),
+            mask =>
+            {
+                deliveredMasks.Add(mask);
+                var matched = flags & mask;
+                flags &= ~matched;
+                return matched;
+            },
+            _ => 0, _ => 0);
+
+        var baseMask = InputReady | OutputDrained;
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.Equal(baseMask | SchedulerWake, BrowserSchedulerHostBridge.RunnableInterruptMask(true));
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask(observeSchedulerWake: false));
+        Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+        Assert.Equal(baseMask, Assert.Single(deliveredMasks));
+        Assert.Equal(Timer | SchedulerWake | HttpRpc, flags);
+        Assert.True(BrowserSchedulerHostBridge.PollPendingInterrupts(observeSchedulerWake: true));
+        Assert.Equal(baseMask | SchedulerWake, deliveredMasks[^1]);
+        Assert.Equal(Timer | HttpRpc, flags);
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.Equal(baseMask | SchedulerWake, BrowserSchedulerHostBridge.RunnableInterruptMask(true));
+    }
+
+    [Fact]
+    public void RunnableInterruptMaskTracksTunnelAttachmentAndDetachment()
+    {
+        const int tunnel = (1 << 8) | (1 << 10) | (1 << 12);
+        var deliveredMasks = new List<int>();
+        var services = 0;
+        BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
+            _ => { }, () => { }, _ => { },
+            (_, _) => throw new InvalidOperationException("The runnable IRQ poll must not block."),
+            mask =>
+            {
+                deliveredMasks.Add(mask);
+                return 0;
+            },
+            _ => 0, _ => 0,
+            tunnel, _ => () => { services++; return false; });
+
+        var baseMask = InputReady | OutputDrained;
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+        Assert.Equal(baseMask, Assert.Single(deliveredMasks));
+        Assert.Equal(0, services);
+
+        using var ns = LoopbackNetNamespace.CreateTunnel(0x0a580002, 24, 1280);
+        using (BrowserSchedulerHostBridge.AttachTunnel(ns))
+        {
+            var attached = baseMask | tunnel;
+            Assert.Equal(attached, BrowserSchedulerHostBridge.RunnableInterruptMask());
+            Assert.Equal(attached, BrowserSchedulerHostBridge.RunnableInterruptMask());
+            Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+            Assert.Equal(attached, deliveredMasks[^1]);
+            Assert.Equal(BrowserSchedulerHostBridge.RunnableInterruptMask(), deliveredMasks[^1]);
+            Assert.Equal(1, services);
+        }
+
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.Equal(baseMask, BrowserSchedulerHostBridge.RunnableInterruptMask());
+        Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+        Assert.Equal(baseMask, deliveredMasks[^1]);
+        Assert.Equal(BrowserSchedulerHostBridge.RunnableInterruptMask(), deliveredMasks[^1]);
+        Assert.Equal(1, services);
     }
 }

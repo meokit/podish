@@ -138,6 +138,7 @@ try {
         "[b28] browser pending dispatch ok lanes=2,4",
         "[b28] browser cpp mode3 zero-active ok lanes=2,4",
         "[b28] browser renewal pending ok",
+        "[b28] browser renewal waiter mask ok",
         "[b28] browser mode3 renewal ok lanes=2,4",
         "[b28] browser mode3 drain reuse ok lanes=2,4",
         "[b28] browser mode3 stop negative ok lanes=2,4",

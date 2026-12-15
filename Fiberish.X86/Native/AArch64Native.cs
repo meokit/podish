@@ -20,7 +20,7 @@ internal static unsafe partial class AArch64Native
     internal static partial int PollWasmJit();
 
     [LibraryImport(X86Native.LibName, EntryPoint = "X86_BrowserRenewalPending")]
-    internal static partial int BrowserRenewalPending();
+    internal static partial int BrowserRenewalPending(uint runnableMask);
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_DumpHotProfile")]
     internal static partial int DumpHotProfile(nint state, byte* buffer, nuint capacity);

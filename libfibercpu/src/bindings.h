@@ -37,12 +37,11 @@ void X86_BrowserIrqSignal(uint32_t bits);
 // Read-only host/JIT pending probe for managed Browser mode-3 renewal. Safe
 // while workers are active: atomically loads BrowserIrqFlags without
 // consuming/clearing any IRQ, and checks JIT receipt/event-loop state without
-// PollWasmJit/Reap or host callbacks. Nonzero means actionable runnable-path
-// host work (input ready, output drained, HTTP RPC, tunnel/DERP/control) or
-// JIT work is pending. Idle-only IRQ bits (timer, scheduler wake, timer control)
-// and page-consumed output/log/JIT-ready hint bits are ignored so stale flags
-// cannot disable renewal permanently.
-int X86_BrowserRenewalPending();
+// PollWasmJit/Reap or host callbacks. Nonzero means actionable host work
+// selected by runnable_mask is pending or JIT work is pending. The managed
+// bridge computes runnable_mask from the same live waiters/tunnel/reply state
+// as PollPendingInterrupts, so stale gated bits cannot disable renewal.
+int X86_BrowserRenewalPending(uint32_t runnable_mask);
 
 typedef struct {
     uint32_t guest_page;

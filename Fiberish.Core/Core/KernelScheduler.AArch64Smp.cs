@@ -47,7 +47,10 @@ public partial class KernelScheduler
 #if PODISH_BROWSER_SYNC
         if (HasSynchronousHostReplies || _browserCheckpointPaused) return false;
 #if FIBER_GUEST_AARCH64
-        if (AArch64Native.BrowserRenewalPending() != 0) return false;
+        if (AArch64Native.BrowserRenewalPending(
+                (uint)BrowserSchedulerHostBridge.RunnableInterruptMask(
+                    _synchronousBrowserHostRun && HasSynchronousHostReplies)) != 0)
+            return false;
 #endif
 #endif
         if (window.MaxTicks > 0 && CurrentSchedulerTick >= window.MaxTicks) return false;

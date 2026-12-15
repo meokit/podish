@@ -274,36 +274,50 @@ public static class BrowserSchedulerHostBridge
         }
     }
 
+    private static int RunnableInterruptMaskLocked(bool observeSchedulerWake)
+    {
+        // Preserve a completion IRQ until a waiter exists, as in the old
+        // runnable-path HTTP poll. Timer/wake bits belong to the idle path.
+        var mask = _irqInputReady | _irqOutputDrained;
+        if (HostIoWaiters.Count != 0) mask |= _irqHttpRpc;
+        if (observeSchedulerWake) mask |= _irqSchedulerWake;
+        if (_tunnelService != null) mask |= _irqTunnel;
+        return mask;
+    }
+
+    internal static int RunnableInterruptMask(bool observeSchedulerWake = false)
+    {
+        lock (Sync)
+            return RunnableInterruptMaskLocked(observeSchedulerWake);
+    }
+
     internal static bool PollPendingInterrupts(bool observeSchedulerWake = false)
     {
         Func<int, int>? poll;
         Func<int, int>? dispatchInput;
         Func<int, int>? flushOutput;
         Action<int>? signalInterrupt;
+        int mask;
         int irqInputReady;
         int irqOutputDrained;
         int irqHttpRpc;
         int irqSchedulerWake;
-        int irqTunnel;
         lock (Sync)
         {
             poll = _pollInterrupt;
             dispatchInput = _dispatchInput;
             flushOutput = _flushOutput;
             signalInterrupt = _signalInterrupt;
-            irqInputReady = _irqInputReady;
-            irqOutputDrained = _irqOutputDrained;
-            // Preserve a completion IRQ until a waiter exists, as in the old
-            // runnable-path HTTP poll. Timer/wake bits belong to the idle path.
-            irqHttpRpc = HostIoWaiters.Count != 0 ? _irqHttpRpc : 0;
-            irqSchedulerWake = observeSchedulerWake ? _irqSchedulerWake : 0;
-            irqTunnel = _tunnelService != null ? _irqTunnel : 0;
+            mask = RunnableInterruptMaskLocked(observeSchedulerWake);
+            irqInputReady = mask & _irqInputReady;
+            irqOutputDrained = mask & _irqOutputDrained;
+            irqHttpRpc = mask & _irqHttpRpc;
+            irqSchedulerWake = mask & _irqSchedulerWake;
         }
 
         if (poll == null || dispatchInput == null || flushOutput == null || signalInterrupt == null)
             return false;
 
-        var mask = irqInputReady | irqOutputDrained | irqHttpRpc | irqSchedulerWake | irqTunnel;
         var flags = poll(mask);
         ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
             dispatchInput, flushOutput, signalInterrupt);
