@@ -1,6 +1,6 @@
 //! Per-inode SilkFS writeback. No Rust lock is held during host I/O.
 //! Queued writeback opens its metadata session only at publication.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -8,7 +8,10 @@ pub struct SilkSync(Mutex<State>);
 
 #[derive(Default)]
 struct State {
-    pages: BTreeSet<i64>,
+    // A page can be dirtied again while the worker owns an older byte
+    // snapshot. Never let completion consume that newer mark.
+    pages: BTreeMap<i64, u64>,
+    generation: u64,
     metadata_dirty: bool,
     // A successful page write only transfers bytes to the backing store.
     // They must still cross the durability barrier before SQLite publication.
@@ -21,6 +24,8 @@ const FULL: i32 = 4;
 const FORCE: i32 = 8;
 const MAPPING_DIRTY: i32 = 16;
 const RETRY_DIRTY: i32 = 32;
+const RANGE: i32 = 64;
+const RANGE_DIRTY: i32 = 128;
 
 const DONE: i32 = 0;
 const PAGES: i32 = 1;
@@ -38,16 +43,23 @@ impl State {
             return result;
         }
         let dirty = !self.pages.is_empty() || facts & MAPPING_DIRTY != 0;
+        // A partial flush owes only the requested pages. Global dirty
+        // state still prevents publishing an inode-wide size or timestamp.
+        let selected = if facts & RANGE != 0 {
+            facts & RANGE_DIRTY != 0
+        } else {
+            facts & FULL != 0 && dirty
+        };
         // A queued write or barrier may have raced a mapped store. Only
         // retry on success and while the caller has a retry available.
-        if dirty && facts & RETRY_DIRTY != 0 && matches!(previous, PAGES | PAYLOAD) {
+        if selected && facts & RETRY_DIRTY != 0 && matches!(previous, PAGES | PAYLOAD) {
             self.pending_barrier = true;
             return PAGES;
         }
         match previous {
             DONE => {
                 if facts & FILE != 0 {
-                    if facts & FULL != 0 && dirty {
+                    if selected {
                         return PAGES;
                     }
                     if facts & FORCE != 0 || self.pending_barrier || self.metadata_dirty {
@@ -57,7 +69,7 @@ impl State {
                 }
             }
             PAGES => {
-                if dirty {
+                if selected {
                     return EIO;
                 }
                 self.pending_barrier = true;
@@ -69,7 +81,7 @@ impl State {
                 // A range sync may leave other dirty pages. Do not publish
                 // inode-wide size/timestamps ahead of those bytes.
                 if dirty {
-                    return if facts & FULL != 0 { EIO } else { DONE };
+                    return if selected { EIO } else { DONE };
                 }
                 self.pending_barrier = false;
             }
@@ -109,9 +121,36 @@ pub extern "C" fn fk_silk_sync_dirty(sync: &SilkSync) {
 pub extern "C" fn fk_silk_sync_mark(sync: &SilkSync, first: i64, last: i64) {
     if first >= 0 && first <= last {
         let mut state = sync.0.lock().unwrap();
-        state.pages.extend(first..=last);
+        state.generation = state.generation.wrapping_add(1).max(1);
+        let generation = state.generation;
+        state
+            .pages
+            .extend((first..=last).map(|page| (page, generation)));
         state.pending_barrier = true;
     }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_silk_sync_version(sync: &SilkSync, page: i64) -> u64 {
+    sync.0
+        .lock()
+        .unwrap()
+        .pages
+        .get(&page)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn fk_silk_sync_complete(sync: &SilkSync, page: i64, version: u64) -> i32 {
+    let mut state = sync.0.lock().unwrap();
+    // Some VM operations mark only the resident page. They have version
+    // zero until SilkFS receives an explicit dirty notification.
+    if state.pages.get(&page).copied().unwrap_or(0) != version {
+        return 0;
+    }
+    state.pages.remove(&page);
+    1
 }
 
 #[no_mangle]
@@ -132,11 +171,17 @@ pub extern "C" fn fk_silk_sync_has_from(sync: &SilkSync, first: i64) -> i32 {
 #[no_mangle]
 pub extern "C" fn fk_silk_sync_next(
     sync: &SilkSync,
-    facts: i32,
+    mut facts: i32,
     previous: i32,
     result: i32,
+    first: i64,
+    last: i64,
 ) -> i32 {
-    sync.0.lock().unwrap().next(facts, previous, result)
+    let mut state = sync.0.lock().unwrap();
+    if facts & RANGE != 0 && first <= last && state.pages.range(first..=last).next().is_some() {
+        facts |= RANGE_DIRTY;
+    }
+    state.next(facts, previous, result)
 }
 
 #[cfg(test)]
@@ -161,9 +206,36 @@ mod tests {
     }
 
     #[test]
+    fn range_keeps_unrelated_pages_and_rejects_late_completion_after_reuse() {
+        let sync = SilkSync::default();
+        let flags = FILE | EXTERNAL | RANGE | FORCE | RETRY_DIRTY;
+        let next = |previous| fk_silk_sync_next(&sync, flags, previous, 0, 3, 3);
+        fk_silk_sync_mark(&sync, 2, 4);
+        fk_silk_sync_dirty(&sync);
+        assert_eq!(next(DONE), PAGES);
+        let old = fk_silk_sync_version(&sync, 3);
+        fk_silk_sync_remove(&sync, 3);
+        fk_silk_sync_mark(&sync, 3, 3);
+        let new = fk_silk_sync_version(&sync, 3);
+        assert_ne!(old, new);
+        assert_eq!(fk_silk_sync_complete(&sync, 3, old), 0);
+        assert_eq!(next(PAGES), PAGES);
+        assert_eq!(fk_silk_sync_complete(&sync, 3, new), 1);
+        assert_eq!(next(PAGES), WINDOWS);
+        assert_eq!(next(WINDOWS), PAYLOAD);
+        assert_eq!(next(PAYLOAD), DONE);
+        assert_eq!(next(DONE), WINDOWS);
+        assert_eq!(fk_silk_sync_version(&sync, 2), old);
+        assert_eq!(fk_silk_sync_version(&sync, 4), old);
+        fk_silk_sync_remove(&sync, 2);
+        fk_silk_sync_remove(&sync, 4);
+        assert_eq!(next(PAYLOAD), METADATA);
+    }
+
+    #[test]
     fn retry_each_stage_and_preserve_new_metadata_mutations() {
         let sync = SilkSync::default();
-        let next = |previous, rc| fk_silk_sync_next(&sync, CLOSE, previous, rc);
+        let next = |previous, rc| fk_silk_sync_next(&sync, CLOSE, previous, rc, 0, i64::MAX);
         fk_silk_sync_mark(&sync, 2, 2);
         fk_silk_sync_dirty(&sync);
         assert_eq!(next(DONE, 0), PAGES);

@@ -72,6 +72,85 @@ public sealed class SilkAsyncMutationTests : IDisposable
     }
 
     [Fact]
+    public async Task RangeFlushLeavesUnrelatedPagesDirtyAndPublishesSizeOnlyAfterTheirBarrier()
+    {
+        using var env = new SyscallTestEnv();
+        using var sb = Mount(env);
+        using var file = Create(sb, out var inode);
+        using var metadata = sb.Repository.OpenMetadataSession();
+        var ino = (long)inode.Ino;
+        const int page = LinuxConstants.PageSize;
+        Assert.Equal(1, inode.WriteFromHost(env.Task, file, "a"u8, 0));
+        Assert.Equal(1, inode.WriteFromHost(env.Task, file, "b"u8, page));
+        Assert.Equal(1, inode.WriteFromHost(env.Task, file, "c"u8, page * 2));
+        Assert.Equal(0, await inode.SyncMappedRangeAsync(env.Task, file, 1, 1));
+        Assert.Equal(new long[] { page }, _store.WriteOffsets);
+        Assert.True(inode.Mapping!.IsDirty(0));
+        Assert.False(inode.Mapping.IsDirty(1));
+        Assert.True(inode.Mapping.IsDirty(2));
+        Assert.Equal(1, _store.Flushes);
+        Assert.Equal(0, metadata.GetInode(ino)!.Value.Size);
+
+        // A durable barrier with no selected dirty pages must not consume
+        // the rest of the mapping, even after a failed flush.
+        _store.FailFlush = true;
+        Assert.Equal(-(int)Errno.EIO, await inode.SyncMappedRangeAsync(env.Task, file, 1, 1));
+        _store.FailFlush = false;
+        Assert.Equal(0, await inode.SyncMappedRangeAsync(env.Task, file, 1, 1));
+        Assert.Single(_store.WriteOffsets);
+        Assert.Equal(0, metadata.GetInode(ino)!.Value.Size);
+
+        Assert.Equal(0, await inode.SyncMappedRangeAsync(env.Task, file, 0, 2));
+        Assert.Equal(new long[] { page, 0, 2 * page }, _store.WriteOffsets);
+        Assert.Equal(4, _store.Flushes);
+        Assert.Equal(2 * page + 1, metadata.GetInode(ino)!.Value.Size);
+        var bytes = sb.Repository.ReadLiveInodeData(ino)!;
+        Assert.Equal((byte)'a', bytes[0]);
+        Assert.Equal((byte)'b', bytes[page]);
+        Assert.Equal((byte)'c', bytes[2 * page]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RangeWriteRechecksDirtyGenerationAndMappedBytesAfterAwait(bool sameBytes, bool unmap)
+    {
+        using var env = new SyscallTestEnv();
+        using var sb = Mount(env);
+        using var file = Create(sb, out var inode);
+        const int page = LinuxConstants.PageSize;
+        Assert.Equal(1, inode.WriteFromHost(env.Task, file, "a"u8, 0));
+        Assert.Equal(1, inode.WriteFromHost(env.Task, file, "b"u8, page));
+        var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _store.NextWrite = gate;
+        var sync = inode.SyncMappedRangeAsync(env.Task, file, 1, 1);
+        Assert.False(sync.IsCompleted);
+        if (sameBytes)
+        {
+            // A second stored value can be byte-identical to the first.
+            Assert.Equal(1, inode.WriteFromHost(env.Task, file, "b"u8, page));
+        }
+        else
+        {
+            // The guest CPU has not handed its dirty bits back yet.
+            System.Runtime.InteropServices.Marshal.WriteByte(inode.Mapping!.PeekPage(1), (byte)'c');
+            if (unmap)
+            {
+                // Writeback-only from munmap can race the queued, older write.
+                Assert.Equal(0, inode.WritePages(file, new WritePagesRequest(1, 1, PageWritebackMode.WritebackOnly)));
+                Assert.False(inode.Mapping.IsDirty(1));
+            }
+        }
+        gate.SetResult(1);
+        Assert.Equal(0, await sync);
+        Assert.Equal(new long[] { page, page }, _store.WriteOffsets);
+        Assert.True(inode.Mapping!.IsDirty(0));
+        Assert.False(inode.Mapping.IsDirty(1));
+        Assert.Equal(sameBytes ? (byte)'b' : (byte)'c', sb.Repository.ReadLiveInodeData((long)inode.Ino)![page]);
+    }
+
+    [Fact]
     public async Task DelayedWriteFailureLeavesDirtyDataAndUnpublishedSizeForRetry()
     {
         using var env = new SyscallTestEnv();
@@ -186,12 +265,21 @@ public sealed class SilkAsyncMutationTests : IDisposable
             if (NextWrite is { } gate)
             {
                 NextWrite = null;
-                return new ValueTask<int>(gate.Task);
+                return WriteAfter(gate.Task, ino, offset, source);
             }
             using var handle = Open(ino, FileMode.Open, FileAccess.Write);
             var count = Math.Min(MaxWrite, source.Length);
             handle.Write(source.Span[..count], offset);
             return ValueTask.FromResult(count);
+        }
+
+        private async ValueTask<int> WriteAfter(Task<int> gate, long ino, long offset, ReadOnlyMemory<byte> source)
+        {
+            var n = await gate;
+            if (n <= 0) return n;
+            using var handle = Open(ino, FileMode.Open, FileAccess.Write);
+            handle.Write(source.Span[..n], offset);
+            return n;
         }
 
         public ValueTask<int> TruncateAsync(FiberTask task, long ino, long length)

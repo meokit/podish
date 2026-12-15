@@ -171,6 +171,15 @@ public sealed partial class SilkInode
     internal ValueTask<int> SyncPayloadAsync(FiberTask task, LinuxFile file) =>
         FlushAsync(task, file, true);
 
+    internal async ValueTask<int> SyncMappedRangeAsync(FiberTask task, LinuxFile? file, long first, long last)
+    {
+        if (first < 0 || last < first) return -(int)Errno.EINVAL;
+        using var lease = await BeginEdit(task, new Edit(this, task.CommonKernel));
+        if (lease == null) return -(int)Errno.ERESTARTSYS;
+        return await RunFlushCore(file, null, NativeSilkSync.Facts.Range | NativeSilkSync.Facts.Force,
+            false, task, first, last);
+    }
+
     internal async ValueTask<int> ClosePayloadAsync(FiberTask task, LinuxFile file)
     {
         file.PayloadCloseHandled = true;
@@ -191,22 +200,52 @@ public sealed partial class SilkInode
         return force || _inlineData != null ? 0 : await AsyncStore!.CloseAsync(task, (long)Ino);
     }
 
-    private static unsafe bool SnapshotPage(AddressSpace mapping, uint index, Span<byte> data, bool compare)
+    // Only the slot identity, dirty generation and owned bytes cross the
+    // worker wait. Never hold a pin or a borrowed page pointer while parked.
+    private readonly record struct PageSnapshot(HostPageRef Backing, ulong Version);
+
+    private unsafe bool TrySnapshotPage(AddressSpace mapping, uint index, Span<byte> data, out PageSnapshot snapshot)
     {
-        var pointer = mapping.PeekPage(index);
-        if (pointer == IntPtr.Zero) return false;
-        var page = new ReadOnlySpan<byte>((void*)pointer, data.Length);
-        if (compare) return page.SequenceEqual(data);
-        page.CopyTo(data);
-        return true;
+        snapshot = default;
+        if (mapping.PeekVmPage(index) is not { } page || !page.HostPage.TryPin()) return false;
+        try
+        {
+            if (!page.Dirty) return false;
+            snapshot = new PageSnapshot(page.HostPage, _sync.Version(index));
+            new ReadOnlySpan<byte>((void*)page.Ptr, data.Length).CopyTo(data);
+            return true;
+        }
+        finally { page.HostPage.Unpin(); }
     }
 
-    private async ValueTask<int> WriteDirtyAsync(FiberTask task, LinuxFile? file)
+    private unsafe void FinishPageWrite(AddressSpace mapping, uint index, PageSnapshot snapshot, ReadOnlySpan<byte> data)
+    {
+        if (!ReferenceEquals(Mapping, mapping) || mapping.PeekVmPage(index) is not { } page ||
+            !snapshot.Backing.SameSlot(page.HostPage) || !page.HostPage.TryPin()) return;
+        try
+        {
+            // CPU stores may not have reached SetPageDirty yet. A synchronous
+            // unmap can also have flushed a later version during this write.
+            if (!new ReadOnlySpan<byte>((void*)page.Ptr, data.Length).SequenceEqual(data))
+            {
+                if (!page.Dirty) SetPageDirty(index);
+                page.Dirty = true;
+                return;
+            }
+            if (!page.Dirty || !_sync.TryComplete(index, snapshot.Version)) return;
+            page.Dirty = false;
+            if (_sync.Version(index) != 0) page.Dirty = true;
+        }
+        finally { page.HostPage.Unpin(); }
+    }
+
+    private async ValueTask<int> WriteDirtyAsync(FiberTask task, List<uint>? selected, long firstPage, long lastPage)
     {
         const int pageSize = LinuxConstants.PageSize;
         const int maxPages = 16;
         if (Mapping is not { } mapping) return 0;
-        var dirty = mapping.GetDirtyPageIndicesInRangeOrdered(0, long.MaxValue);
+        var dirty = selected ?? mapping.GetDirtyPageIndicesInRangeOrdered(firstPage, lastPage);
+        var snapshots = new PageSnapshot[Math.Min(maxPages, dirty.Count)];
         var bytes = new byte[Math.Min(maxPages, dirty.Count) * pageSize];
         for (var i = 0; i < dirty.Count;)
         {
@@ -218,7 +257,7 @@ public sealed partial class SilkInode
             {
                 var index = dirty[i + count];
                 var n = (int)Math.Min(pageSize, (long)Size - start - length);
-                if (n <= 0 || !mapping.IsDirty(index) || !SnapshotPage(mapping, index, bytes.AsSpan(length, n), false))
+                if (n <= 0 || !TrySnapshotPage(mapping, index, bytes.AsSpan(length, n), out snapshots[count]))
                     break;
                 count++;
                 length += n;
@@ -236,9 +275,7 @@ public sealed partial class SilkInode
             {
                 var index = dirty[i + j];
                 var n = Math.Min(pageSize, length - j * pageSize);
-                if (ReferenceEquals(Mapping, mapping) && mapping.IsDirty(index) &&
-                    SnapshotPage(mapping, index, bytes.AsSpan(j * pageSize, n), true))
-                    CompleteCachedPageSync(file, mapping, index, null);
+                FinishPageWrite(mapping, index, snapshots[j], bytes.AsSpan(j * pageSize, n));
             }
             i += count;
         }

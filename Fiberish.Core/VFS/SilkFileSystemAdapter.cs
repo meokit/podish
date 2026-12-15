@@ -1659,7 +1659,7 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
         RunFlushCore(file, session, request, shutdown, null).GetAwaiter().GetResult();
 
     private async ValueTask<int> RunFlushCore(LinuxFile? file, SilkMetadataSession? session,
-        NativeSilkSync.Facts request, bool shutdown, FiberTask? task)
+        NativeSilkSync.Facts request, bool shutdown, FiberTask? task, long first = 0, long last = long.MaxValue)
     {
         var step = NativeSilkSync.Step.Done;
         // Bound a racing writer to one extra pass per queued flush.
@@ -1668,6 +1668,7 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
         var result = 0;
         while (true)
         {
+            List<uint>? selected = null;
             if (result == 0 && Type == InodeType.File &&
                 step is NativeSilkSync.Step.Done or NativeSilkSync.Step.Pages or NativeSilkSync.Step.Payload)
             {
@@ -1677,12 +1678,20 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
                 if (Mapping is { } mapping)
                 {
                     mapping.GetPageStats(out _, out var dirty);
-                    if (dirty != 0) facts |= NativeSilkSync.Facts.MappingDirty;
+                    if (dirty != 0)
+                    {
+                        facts |= NativeSilkSync.Facts.MappingDirty;
+                        if ((request & NativeSilkSync.Facts.Range) != 0)
+                        {
+                            selected = mapping.GetDirtyPageIndicesInRangeOrdered(first, last);
+                            if (selected.Count != 0) facts |= NativeSilkSync.Facts.RangeDirty;
+                        }
+                    }
                 }
             }
 
             var previous = step;
-            step = _sync.Next(facts, step, result);
+            step = _sync.Next(facts, step, result, first, last);
             if (step == NativeSilkSync.Step.Pages && previous != NativeSilkSync.Step.Done)
                 request &= ~NativeSilkSync.Facts.RetryDirty;
             if ((int)step <= 0) return (int)step;
@@ -1693,8 +1702,8 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
                 {
                     case NativeSilkSync.Step.Pages:
                         result = task != null && UsesAsyncPayload && _inlineData == null
-                            ? await WriteDirtyAsync(task, file)
-                            : WritePages(file, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.WritebackOnly));
+                            ? await WriteDirtyAsync(task, selected, first, last)
+                            : WritePages(file, new WritePagesRequest(first, last, PageWritebackMode.WritebackOnly));
                         break;
                     case NativeSilkSync.Step.Windows:
                         if (!FlushMappedWindowsToBacking()) result = -(int)Errno.EIO;
@@ -1726,7 +1735,7 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
             }
             catch (Exception ex)
             {
-                _sync.Next(facts, step, -(int)Errno.EIO);
+                _sync.Next(facts, step, -(int)Errno.EIO, first, last);
                 if (ex is IOException or UnauthorizedAccessException ||
                     ex is InvalidOperationException && step == NativeSilkSync.Step.Metadata)
                     return -(int)Errno.EIO;
