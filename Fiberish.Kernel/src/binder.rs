@@ -1,0 +1,56 @@
+//! Binder device object graph (B36a, first slice).
+//!
+//! Per-device connection, context-manager and member-thread state behind one
+//! short device mutex, shared by Native and Browser. No managed objects, raw
+//! pointers, scheduler callbacks or locks into other kernel subsystems.
+//!
+//! Source contract (`Fiberish.Core/VFS/BinderDeviceInode.cs`):
+//! - `BindTaskContext` creates one `Connection` per non-path-only open; copied
+//!   descriptions share it, and `TryGetConnection` requires the same live
+//!   `Process` object, so fork children cannot use it.
+//! - `RegisterManager` checks no existing `_contextNode` (`EBUSY`), then sticky
+//!   `_managerUid` (`EPERM`), then stores UID and context node. `Release` clears
+//!   `_contextNode` only for the owning connection and retains `_managerUid`, so
+//!   a restarted manager must keep the same UID. `RegisterManagerExt` parses a
+//!   `flat_binder_object` and rejects unknown flags or nonzero pointer/cookie
+//!   with `EOPNOTSUPP` before `EBUSY`/`EPERM`.
+//! - `Connection.GetThread` keys threads by TID and subscribes `task.Retiring`;
+//!   `DropThread` / the `BINDER_THREAD_EXIT` ioctl removes a membership.
+//!   `Release` closes the connection, clears its manager and member threads.
+//! - Device metadata: `Rdev = Ino = 0x0a00 + minor`, mode `0666`.
+//!
+//! Equivalent Rust model:
+//! - Process/thread identities are caller-supplied `tgid`/`tid` plus nonzero
+//!   lifetime epochs. `ThreadIdentity` carries its owner process; operations
+//!   check it against the connection owner, so PID/TID reuse cannot alias.
+//! - Connection and manager handles carry a device-unique never-reused
+//!   generation; exhaustion returns `EOVERFLOW`. Each thread membership also
+//!   gets a checked never-reused membership generation. `BINDER_THREAD_EXIT`
+//!   removes a live task's membership while the Linux task still exists, and a
+//!   later `GetThread` recreates it on the same `(connection, tid, epoch)`. The
+//!   old `ThreadHandle` must stay stale, so handle resolution requires the
+//!   exact membership generation.
+//! - `exit_thread(connection, ThreadIdentity)` is only the synchronous
+//!   `BINDER_THREAD_EXIT` path from the current task. Asynchronous late
+//!   retirement must use `retire_thread(ThreadHandle)`, which removes only the
+//!   exact membership and rejects stale handles, so a delayed retirement cannot
+//!   delete a recreated membership for the same task identity.
+//! - Connection lookup failure (closed/stale/foreign handle or changed owner
+//!   process) returns `EPERM`, matching `TryGetConnection`. The managed fd table
+//!   would reject an invalid fd with `EBADF` before the inode; this API starts
+//!   at the device boundary. Binding a second live epoch for an occupied TID
+//!   returns `EBUSY`; manager UID is `u32` rather than managed `int` EUID.
+//!
+//! Remaining B36a object graph (not in this slice): nodes, handles, strong/weak
+//! references, death cookies/notifications and their generations. Later stages:
+//! transactions/queues/priority (B36b), arena/FD (B36c), managed switch and
+//! checkpoint restore/rollback (B36d), plus ioctl ABI/ISA gating and production
+//! syscall entry points.
+
+mod device;
+
+pub use device::{
+    BinderDevice, BinderError, BinderResult, ConnectionHandle, ConnectionInfo, ContextManagerInfo,
+    DeviceId, DeviceMetadata, ManagerExt, ManagerId, ProcessIdentity, ThreadHandle, ThreadIdentity,
+    ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+};
