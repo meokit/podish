@@ -404,6 +404,12 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 
 可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib exit::dispatch::service::page` 复测。生产文件系统仍使用 B33h 所述的托管入口。
 
+### B33k 用真实文件验证页读和线程复用
+
+[原生验收](../Fiberish.Kernel/src/exit/dispatch/page_acceptance.rs)从临时文件读取已知内容，在回包后覆盖宿主缓冲区，再核对任务领取的字节。扣住首份回复期间，同一线程能运行另一个任务并先交付它的结果。复用同一 TGID、TID 和引擎后，旧回复在新请求等待期间和新结果发布后都应被拒绝。
+
+其余用例检查 16 个页读请求占满字节额度后的递补顺序，以及地址空间暂停和提前回包时的唤醒时机。可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib exit::dispatch::page_acceptance` 复测。
+
 ### B33l 在 Browser pthread 上验证页读交付
 
 [Browser 页读探针](../tests/browser/smp/page_probe.rs)用两个真实 pthread 运行受控会话。宿主启动 A 的请求并暂缓回复。原线程接着运行 B，宿主在 B 返回前交付 4 字节并覆盖源缓冲区，确认另一条线程此时还不能运行 B。原回调结束后，B 迁移到另一条线程，先用过小的缓冲区尝试领取，再重试并核对内容、未写入的尾部和重复领取行为。B 退出后，A 才收到完整的 4096 字节。

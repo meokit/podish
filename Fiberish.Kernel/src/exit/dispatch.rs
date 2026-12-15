@@ -1138,6 +1138,8 @@ mod mm_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod credit_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod page_acceptance;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod service_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod service_races;
