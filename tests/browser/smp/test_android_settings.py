@@ -45,6 +45,36 @@ class FrameStatsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cpu_breakdown(root, run, symbols, [])
 
+    def test_native_browser_round_categories_are_distinct(self):
+        run = dict(profileNavigationStart=1, profileStartedByMs=5,
+                   profile=dict(drags=[dict(start=5, end=105)]))
+        raw = dict(startTime=1005000, endTime=1105000, samples=[1, 2, 3],
+                   timeDeltas=[10000, 10000, 10000],
+                   nodes=[
+                       dict(id=1, callFrame=dict(functionName='wasm-function[1]',
+                                                 url='dotnet.native.test.wasm.br')),
+                       dict(id=2, callFrame=dict(functionName='wasm-function[2]',
+                                                 url='dotnet.native.test.wasm.br')),
+                       dict(id=3, callFrame=dict(functionName='wasm-function[3]',
+                                                 url='dotnet.native.test.wasm.br')),
+                   ])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            symbols = root / 'native.symbols'
+            symbols.write_text(
+                '1:AArch64_RunBrowserRound\n'
+                '2:AArch64_BeginBrowserRound\n'
+                '3:AArch64_AdvanceBrowserRound\n'
+            )
+            (root / 'scroll.cpuprofile').write_text(json.dumps(raw))
+            report = cpu_breakdown(root, run, symbols, [])['owner']
+            self.assertEqual(report['sampledMs'], 30)
+            self.assertEqual(report['activePercent'], {
+                'AArch64_RunBrowserRound': 33.33,
+                'AArch64_BeginBrowserRound': 33.33,
+                'AArch64_AdvanceBrowserRound': 33.33,
+            })
+
     def test_dequeue_gap_has_distinct_inclusive_and_leaf_samples(self):
         run = dict(profileNavigationStart=1, profileStartedByMs=5,
                    profile=dict(drags=[dict(start=5, end=90)]))

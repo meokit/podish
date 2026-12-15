@@ -232,8 +232,10 @@ def cpu_breakdown(path, result, symbols, rows, r2r_symbols=None):
                     category = 'CoreCLR R2R managed'
             if suffix == '-gpu' and '.wasm' in frame['url']:
                 category = 'ANGLE Wasm'
-            if name.startswith('AArch64_RunBrowserRound'):
-                category = 'AArch64_RunBrowserRound'
+            for prefix in ('AArch64_RunBrowserRound', 'AArch64_BeginBrowserRound', 'AArch64_AdvanceBrowserRound'):
+                if name.startswith(prefix):
+                    category = prefix
+                    break
             node_map[n['id']] = category, name
         t = previous = start
         for idx, delta in zip(raw['samples'], raw['timeDeltas']):
