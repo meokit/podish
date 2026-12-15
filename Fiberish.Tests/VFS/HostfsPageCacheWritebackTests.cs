@@ -13,6 +13,172 @@ namespace Fiberish.Tests.VFS;
 public class HostfsPageCacheWritebackTests
 {
 #if FIBER_NATIVE_KERNEL
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Method,
+        Name = "BindOwnerThreadIfNeeded")]
+    private static extern void BindOwnerThreadIfNeeded(KernelScheduler scheduler);
+
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Method,
+        Name = "DrainEvents")]
+    private static extern bool DrainEvents(KernelScheduler scheduler);
+
+    [Theory]
+    [InlineData("reuse")]
+    [InlineData("resize")]
+    [InlineData("unmap")]
+    public async Task ColdMappingReadRevalidatesAndPublishesOriginalHostWindow(string change)
+    {
+        if (OperatingSystem.IsWindows() || !HostMemoryMapGeometry.CreateCurrent().SupportsMappedFileBackend) return;
+        var root = Directory.CreateTempSubdirectory("hostfs-cold-map-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "original");
+            File.WriteAllText(path, "old");
+            using var observer = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            using var env = new Fiberish.Tests.Syscalls.SyscallTestEnv();
+            var sb = new HostSuperBlock(new FileSystemType { Name = "hostfs" }, root.FullName,
+                HostfsMountOptions.Parse("rw"), memoryContext: env.Sb.MemoryContext);
+            sb.Root = sb.GetDentry(root.FullName, FsName.Empty, null)!;
+            var file = new LinuxFile(sb.Root.Inode!.Lookup("original")!, FileFlags.O_RDWR, null);
+            var inode = Assert.IsType<HostInode>(file.OpenedInode);
+            var fd = (uint)env.Sm.AllocFD(file);
+            const uint address = 0x54000000;
+            const NativeFaultAccess access = NativeFaultAccess.Read;
+            Assert.Equal(address, (uint)env.Invoke("SysMmap2", address, LinuxConstants.PageSize,
+                (uint)Protection.Read, (uint)(MapFlags.Shared | MapFlags.Fixed), fd));
+            Assert.Equal(0, env.Invoke("SysClose", fd));
+            BindOwnerThreadIfNeeded(env.Scheduler);
+            Assert.True(env.Mem.TryGetFilePageRead(address, access, out var request));
+            Assert.Equal(3, request.Length);
+            Assert.Equal(-(int)Errno.EAGAIN,
+                await env.Mem.PrepareFilePageAsync(env.Task, address, access, noWait: true));
+            var data = new byte[request.Length];
+            var pending = env.Mem.ReadFilePageDataAsync(env.Task, address, access, request, data);
+            Assert.False(pending.IsCompleted);
+            Assert.False(inode.HasResidentMappingPage(0));
+            if (change == "unmap")
+                env.Mem.Munmap(address, LinuxConstants.PageSize, env.Engine);
+            else if (change == "resize")
+            {
+                Assert.Equal(0, inode.Truncate(0));
+                Assert.Equal(0, inode.Truncate(3));
+            }
+            else
+            {
+                File.Delete(path);
+                File.WriteAllText(path, "replacement");
+            }
+
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                DrainEvents(env.Scheduler);
+                return pending.IsCompleted;
+            }, TimeSpan.FromSeconds(5)));
+            var count = await pending;
+            var decision = env.Mem.FinishFileRead(env.Task, address, access, request, VMAManager.ReadPurpose.Prepare,
+                count, data);
+            Assert.Equal(change == "resize" ? VMAManager.ReadDecision.Retry : VMAManager.ReadDecision.Done, decision);
+            if (change == "reuse")
+            {
+                Assert.Equal("old"u8.ToArray(), data);
+                Assert.True(inode.TryGetMappingPageRecord(0, out var record));
+                Assert.Equal(FilePageBackingKind.HostMappedWindow, record.BackingKind);
+                Assert.True(env.Mem.HandleFault(address, false, env.Engine));
+                RandomAccess.Write(observer, "abc"u8, 0);
+                Assert.True(env.Engine.CopyFromUser(address, data));
+                Assert.Equal("abc"u8.ToArray(), data);
+                Assert.Equal("replacement", File.ReadAllText(path));
+            }
+            else Assert.False(inode.HasResidentMappingPage(0));
+            if (change != "unmap") env.Mem.Munmap(address, LinuxConstants.PageSize, env.Engine);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MsyncWaitsOnOriginalHostHandleWithoutLosingLaterStores(bool unmap)
+    {
+        if (OperatingSystem.IsWindows() || !HostMemoryMapGeometry.CreateCurrent().SupportsMappedFileBackend) return;
+        var root = Directory.CreateTempSubdirectory("hostfs-msync-");
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        try
+        {
+            var path = Path.Combine(root.FullName, "original");
+            File.WriteAllBytes(path, new byte[2 * LinuxConstants.PageSize]);
+            using var env = new Fiberish.Tests.Syscalls.SyscallTestEnv();
+            var sb = new HostSuperBlock(new FileSystemType { Name = "hostfs" }, root.FullName,
+                HostfsMountOptions.Parse("rw"), memoryContext: env.Sb.MemoryContext);
+            sb.Root = sb.GetDentry(root.FullName, FsName.Empty, null)!;
+            var file = new LinuxFile(sb.Root.Inode!.Lookup("original")!, FileFlags.O_RDWR, null);
+            var inode = Assert.IsType<HostInode>(file.OpenedInode);
+            var fd = (uint)env.Sm.AllocFD(file);
+            const uint address = 0x55000000;
+            const uint length = 2 * LinuxConstants.PageSize;
+            Assert.Equal(address, (uint)env.Invoke("SysMmap2", address, length,
+                (uint)(Protection.Read | Protection.Write), (uint)(MapFlags.Shared | MapFlags.Fixed), fd));
+            Assert.Equal(0, env.Invoke("SysClose", fd));
+            BindOwnerThreadIfNeeded(env.Scheduler);
+            foreach (uint page in new[] { address, address + LinuxConstants.PageSize })
+            {
+                Assert.True(env.Mem.HandleFault(page, true, env.Engine));
+                Assert.True(env.Engine.CopyToUser(page, "A"u8));
+            }
+            env.Mem.CaptureDirtySharedPages(env.Engine);
+            Assert.True(inode.Mapping!.IsDirty(0));
+            Assert.True(inode.Mapping.IsDirty(1));
+            HostInode.FlushToDiskOverrideForTests = handle =>
+            {
+                if (!HostInodeIdentityResolver.TryResolveOpenHandle(handle, out var id) || id != inode.Identity)
+                    return 0;
+                started.Set();
+                if (Environment.CurrentManagedThreadId == env.Scheduler.OwnerThreadId ||
+                    !release.Wait(TimeSpan.FromSeconds(8))) return -(int)Errno.EIO;
+                Span<byte> data = stackalloc byte[1];
+                if (RandomAccess.Read(handle, data, 0) != 1 || data[0] != (byte)'B') return -(int)Errno.EIO;
+                RandomAccess.FlushToDisk(handle);
+                return 0;
+            };
+            const uint msSync = 4;
+            var pending = ProcessAddressSpaceSync.SyncSharedRangeAsync(env.Mem, env.Engine,
+                address, address + LinuxConstants.PageSize, msSync);
+            Assert.False(pending.IsCompleted);
+            Assert.True(started.Wait(TimeSpan.FromSeconds(3)));
+            Assert.False(inode.Mapping.IsDirty(0));
+            Assert.True(inode.Mapping.IsDirty(1));
+            Assert.True(env.Engine.CopyToUser(address, "B"u8));
+            env.Mem.CaptureDirtySharedPages(env.Engine);
+            Assert.True(inode.Mapping.IsDirty(0));
+            if (unmap)
+            {
+                env.Mem.Munmap(address, length, env.Engine);
+                File.Delete(path);
+                File.WriteAllText(path, "replacement");
+            }
+            release.Set();
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                DrainEvents(env.Scheduler);
+                return pending.IsCompleted;
+            }, TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, await pending);
+            if (unmap) Assert.Equal("replacement", File.ReadAllText(path));
+            else
+            {
+                Assert.True(inode.Mapping.IsDirty(0));
+                Assert.True(inode.Mapping.IsDirty(1));
+                env.Mem.Munmap(address, length, env.Engine);
+            }
+        }
+        finally
+        {
+            release.Set();
+            HostInode.FlushToDiskOverrideForTests = null;
+            root.Delete(true);
+        }
+    }
+
     [Fact]
     public void UnlinkedFileMappingUsesRetainedOpenDescription()
     {

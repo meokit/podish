@@ -1959,6 +1959,13 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
     {
         if (HostInodeIdentityResolver.TryReadUnixStat(HostPath, out var statData))
         {
+            // An unlinked mapping still owns its original descriptor. A
+            // replacement at this path must not redefine the mapping's EOF.
+            if (Identity.Scheme == "unix" && Identity != HostInodeKey.Unix(statData.Device, statData.Inode))
+            {
+                hostLength = 0;
+                return false;
+            }
             hostLength = statData.SizeBytes <= 0 ? 0 : (ulong)statData.SizeBytes;
             return true;
         }
