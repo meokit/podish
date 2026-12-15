@@ -262,8 +262,9 @@ current slice never places a second token on the queue. The owner lends
 a reusable buffer to Rust for ordering and CPU assignment. Mixed and i386
 cohorts remove selected positions in one pass, preserving skipped entries.
 Checkpoint restore discards provisional slots and rebuilds the saved order.
-Native also supports the separate worker leases described below. Browser
-still dispatches from the owner and joins all lanes at the end of the round.
+The owner grants a bounded set of runnable tasks. On Browser, Rust can
+assign a fresh job to a free lane while its peers are still running.
+Managed queue reconciliation waits for the outstanding jobs to drain.
 
 ## Direct vCPU entry
 
@@ -509,9 +510,17 @@ pool runs on a dedicated thread. Single-vCPU execution stays inline. The [Native
 and [Browser adapter](../Fiberish.Kernel/src/resident/browser.rs) drive the
 [CPU slice ABI](../libfibercpu/src/cpu_slice.h) outside the pool lock.
 Native retains event callbacks for supported faults and interrupts.
-Browser defers managed services to the owner. The owner joins the cohort
-before reconciling results, releasing grants or reusing request storage.
-This also bounds the lifetime of the Browser stack buffers.
+Browser defers managed services to the owner. Each Browser job has a
+pool, lane and submission generation. Rust consumes a completed ticket
+before resubmitting that lane. It records cumulative work and elapsed time
+per target, including multiple jobs on one lane. A service, fault, wait,
+page promotion or urgent stop can end admission early. The synchronous
+call drains outstanding jobs before returning, so no worker retains the
+owner's stack buffers when C# reconciles results and releases grants.
+
+The [Browser bridge](../libfibercpu/src/browser_smp.cpp) checks ABI version
+2, the 264-byte slice stride and the 216-byte kernel record before launching
+any pthread. The CPU slice entry itself still uses version 1.
 
 ## Asynchronous syscall completion
 
@@ -527,7 +536,11 @@ source, exception and other managed roots while the operation is live.
 
 The [owner](../Fiberish.Core/Core/KernelScheduler.ReadyLeases.cs) lends
 the next contiguous prefix of the already ordered queue, up to one cohort.
-Each worker may take one extra full quantum after its primary. Candidates
+The [Browser coordinator](../Fiberish.Kernel/src/resident/browser.rs)
+can dispatch multiple eligible tasks to a free lane. If no eligible
+candidate is available, a clean budget exit can continue the same target
+up to four times within the admission window. The window controls new
+submissions and does not interrupt an already running job. Candidates
 must be runnable AArch64 threads at the same effective rank, in the same
 process and shared MM, with no pending asynchronous work, custom handlers,
 tracing, filtering or signal delivery. A near timer, queued ingress,
@@ -547,8 +560,9 @@ Use `FIBERISH_TRACE_READY_LEASES=1` on Native or `smpProfile=1` on Browser.
 The [switch guest](../tests/browser/smp/lease_switch.py) checks the guest
 CPU masks, thread IDs and checksums. For SMP it requires a peer lane to
 report nonzero charged work for two distinct workers in one submission.
-The trace samples at most two switches per physical lane. The summary
-counts include unsampled switches.
+The trace samples at most two switches per physical lane. Browser reports
+only the first switch on a lane in a given submission. Use the ready lease
+claim count to include tasks omitted from the trace.
 
 ## Local dispatch of parked tasks
 

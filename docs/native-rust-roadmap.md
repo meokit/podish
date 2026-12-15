@@ -72,7 +72,7 @@ thread. Measure host CPU cost separately from guest work.
 | 25 (async ioctl and SMP pool landed) | The host service owns queued async driver calls and each SMP lane has a dedicated thread | A guest exits while an ioctl remains pending. Tests exercise cancellation, saturation, partial startup, full four-worker capacity and teardown. Measure host CPU cost separately |
 | 26 (shared timer and signal state landed) | Native and Browser share the Rust timer wheel, timerfd state, signal queues, restart policy and exit epochs. The owner builds guest frames and wakes tasks. | [Lifecycle tests](../Fiberish.Tests/Core/SignalLifecycleTests.cs) cover stale signals after ID reuse. [Guest clock tests](../Fiberish.Tests/Syscalls/WaitSyscallTests.cs) check absolute deadlines immediately after wakeup. The [safe points guest](../tests/browser/smp/safe_points.py) checks timerfd order and counts. |
 | 27 (in review) | Protect concurrent MM changes with page pins, deferred reclamation and cross-vCPU translation invalidation | Race faults and native execution with unmap, fork, protection, JIT invalidation and page reuse |
-| 28 (completion queue and SMP checkpoint coverage landed) | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing and urgent stop. Repeat the [live checkpoint test](../tests/snapshots/test_browser_smp_live_checkpoint.py) at 2 and 4 vCPUs after integrating the dispatch changes. |
+| 28 (Browser redispatch landed, Native integration in progress) | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing and urgent stop. Repeat the [live checkpoint test](../tests/snapshots/test_browser_smp_live_checkpoint.py) at 2 and 4 vCPUs after integrating the dispatch changes. |
 
 Track task switches per owner visit, time spent waiting for peers and host
 service latency separately. Compare performance only against a separate
@@ -143,8 +143,14 @@ guest ioctl and hold its reply until a second guest exits.
 identifies the pool, lane and submission generation. The next submission
 requires consumption of the previous completion. A quiescence request
 closes admission while the owner drains outstanding tickets. Pool tests
-exercise retirement and resubmission with a held sibling. Production
-acceptance also requires observing this sequence through the CPU adapters.
+exercise retirement and resubmission with a held sibling. The [Browser
+probe](../tests/browser/smp/probe.cpp) drives the Rust adapter with
+controlled CPU callbacks. It checks all 20 ordered pairs at 2–4 vCPUs.
+The second callback observes the first job's published work before
+releasing the held peer. A separate case activates only lane 1 in a
+three-lane pool and checks that the two idle slots remain untouched.
+The production call still drains outstanding jobs at the end of each
+owner submission.
 
 **Execution boundary.** Implement one versioned slice request and result
 contract with target-specific CPU entry points. Include task identity,
