@@ -63,8 +63,8 @@ during the pool migration. Separate host work from guest execution in batch
 | Batch | Deliverable | Evidence required |
 | --- | --- | --- |
 | 22 (landed) | Share Rust task and wait state, run queue membership, priority inheritance, aging and CPU placement across Browser and Native | Reject duplicate admission and stale generations. Exercise TID reuse, priority, affinity, repeated waits, exit and checkpoint queue order on both targets |
-| 23a | Prove Rust thread creation, wake, JS message delivery and shutdown on the shipping toolchains | Exercise startup failure, repeated pool creation, JIT traffic and stop during a pending JS callback in Chrome and the equivalent lifecycle on Native |
-| 23b | Extract one Rust worker state machine, completion protocol and pool lifetime | Race submit, wake, cancel, stop and restart. Join every started thread before releasing any borrowed state |
+| 23a (qualified) | Test Rust thread creation, wake, JS message delivery and shutdown on the shipping toolchains | Chrome receives peer modules through a resumable pthread entry. Explicit lane cleanup survives repeated startup, partial failure, timeout and stop during pending JS traffic |
+| 23b (landed) | Extract one Rust worker state machine, completion protocol and pool lifetime | Tests cover inline and hosted lanes, cancellation, failed siblings, stale resumes, partial startup and joining all started peers |
 | 23c | Replace per-slice managed execution callbacks with a Rust-to-CPU interface | Cover AArch64 on both platforms and Native i386 and mixed cohorts. Verify PC, service results, faults and urgent stops |
 | 23d | Move thread creation, dispatch and teardown into the shared Rust pool on both platforms | Delete the replaced C# thread and C++ pool owners. Preserve worker-local JIT state, cross-worker module reuse and existing single-core behavior |
 | 23e | Share ready leases and bounded per-CPU dispatch for additional eligible AArch64 tasks | No simultaneous owners or stale claims. Show task switches without an intervening owner dispatch, fair service and prompt urgent stops |
@@ -95,17 +95,24 @@ boundary small enough to run the same scheduling code on both targets.
 | C++ engine and JS | Execute a bounded slice, poll interrupts, manage MMU and JIT resources, and deliver browser module messages. Expose lane operations from [browser_smp.cpp](../libfibercpu/src/browser_smp.cpp) without a second scheduler |
 | C# host | Start and stop the session, root managed objects, prepare grants and handle structured requests. Keep driver and checkpoint coordination here while batches 24–28 move the remaining decisions |
 
-**Thread entry and browser progress.** Start batch 23a with a small probe
-linked into the actual shared-memory publish. Test Rust `std::thread::Builder`
-on both targets. A Browser entry must also support the existing
-`PumpModules` handoff to the JS event loop. A returned Rust thread closure
-cannot represent a live lane with an outstanding resume callback. Prove
-that messages progress while the thread is alive, or select a thin Rust
-pthread adapter with an explicit resume entry at build time. Ship one
-adapter per platform. Never unwind through the ABI or retain a Rust stack
-borrow across a JS yield. Bind resume callbacks to an owned pool generation
-and lane, cancel or drain them before join, and reject stale callbacks.
-Exercise both message arrival and timeout. Preserve peer JIT reuse.
+**Thread entry and browser progress.** The [Chrome thread probe](../tests/browser/smp/thread_probe.rs)
+links into the standalone shared CoreCLR SMP test. The prewarmed pthreads
+supported Rust thread creation, parking and joining. A parked standard
+thread received its queued WebAssembly module only after returning to JS.
+The resumable pthread entry received three modules on the same lane and
+handled timeout and stop. Use Rust `std::thread::Builder` on Native and
+a Rust-controlled Emscripten pthread entry on Browser. Explicitly release
+lane resources on their owning thread before it exits. The pinned Wasm
+toolchain did not run Rust TLS destructors automatically in this test.
+Never unwind through the ABI or retain a Rust stack borrow across a JS
+yield. Bind resume callbacks to an owned pool generation and lane,
+cancel or drain them before join, and reject stale callbacks.
+
+Run the probe with `python3 -B tests/browser/smp/run.py --root "$HOME/.podish/toolchain/browser-shared" --repeat 2`.
+The [worker progress guest](../tests/browser/smp/worker_progress.py)
+also checks 288 registered futex wakes, affinity, signal restart and task
+retirement on both hosts. It passes with owner dispatch and therefore
+cannot establish independent scheduling by itself.
 
 **Pool size.** For 23a–23e, run the same Rust dispatch step on the owner
 for lane zero and start N−1 peers. Keep [prewarming](../Podish.Browser/native/smp-worker.js)

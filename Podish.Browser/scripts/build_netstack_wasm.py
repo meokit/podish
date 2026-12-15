@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--qualification", action="store_true",
                         help="build the qualification-only tailnet DNS/data-plane feature")
     parser.add_argument("--browser-tailnet", action="store_true", help="strict live DERP relay only")
+    parser.add_argument("--smp-probe", action="store_true",
+                        help="include qualification-only Browser Rust thread lifecycle probes")
     args = parser.parse_args()
     toolchain = args.toolchain
     install = (f"rustup toolchain install {RUST_VERSION} --profile minimal "
@@ -68,14 +70,20 @@ def main():
             EM_CACHE=str(args.cache.resolve()),
             PATH=os.pathsep.join((str(em), os.environ.get("PATH", ""))),
         )
+        features = []
+        if args.qualification:
+            features.append("qualification")
+        elif args.browser_tailnet:
+            features.append("browser-tailnet")
+        if args.smp_probe:
+            features.append("browser-smp-probe")
         print(f"Building shared WASM Fiberish.Netstack with {version}", flush=True)
         subprocess.run(
             ["rustup", "run", toolchain, "cargo", "rustc",
              "-Z", "build-std=std,panic_unwind", "--manifest-path",
              str(args.manifest.resolve()), "--release", "--locked",
              "--target", TARGET, "--lib", "--crate-type", "staticlib",
-             *(["--features", "qualification"] if args.qualification else
-               ["--features", "browser-tailnet"] if args.browser_tailnet else [])],
+             *(["--features", ",".join(features)] if features else [])],
             env=env, check=True)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Netstack WASM build failed: {error}\n"

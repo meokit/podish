@@ -10,6 +10,168 @@
 #include <semaphore>
 #include <thread>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+
+// clang-format off
+using ProbeResumeCallback = void (*)(unsigned);
+extern "C" void fiber_smp_probe_resume(unsigned handle);
+extern "C" void SmpProbeResumeThunk(unsigned handle) { fiber_smp_probe_resume(handle); }
+
+EM_JS(void, ProbeInstallBlockListenerJs, (unsigned token, unsigned* words), {
+    var key = words >>> 2;
+    var listener = function(e) {
+        var data = e.data;
+        if (!data || data.fiberProbeBlockToken !== token) return;
+        e.stopImmediatePropagation();
+        if (data.fiberProbeRetire) {
+            Atomics.store(HEAPU32, key + 4, 1);
+        } else {
+            var result = 0;
+            if (data.fiberProbeModule instanceof WebAssembly.Module) {
+                try { result = new WebAssembly.Instance(data.fiberProbeModule).exports.f() | 0; } catch (_) { result = -1; }
+            }
+            Atomics.store(HEAPU32, key + 3, result >>> 0);
+            Atomics.store(HEAPU32, key + 4, 2);
+        }
+        self.removeEventListener('message', listener, true);
+    };
+    self.addEventListener('message', listener, true);
+});
+
+EM_JS(int, ProbePostModuleToPthreadJs, (unsigned thread, unsigned token, int kind), {
+    if (typeof PThread === 'undefined' || !PThread.pthreads) return 0;
+    var worker = PThread.pthreads[thread];
+    if (!worker) return 0;
+    if ((kind === 0 || kind === 2) && typeof globalThis !== 'undefined') {
+        if (!globalThis.__fiberSmpProbeWorkers) globalThis.__fiberSmpProbeWorkers = new Map();
+        globalThis.__fiberSmpProbeWorkers.set(token, worker);
+    }
+    if (kind === 2) {
+        worker.postMessage({fiberProbeResumeToken: token, fiberProbeStop: true});
+        return 1;
+    }
+    var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+    var module = new WebAssembly.Module(bytes);
+    if (kind === 1)
+        worker.postMessage({fiberProbeResumeToken: token, fiberProbeModule: module});
+    else
+        worker.postMessage({fiberProbeBlockToken: token, fiberProbeModule: module});
+    return 1;
+});
+
+EM_JS(int, ProbePostLateModuleJs, (unsigned token), {
+    var workers = globalThis.__fiberSmpProbeWorkers;
+    var worker = workers && workers.get(token);
+    if (workers) workers.delete(token);
+    if (!worker) return 0;
+    var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+    worker.postMessage({fiberProbeResumeToken: token, fiberProbeModule: new WebAssembly.Module(bytes)});
+    return 1;
+});
+
+EM_JS(int, ProbeRetireBlockListenerJs, (unsigned token), {
+    var workers = globalThis.__fiberSmpProbeWorkers;
+    var worker = workers && workers.get(token);
+    if (workers) workers.delete(token);
+    if (!worker) return 0;
+    worker.postMessage({fiberProbeBlockToken: token, fiberProbeRetire: true});
+    return 1;
+});
+
+EM_JS(void, ProbeForgetWorkerJs, (unsigned token), {
+    var workers = globalThis.__fiberSmpProbeWorkers;
+    if (workers) workers.delete(token);
+});
+
+EM_JS(void, ProbeCacheWorkerJs, (unsigned thread, unsigned token), {
+    if (typeof PThread === 'undefined' || !PThread.pthreads) return;
+    var worker = PThread.pthreads[thread];
+    if (!worker) return;
+    if (!globalThis.__fiberSmpProbeWorkers) globalThis.__fiberSmpProbeWorkers = new Map();
+    globalThis.__fiberSmpProbeWorkers.set(token, worker);
+});
+
+EM_JS_DEPS(smp_probe_resume_deps, "$runtimeKeepalivePush,$runtimeKeepalivePop,$callUserCallback");
+EM_JS(int, ProbeResumeArmJs, (unsigned token, int timeout_ms, unsigned* words, unsigned handle, ProbeResumeCallback cb), {
+    var table = typeof wasmTable !== 'undefined' ? wasmTable : __indirect_function_table;
+    var resume = table.get(cb);
+    if (typeof resume !== 'function') return 0;
+    var key = words >>> 2;
+    var state = globalThis.__fiberSmpProbeResumeChannels;
+    if (!state)
+        state = globalThis.__fiberSmpProbeResumeChannels = {entries: new Map(), listener: null};
+    if (!state.listener) {
+        state.listener = function(e) {
+            var data = e.data;
+            if (!data || typeof data.fiberProbeResumeToken !== 'number') return;
+            var entry = state.entries.get(data.fiberProbeResumeToken);
+            if (!entry) return;
+            e.stopImmediatePropagation();
+            if (data.fiberProbeStop) {
+                entry.finish(3, 0);
+                return;
+            }
+            var result = 0;
+            if (data.fiberProbeModule instanceof WebAssembly.Module) {
+                try { result = new WebAssembly.Instance(data.fiberProbeModule).exports.f() | 0; } catch (_) { result = -1; }
+            }
+            entry.finish(1, result);
+        };
+        self.addEventListener('message', state.listener, true);
+    }
+    var done = false;
+    var timer = 0;
+    var entry = {
+        finish: function(reason, moduleResult) {
+            // Stale timers or listeners must not touch released Wasm memory:
+            // only the currently registered generation may publish a result.
+            if (done || state.entries.get(token) !== entry) return;
+            done = true;
+            if (timer) clearTimeout(timer);
+            state.entries.delete(token);
+            Atomics.store(HEAPU32, key + 2, reason >>> 0);
+            Atomics.store(HEAPU32, key + 3, moduleResult >>> 0);
+            runtimeKeepalivePop();
+            callUserCallback(function() { resume(handle); });
+        }
+    };
+    state.entries.set(token, entry);
+    runtimeKeepalivePush();
+    if (timeout_ms > 0) timer = setTimeout(function() { entry.finish(2, 0); }, timeout_ms);
+    return 1;
+});
+
+extern "C" int SmpProbeResumeArm(unsigned token, int timeout_ms, unsigned* words, unsigned handle) {
+    return ProbeResumeArmJs(token, timeout_ms, words, handle, SmpProbeResumeThunk);
+}
+extern "C" int SmpProbePostResumeModule(unsigned thread, unsigned token) {
+    return ProbePostModuleToPthreadJs(thread, token, 1);
+}
+extern "C" int SmpProbePostResumeStop(unsigned thread, unsigned token) {
+    return ProbePostModuleToPthreadJs(thread, token, 2);
+}
+extern "C" int SmpProbePostLateModule(unsigned token) {
+    return ProbePostLateModuleJs(token);
+}
+extern "C" int SmpProbePostBlockModule(unsigned thread, unsigned token) {
+    return ProbePostModuleToPthreadJs(thread, token, 0);
+}
+extern "C" int SmpProbeRetireBlockListener(unsigned token) {
+    return ProbeRetireBlockListenerJs(token);
+}
+extern "C" void SmpProbeCacheWorker(unsigned thread, unsigned token) {
+    ProbeCacheWorkerJs(thread, token);
+}
+extern "C" void SmpProbeForgetWorker(unsigned token) {
+    ProbeForgetWorkerJs(token);
+}
+extern "C" void SmpProbeInstallBlockListener(unsigned token, unsigned* words) {
+    ProbeInstallBlockListenerJs(token, words);
+}
+// clang-format on
+#endif
+
 namespace {
 constexpr int Lanes = 4;
 constexpr int Rounds = 16;
@@ -741,6 +903,7 @@ void Measure(bool memory) {
 
 #ifdef __EMSCRIPTEN__
 int RunArmMemoryTests(int argc, char** argv);
+extern "C" int fiber_smp_probe_run();
 extern "C" int SmpProbe() {
     assert(RunArmMemoryTests(0, nullptr) == 0);
     TestWorkerSyscalls();
@@ -762,6 +925,9 @@ int main() {
 #ifdef TEST_ANDROID_BOOT_CACHE
     TestLinkedWorkerBlocks();
 #endif
+    const int rust_probe = fiber_smp_probe_run();
+    std::printf("Rust thread probe returned %d\n", rust_probe);
+    assert(rust_probe == 0);
 #endif
     return 0;
 }

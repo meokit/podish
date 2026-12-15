@@ -43,7 +43,7 @@ def build(work, tc, jobs, android_boot_cache=False):
     run(sys.executable, REPO / "Podish.Browser/scripts/build_netstack_wasm.py",
         "--manifest", REPO / "Fiberish.Netstack/Cargo.toml", "--target-dir", work / "rust",
         "--emscripten-sdk", tc.emsdk, "--node", tc.node, "--cache", cache, "--browser-tailnet",
-        cwd=work, env=env)
+        "--smp-probe", cwd=work, env=env)
 
     app = work / "app"
     app.mkdir()
@@ -91,10 +91,13 @@ try {
     samples = {"register": [], "memory": []}
 
     template_peers = []
+    rust_thread_marks = []
 
     def log(msg):
         if " template_peer=" in msg.text:
             template_peers.append(int(msg.text.split(" template_peer=")[1]))
+        if msg.text.startswith("[b23a] "):
+            rust_thread_marks.append(msg.text)
         print(msg.text, flush=True)
         if msg.text.startswith("sample "):
             _, name, solo, two, four = msg.text.split()
@@ -118,6 +121,15 @@ try {
             server.shutdown()
     if decode_cache:
         require(any(template_peers), "No cross-worker decode template hits")
+    for marker in (
+        "[b23a] rust-tls-capability ",
+        "[b23a] rust-thread-lifecycle ok",
+        "[b23a] rust-thread-rollback ok",
+        "[b23a] rust-thread-blocking-live ok",
+        "[b23a] rust-resume-boundary ok",
+    ):
+        require(any(mark.startswith(marker) for mark in rust_thread_marks),
+                f"Missing Rust thread probe evidence: {marker}; log={rust_thread_marks}")
     require(all(len(rows) == 7 for rows in samples.values()), "Missing benchmark results")
     medians = {key: [statistics.median(col) for col in zip(*rows)] for key, rows in samples.items()}
     print(json.dumps(dict(chrome=version, modes=[1, 2, 4], medianMs=medians)))

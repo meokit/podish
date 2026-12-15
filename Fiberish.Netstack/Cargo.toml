@@ -12,6 +12,8 @@ crate-type = ["cdylib", "staticlib"]
 qualification = ["browser-tailnet"]
 browser-tailnet = []
 native-tailnet = ["dep:tailscale", "dep:tokio"]
+# Standalone Browser thread lifecycle probe; never enabled by production builds.
+browser-smp-probe = []
 
 [dependencies]
 # A single Rust runtime and allocator for NativeAOT and shared Browser Wasm.

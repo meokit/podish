@@ -2313,4 +2313,8 @@ mod tunnel_ping_tests {
     }
 }
 
+#[cfg(feature = "browser-smp-probe")]
+#[path = "../../tests/browser/smp/thread_probe.rs"]
+mod browser_smp_probe;
+
 pub use fiberish_kernel as kernel;
