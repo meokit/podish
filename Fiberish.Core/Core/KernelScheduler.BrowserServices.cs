@@ -11,7 +11,7 @@ public partial class KernelScheduler
         Environment.GetEnvironmentVariable("PODISH_BROWSER_SVC_PROFILE") == "1"
             ? new BrowserServiceProfile(MaxAArch64VirtualCpuCount) : null;
 
-    // Scheduler-local. Workers only touch their own pinned row during RunBrowserRound.
+    // Scheduler-local. Workers only touch their own pinned row during a Browser round.
     internal sealed class BrowserServiceProfile(int lanes)
     {
         private const int Slots = AArch64Native.BrowserProfileSlots;
@@ -21,6 +21,7 @@ public partial class KernelScheduler
         private readonly Dictionary<(int Nr, string Reason), Stats> _owner = new();
         private (FiberTask? Task, Stats? Stats) _dispatch;
         private long _joined, _serviceRounds, _serviceTicks, _unserved, _staleFaults;
+        private long _ownerPendingReturns, _urgentDrains;
 
         internal sealed class Stats
         {
@@ -103,6 +104,10 @@ public partial class KernelScheduler
 
         internal void RecordStaleFault() => ++_staleFaults;
 
+        internal void OwnerPendingReturn() => ++_ownerPendingReturns;
+
+        internal void UrgentDrain() => ++_urgentDrains;
+
         internal void Report()
         {
             for (var nr = 0; nr < Slots; ++nr)
@@ -115,9 +120,11 @@ public partial class KernelScheduler
             foreach (var ((nr, reason), stats) in _owner)
                 Console.WriteLine($"[browser-svc] nr={nr} reason={reason} calls={stats.Calls} owner_us={Us(stats.OwnerTicks)} join_us={Us(stats.JoinTicks)} pending={stats.Pending} driver={stats.Driver}");
             Console.WriteLine($"[browser-svc-rounds] rounds={_serviceRounds} joined_us={Us(_serviceTicks)} unserved={_unserved} stale_faults={_staleFaults}");
+            Console.WriteLine($"[browser-svc-owner] pending_returns={_ownerPendingReturns} urgent_drains={_urgentDrains}");
             Array.Clear(Counts);
             _owner.Clear();
             _serviceRounds = _serviceTicks = _unserved = _staleFaults = 0;
+            _ownerPendingReturns = _urgentDrains = 0;
         }
     }
 }

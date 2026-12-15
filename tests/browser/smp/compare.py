@@ -26,8 +26,21 @@ CASES = ("compute", "buffer")
 def read_services(log):
     rows = []
     rounds = None
+    owner = None
     for line in log:
-        if "[browser-svc]" in line:
+        if "[browser-svc-owner]" in line:
+            if owner is not None:
+                raise RuntimeError(f"Duplicate Browser service owner record: {line}")
+            counters = {}
+            for token in line.split("[browser-svc-owner]", 1)[1].split():
+                match = re.fullmatch(r"(\w+)=(\d+)", token)
+                if not match or match[1] in counters:
+                    raise RuntimeError(f"Invalid Browser service owner record: {line}")
+                counters[match[1]] = int(match[2])
+            if set(counters) != {"pending_returns", "urgent_drains"}:
+                raise RuntimeError(f"Invalid Browser service owner record: {line}")
+            owner = counters
+        elif "[browser-svc]" in line:
             match = re.search(r"\[browser-svc\] nr=(-?\d+) reason=(\w+) calls=(\d+) owner_us=(\d+) join_us=(\d+) pending=(\d+) driver=(\d+)", line)
             if not match:
                 raise RuntimeError(f"Invalid service record: {line}")
@@ -37,6 +50,11 @@ def read_services(log):
             rounds = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line.split("[browser-svc-rounds]")[1])}
     if not rows or rounds is None or not {"rounds", "joined_us", "unserved"} <= rounds.keys():
         raise RuntimeError("Missing Browser service profile")
+    if owner is not None:
+        overlap = owner.keys() & rounds.keys()
+        if overlap:
+            raise RuntimeError(f"Conflicting Browser service owner counters: {sorted(overlap)}")
+        rounds.update(owner)
     return rows, rounds
 
 

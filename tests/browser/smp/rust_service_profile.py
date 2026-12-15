@@ -46,6 +46,22 @@ def check_profile(count, rows, metrics, steps):
         raise RuntimeError(f"Service counts disagree with lane counters: {counts} vs {metrics}")
 
 
+def check_owner_counters(count, rounds):
+    if not {"pending_returns", "urgent_drains"} <= rounds.keys():
+        raise RuntimeError(f"Missing Browser service owner counters: {rounds}")
+    pending_returns = rounds["pending_returns"]
+    urgent_drains = rounds["urgent_drains"]
+    if not isinstance(pending_returns, int) or not isinstance(urgent_drains, int):
+        raise RuntimeError(f"Malformed Browser service owner counters: {rounds}")
+    if pending_returns < 0 or urgent_drains < 0 or urgent_drains > pending_returns:
+        raise RuntimeError(f"Invalid Browser service owner counters: {rounds}")
+    if count == 1:
+        if pending_returns != 0:
+            raise RuntimeError(f"Unexpected owner pending returns on one vCPU: {rounds}")
+    elif pending_returns <= 0:
+        raise RuntimeError(f"Missing owner pending returns on SMP: {rounds}")
+
+
 def verify(browser, site, guest):
     steps = 8 * 32
     for count in CPUS:
@@ -54,6 +70,7 @@ def verify(browser, site, guest):
         if f"rust-service-profile-ok cpus={count} steps={steps}" not in output:
             raise RuntimeError(f"Unexpected guest output: {output}")
         check_profile(count, rows, metrics, steps)
+        check_owner_counters(count, rounds)
         if rounds["unserved"] or bool(rounds["rounds"]) != (count > 1) or (count > 1 and not rounds["joined_us"]):
             raise RuntimeError(f"Unexpected service round totals: {rounds}")
         print(json.dumps(dict(vcpus=count, services=rows, **rounds)), flush=True)

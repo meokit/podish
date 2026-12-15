@@ -434,13 +434,14 @@ public partial class KernelScheduler
 
         internal void Release()
         {
+            if (_active) return;
             ClearCompletions();
             ClearRootsOnly();
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
+            if (_disposed || _active) return;
             _disposed = true;
             Release();
             if (_generation != 0)

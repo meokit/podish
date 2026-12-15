@@ -139,6 +139,37 @@ public partial class KernelScheduler
             }
         }
 
+        private bool OwnerNeedsUrgentDrain() =>
+            _scheduler.HasPendingHostCallbackWork ||
+            !_scheduler.Running ||
+            _scheduler._urgentGuestStop ||
+            _scheduler.TimerSystem.HasLiveTimerDueWithinTwoTicks();
+
+        private bool DrainBrowserRound(ulong ticket, BrowserServiceProfile? profile)
+        {
+            profile?.UrgentDrain();
+            int status;
+            try
+            {
+                status = AArch64Native.AdvanceBrowserRound(_pool, ticket, AArch64Native.BrowserAdvanceDrain);
+            }
+            catch (Exception error)
+            {
+                // Mode 2 is the final proof that no lane still borrows managed
+                // state. Unwinding after a failed drain could release grants or
+                // collect pinned roots while native workers are still active.
+                Environment.FailFast(
+                    "Browser vCPU emergency mode 2 drain threw; failing closed to avoid native use-after-free: " +
+                    error.Message);
+                return false;
+            }
+            if (status == AArch64Native.BrowserAdvanceSuccess) return true;
+            if (status == AArch64Native.BrowserAdvanceFailed) return false;
+            Environment.FailFast(
+                $"Browser vCPU emergency mode 2 drain returned nonterminal status {status}; failing closed to avoid native use-after-free.");
+            return false;
+        }
+
         private unsafe void RunRound(int count, bool allowContinuation)
         {
             var work = _work;
@@ -207,17 +238,53 @@ public partial class KernelScheduler
                         work[i].Kernel.ProfileCounts = (ulong)(nuint)(counters + i * AArch64Native.BrowserProfileSlots);
                 var planActive = _browserLeases.Begin(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr);
                 var roundSucceeded = false;
+                var terminal = true;
+                ulong ticket = 0;
                 try
                 {
-                    if (AArch64Native.RunBrowserRound(_pool, workPtr, count, instructions, 2000, execution.Stop,
-                            planActive ? planPtr : null) == 0)
+                    ticket = AArch64Native.BeginBrowserRound(_pool, workPtr, count, instructions, 2000,
+                        execution.Stop, planActive ? planPtr : null);
+                    if (ticket == 0)
                         throw new InvalidOperationException("Invalid Browser vCPU round.");
-                    roundSucceeded = true;
+                    terminal = false;
+                    while (true)
+                    {
+                        var status = AArch64Native.AdvanceBrowserRound(_pool, ticket,
+                            AArch64Native.BrowserAdvanceWait);
+                        if (status == AArch64Native.BrowserAdvanceSuccess)
+                        {
+                            terminal = true;
+                            roundSucceeded = true;
+                            break;
+                        }
+                        if (status == AArch64Native.BrowserAdvanceFailed)
+                        {
+                            terminal = true;
+                            throw new InvalidOperationException("Invalid Browser vCPU round.");
+                        }
+                        if (status is not (AArch64Native.BrowserAdvancePending or AArch64Native.BrowserAdvanceProgress))
+                            throw new InvalidOperationException("Invalid Browser vCPU advance.");
+                        profile?.OwnerPendingReturn();
+                        if (OwnerNeedsUrgentDrain())
+                        {
+                            AArch64Native.RequestUrgentRoundStop(execution.Stop);
+                            roundSucceeded = DrainBrowserRound(ticket, profile);
+                            terminal = true;
+                            if (!roundSucceeded)
+                                throw new InvalidOperationException("Invalid Browser vCPU round.");
+                            break;
+                        }
+                    }
                 }
                 finally
                 {
-                    if (planActive)
-                        _browserLeases.End(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr, roundSucceeded);
+                    if (!terminal)
+                    {
+                        try { AArch64Native.RequestUrgentRoundStop(execution.Stop); }
+                        catch { /* emergency mode 2 drain still must run */ }
+                        roundSucceeded = DrainBrowserRound(ticket, profile);
+                    }
+                    _browserLeases.End(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr, roundSucceeded);
                     GC.KeepAlive(counts);
                     GC.KeepAlive(work);
                     GC.KeepAlive(candidates);

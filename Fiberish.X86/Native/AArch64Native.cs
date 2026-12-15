@@ -198,9 +198,20 @@ internal static unsafe partial class AArch64Native
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_DestroyBrowserPool")]
     internal static partial void DestroyBrowserPool(nint pool);
 
-    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunBrowserRound")]
-    internal static partial int RunBrowserRound(nint pool, BrowserSlice* slices, int count, uint budget, uint maxUs, nint stop,
+    internal const uint BrowserAdvanceTry = 0;
+    internal const uint BrowserAdvanceWait = 1;
+    internal const uint BrowserAdvanceDrain = 2;
+    internal const int BrowserAdvanceFailed = 0;
+    internal const int BrowserAdvanceSuccess = 1;
+    internal const int BrowserAdvancePending = 2;
+    internal const int BrowserAdvanceProgress = 3;
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_BeginBrowserRound")]
+    internal static partial ulong BeginBrowserRound(nint pool, BrowserSlice* slices, int count, uint budget, uint maxUs, nint stop,
         BrowserLeasePlan* plan);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_AdvanceBrowserRound")]
+    internal static partial int AdvanceBrowserRound(nint pool, ulong ticket, uint mode);
 #endif
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunSliceWithMemoryMode")]
     internal static partial int RunSliceWithMemoryMode(nint state, ulong budget, int singleStep, int sharedMemory);

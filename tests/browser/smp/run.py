@@ -135,6 +135,10 @@ try {
         "[b28] browser independent lane jobs ok",
         "[b28] browser sparse mask ok",
         "[b28] browser independent mismatch ok",
+        "[b28] browser pending dispatch ok lanes=2,4",
+        "[b28] browser active destroy ok lanes=2,4",
+        "[b28] browser prelaunch cpu rejection ok",
+        "[b28] browser raw reentrant rejection ok",
     ):
         require(any(mark.startswith(marker) for mark in rust_thread_marks),
                 f"Missing Rust thread probe evidence: {marker}; log={rust_thread_marks}")

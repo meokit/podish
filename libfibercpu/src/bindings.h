@@ -191,8 +191,12 @@ typedef struct BrowserLeasePlan BrowserLeasePlan;
 BrowserSmpPool* AArch64_CreateBrowserPoolChecked(int lanes, uint32_t version, uint32_t slice_bytes,
                                                  uint32_t kernel_bytes);
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool);
-int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget, uint32_t max_us,
-                            AArch64_RoundStop* stop, BrowserLeasePlan* plan);
+uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget,
+                                   uint32_t max_us, AArch64_RoundStop* stop, BrowserLeasePlan* plan);
+// mode: 0 nonblocking try one completion, 1 wait for one completion, 2 drain all started jobs.
+// Returns -1 invalid/stale/busy, 0 failure drained, 1 success drained, 2 pending no progress,
+// 3 pending after one completion.
+int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t mode);
 #endif
 // Only the faulting callback may install. The caller owns a fresh pooled
 // backing and sets shared whenever another scheduled engine uses the MMU.

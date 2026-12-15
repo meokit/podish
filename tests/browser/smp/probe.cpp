@@ -199,14 +199,49 @@ static_assert(offsetof(BrowserSmpSlice, round_max_us) == 260);
 extern "C" {
 void* fk_browser_pool_create(uint32_t lanes, const void* hooks, uint32_t* threads, int32_t* status);
 int32_t fk_browser_pool_destroy(void* handle);
-int32_t fk_browser_pool_run(void* handle, uint32_t active_mask, uint32_t count, size_t payload, void* plan,
-                            uint64_t dispatch_generation);
+uint64_t fk_browser_pool_begin(void* handle, uint32_t active_mask, uint32_t count, size_t payload,
+                               BrowserLeasePlan* plan, uint64_t dispatch_generation);
+int32_t fk_browser_pool_advance(void* handle, uint64_t ticket, uint32_t mode);
 int32_t fk_browser_pool_failed_lane(void* handle);
 uint32_t fk_browser_pool_lanes(void* handle);
 void* fk_leases_new();
 void fk_leases_drop(void* leases);
 uint64_t fk_leases_begin(void* leases, const ProbeLeaseRoute* routes, size_t count, uint64_t active);
 int32_t fk_leases_end(void* leases, uint64_t generation);
+uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget,
+                                   uint32_t max_us, AArch64_RoundStop* stop, BrowserLeasePlan* plan);
+int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t mode);
+}
+
+// Test-only synchronous convenience wrappers for existing strict raw/production
+// cases. The shipping API is begin+advance; wrappers loop mode 1 through every
+// completion until the submission reaches a terminal drained state.
+static int ProbePoolRunSync(void* handle, uint32_t active_mask, uint32_t count, size_t payload, BrowserLeasePlan* plan,
+                            uint64_t dispatch_generation) {
+    const uint64_t ticket = fk_browser_pool_begin(handle, active_mask, count, payload, plan, dispatch_generation);
+    if (!ticket)
+        return 0;
+    for (;;) {
+        const int rc = fk_browser_pool_advance(handle, ticket, 1);
+        if (rc == 0 || rc == 1)
+            return rc;
+        if (rc != 2 && rc != 3)
+            return 0;
+    }
+}
+
+static int ProbeRunBrowserRoundSync(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget,
+                                    uint32_t max_us, AArch64_RoundStop* stop, BrowserLeasePlan* plan) {
+    const uint64_t ticket = AArch64_BeginBrowserRound(pool, slices, count, budget, max_us, stop, plan);
+    if (!ticket)
+        return 0;
+    for (;;) {
+        const int rc = AArch64_AdvanceBrowserRound(pool, ticket, 1);
+        if (rc == 0 || rc == 1)
+            return rc;
+        if (rc != 2 && rc != 3)
+            return 0;
+    }
 }
 
 static unsigned ProbeThreadId() {
@@ -287,6 +322,16 @@ struct ProbePoolHookState {
     unsigned execute_thread[4]{};
     unsigned close_thread[4]{};
     ProbeIndependentGate* independent = nullptr;
+    int reentrant_armed = 0;
+    int reentrant_fired = 0;
+    void* reentrant_handle = nullptr;
+    uint64_t reentrant_ticket = 0;
+    size_t reentrant_payload = 0;
+    uint32_t reentrant_mask = 0;
+    uint32_t reentrant_count = 0;
+    uint64_t reentrant_generation = 0;
+    int reentrant_advance_rc = 0;
+    uint64_t reentrant_begin_ticket = 0;
 };
 
 struct ProbePoolHooks {
@@ -481,8 +526,16 @@ extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t paylo
     return ok;
 }
 extern "C" int ProbePoolStopRequestedHook(void* context, uint32_t lane) {
-    (void)context;
-    (void)lane;
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (!state || lane >= 4)
+        return 0;
+    if (__atomic_load_n(&state->reentrant_armed, __ATOMIC_ACQUIRE) && state->reentrant_handle &&
+        __atomic_exchange_n(&state->reentrant_fired, 1, __ATOMIC_ACQ_REL) == 0) {
+        state->reentrant_advance_rc = fk_browser_pool_advance(state->reentrant_handle, state->reentrant_ticket, 0);
+        state->reentrant_begin_ticket =
+            fk_browser_pool_begin(state->reentrant_handle, state->reentrant_mask, state->reentrant_count,
+                                  state->reentrant_payload, nullptr, state->reentrant_generation);
+    }
     return 0;
 }
 
@@ -536,7 +589,7 @@ void TestLinkedWorkerBlocks() {
             AArch64_RegWrite(slice.state, 32, Code + 4);
         }
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 1, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 1, 0, stop, nullptr));
         const auto before = X86_GetLinkedBlockHitCount();
         // First touch and then hot TLB hits. Read the other lane's word.
         for (unsigned pass = 0; pass < 4; ++pass) {
@@ -549,7 +602,7 @@ void TestLinkedWorkerBlocks() {
                 AArch64_RegWrite(cpu, 32, Code);
             }
             AArch64_BeginBudgetRound(stop, 0);
-            assert(AArch64_RunBrowserRound(pool, slices, 2, 2, 0, stop, nullptr));
+            assert(ProbeRunBrowserRoundSync(pool, slices, 2, 2, 0, stop, nullptr));
             for (unsigned i = 0; i < 2; ++i) {
                 assert(!slices[i].service && !slices[i].jit_installs);
                 if (page == store.data())
@@ -594,7 +647,7 @@ void TestWorkerClock(const char (&options)[N], unsigned capacity) {
         AArch64_RegWrite(engine, 0, 0);
         AArch64_RegWrite(engine, 32, Code + 8 * block);
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, budget, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, budget, 0, stop, nullptr));
         assert(!slices[1].service && AArch64_RegRead(engine, 0) == budget / 2);
         if (slices[1].jit_installs != installs || slices[1].jit_evictions != evictions)
             std::printf("block %u installs %u evictions %u\n", block, slices[1].jit_installs, slices[1].jit_evictions);
@@ -619,7 +672,7 @@ void TestWorkerClock(const char (&options)[N], unsigned capacity) {
     AArch64_RegWrite(engine, 0, 0);
     AArch64_RegWrite(engine, 32, Code);
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 256, 0, stop, nullptr));
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 256, 0, stop, nullptr));
     assert(!slices[1].service && AArch64_RegRead(engine, 0) == 256);
     assert(slices[1].jit_installs == 1 && !slices[1].jit_local_reuses && !slices[1].jit_peer_reuses);
     AArch64_DestroyBrowserPool(pool);
@@ -658,7 +711,7 @@ void TestWorkerLoop() {
         AArch64_RegWrite(engine, 4, Data + 4096 - 24);
         AArch64_RegWrite(engine, 32, Code);
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 128, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 128, 0, stop, nullptr));
         assert(slices[1].service == int(service));
     };
     assert(AArch64_MemMapHostPage(engine, Data, data.data(), 3 | 64));
@@ -727,7 +780,7 @@ void TestPairAliases() {
     BrowserSmpSlice lanes[2]{{reader}, {writer}};
     auto round = [&](unsigned count, unsigned budget) {
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, lanes, count, budget, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, lanes, count, budget, 0, stop, nullptr));
     };
     AArch64_RegWrite(reader, 32, Code + 84);
     round(1, 128);
@@ -814,7 +867,7 @@ void TestWorkerSyscalls() {
     }
     // Both lanes must run all SVCs up to the budget without requesting a join.
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 3, 0, stop, nullptr));
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 3, 0, stop, nullptr));
     for (auto& lane : slices) {
         assert(!lane.service && lane.kernel.identities == 3 && !lane.kernel.fallbacks);
         assert(AArch64_RegRead(lane.state, 0) == uint64_t(lane.kernel.tid));
@@ -831,7 +884,7 @@ void TestWorkerSyscalls() {
         AArch64_RegWrite(lane.state, 0, Data + 1);
         AArch64_RegWrite(lane.state, 8, enabled ? 93 : 178);
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 3, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 3, 0, stop, nullptr));
         assert(lane.service == 1 && lane.kernel.fallbacks == enabled);
         assert(!lane.kernel.identities && !lane.kernel.last_pc);
         assert(AArch64_RegRead(lane.state, 0) == Data + 1 && AArch64_RegRead(lane.state, 32) == Code + 4);
@@ -862,7 +915,7 @@ void TestWorkerWrites() {
     auto run = [&](uint64_t pc) {
         AArch64_RegWrite(engine, 32, pc);
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 1, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 1, 0, stop, nullptr));
     };
     auto query = [&](uint64_t address, bool direct) {
         data.fill(99);
@@ -946,7 +999,7 @@ void TestWorkerFutex() {
     };
     auto run = [&] {
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 1, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 1, 0, stop, nullptr));
     };
     for (auto& lane : slices) {
         lane.state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
@@ -1027,7 +1080,7 @@ void TestWorkerExits() {
     BrowserSmpSlice slices[2]{{}, {engine}};
     auto check = [&](unsigned pc, int service) {
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 32, 0, stop, nullptr));
         assert(slices[1].service == service);
         assert(AArch64_RegRead(engine, 32) == Code + pc);
     };
@@ -1079,7 +1132,7 @@ void TestBrowserPoolRustAbi() {
     assert(fk_browser_pool_create(2, nullptr, threads, &status) == nullptr && status == 0);
     BrowserSmpSlice null_targets[4]{};
     init_targets(null_targets, 2);
-    assert(fk_browser_pool_run(nullptr, 3, 2, reinterpret_cast<size_t>(null_targets), nullptr, 1) == 0);
+    assert(ProbePoolRunSync(nullptr, 3, 2, reinterpret_cast<size_t>(null_targets), nullptr, 1) == 0);
     assert(fk_browser_pool_destroy(nullptr) == 0);
     assert(fk_browser_pool_failed_lane(nullptr) == -1);
     assert(fk_browser_pool_lanes(nullptr) == 0);
@@ -1103,18 +1156,18 @@ void TestBrowserPoolRustAbi() {
         BrowserSmpSlice targets[4]{};
         init_targets(targets, 2);
         // Zero payload is rejected on otherwise valid target input with no dispatch.
-        assert(fk_browser_pool_run(pool, 3, 2, 0, nullptr, 1) == 0);
+        assert(ProbePoolRunSync(pool, 3, 2, 0, nullptr, 1) == 0);
         assert(state.execute[0] == 0 && state.execute[1] == 0);
         assert(targets[0].executed_lane == 0 && targets[1].executed_lane == 0);
         // Invalid count/mask rejections still receive valid slice arrays.
-        assert(fk_browser_pool_run(pool, 0, 0, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
-        assert(fk_browser_pool_run(pool, 0x4, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
-        assert(fk_browser_pool_run(pool, 3, 3, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(ProbePoolRunSync(pool, 0, 0, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(ProbePoolRunSync(pool, 0x4, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(ProbePoolRunSync(pool, 3, 3, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
         assert(state.execute[0] == 0 && state.execute[1] == 0);
         // All-hole rounds leave both lanes idle; full rounds own one thread each.
-        assert(fk_browser_pool_run(pool, 0, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 1);
+        assert(ProbePoolRunSync(pool, 0, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 1);
         assert(state.execute[0] == 0 && state.execute[1] == 0);
-        assert(fk_browser_pool_run(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 1);
+        assert(ProbePoolRunSync(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 1);
         assert(state.execute[0] == 1 && state.execute[1] == 1);
         assert(state.execute_thread[0] == threads[0] && state.execute_thread[1] == threads[1]);
         assert(targets[0].executed_lane == 1 && targets[0].executed_work == 1);
@@ -1124,7 +1177,7 @@ void TestBrowserPoolRustAbi() {
         const int fail_lane = iteration % 2;
         init_targets(targets, 2);
         state.fail_lane = fail_lane;
-        assert(fk_browser_pool_run(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(ProbePoolRunSync(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
         assert(fk_browser_pool_failed_lane(pool) == fail_lane);
         assert(fk_browser_pool_destroy(pool) == 1);
         assert(state.retire[0] == 1 && state.retire[1] == 1);
@@ -1176,7 +1229,7 @@ void TestBrowserPoolRustAbi() {
         assert(ProbeLivePthreadCountJs() == 2);
         BrowserSmpSlice existing_targets[4]{};
         init_targets(existing_targets, 2);
-        assert(fk_browser_pool_run(existing, 3, 2, reinterpret_cast<size_t>(existing_targets), nullptr, 1) == 1);
+        assert(ProbePoolRunSync(existing, 3, 2, reinterpret_cast<size_t>(existing_targets), nullptr, 1) == 1);
         assert(existing_state.execute[0] == 1 && existing_state.execute[1] == 1);
         assert(fk_browser_pool_destroy(existing) == 1);
         assert(ProbeLivePthreadCountJs() == 0);
@@ -1205,7 +1258,7 @@ void TestBrowserPoolRustAbi() {
         assert(ProbeLivePthreadCountJs() == 4);
         BrowserSmpSlice full_targets[4]{};
         init_targets(full_targets, 4);
-        assert(fk_browser_pool_run(full, 0xf, 4, reinterpret_cast<size_t>(full_targets), nullptr, 1) == 1);
+        assert(ProbePoolRunSync(full, 0xf, 4, reinterpret_cast<size_t>(full_targets), nullptr, 1) == 1);
         for (uint32_t lane = 0; lane < 4; ++lane) {
             assert(state.execute[lane] == 1 && state.execute_thread[lane] == full_threads[lane]);
             assert(full_targets[lane].executed_lane == lane + 1 && full_targets[lane].executed_work == 1);
@@ -1222,6 +1275,124 @@ void TestBrowserPoolRustAbi() {
     std::printf("[b25b] browser lane-zero pthread ok threads=owner_detached\n");
     std::printf("[b25b] browser strict pool capacity ok\n");
     std::printf("[b25b] browser pool idle stop ok\n");
+}
+
+void TestBrowserPoolRawRejectionAndReentrant() {
+    assert(ProbeLivePthreadCountJs() == 0);
+    ProbePoolHookState state{};
+    state.owner_thread = ProbeThreadId();
+    auto hooks = ProbePoolHooksFor(&state);
+    uint32_t threads[4]{};
+    int32_t status = -1;
+    void* pool = fk_browser_pool_create(2, &hooks, threads, &status);
+    assert(pool && status == 1);
+    assert(ProbeLivePthreadCountJs() == 2);
+
+    auto init_raw_targets = [](BrowserSmpSlice* targets, uint32_t lanes, int32_t tid_base, uint32_t enabled,
+                               uint32_t cpu_base) {
+        for (uint32_t i = 0; i < 4; ++i)
+            targets[i] = {};
+        for (uint32_t i = 0; i < lanes; ++i) {
+            targets[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x8000} * (i + 1));
+            targets[i].kernel.tid = tid_base + static_cast<int32_t>(i);
+            targets[i].kernel.enabled = enabled;
+            targets[i].kernel.cpu = cpu_base + i;
+            targets[i].continuation_limit = 0;
+            targets[i].round_max_us = 0;
+        }
+    };
+
+    // Prelaunch rejection: second active lane is enabled with CPU >= 64.
+    // Begin must reject before dispatching any lane.
+    BrowserSmpSlice bad[4]{};
+    for (uint32_t i = 0; i < 4; ++i)
+        bad[i] = {};
+    bad[0].state = reinterpret_cast<EmuState*>(uintptr_t{0x8000});
+    bad[0].kernel.tid = 100;
+    bad[0].kernel.enabled = 1;
+    bad[0].kernel.cpu = 0;
+    bad[1].state = reinterpret_cast<EmuState*>(uintptr_t{0x10000});
+    bad[1].kernel.tid = 101;
+    bad[1].kernel.enabled = 1;
+    bad[1].kernel.cpu = 64;
+    const uint64_t bad_ticket = fk_browser_pool_begin(pool, 3u, 2u, reinterpret_cast<size_t>(bad), nullptr, 1);
+    if (bad_ticket != 0)
+        std::printf("[b28] prelaunch-cpu accepted=%llu\n", static_cast<unsigned long long>(bad_ticket));
+    assert(bad_ticket == 0);
+    for (uint32_t i = 0; i < 4; ++i)
+        assert(state.execute[i] == 0);
+
+    // One valid active ticket with one active lane.
+    BrowserSmpSlice active[4]{};
+    active[0].state = reinterpret_cast<EmuState*>(uintptr_t{0x8000});
+    active[0].kernel.tid = 100;
+    active[0].continuation_limit = 0;
+    active[0].round_max_us = 0;
+    const size_t active_payload = reinterpret_cast<size_t>(active);
+    const uint64_t ticket = fk_browser_pool_begin(pool, 1u, 2u, active_payload, nullptr, 2);
+    if (!ticket)
+        std::printf("[b28] reentrant-begin failed after prelaunch rejection\n");
+    assert(ticket != 0);
+
+    BrowserSmpSlice nested[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        nested[i].state = i < 2 ? reinterpret_cast<EmuState*>(uintptr_t{0x9000} * (i + 1)) : nullptr;
+        nested[i].kernel.tid = 300 + static_cast<int32_t>(i);
+        nested[i].kernel.cpu = i;
+        nested[i].continuation_limit = 9;
+        nested[i].executed_lane = 44 + i;
+        nested[i].executed_work = 55 + i;
+        nested[i].round_max_us = 123 + i;
+        nested[i].service = 8;
+    }
+    state.reentrant_handle = pool;
+    state.reentrant_ticket = ticket;
+    state.reentrant_payload = reinterpret_cast<size_t>(nested);
+    state.reentrant_mask = 1u;
+    state.reentrant_count = 2u;
+    state.reentrant_generation = 3;
+    __atomic_store_n(&state.reentrant_armed, 1, __ATOMIC_RELEASE);
+    const int outer = fk_browser_pool_advance(pool, ticket, 1);
+    __atomic_store_n(&state.reentrant_armed, 0, __ATOMIC_RELEASE);
+    if (outer != 1 || __atomic_load_n(&state.reentrant_fired, __ATOMIC_ACQUIRE) == 0)
+        std::printf("[b28] reentrant outer=%d fired=%d nested-advance=%d nested-begin=%llu\n", outer,
+                    state.reentrant_fired, state.reentrant_advance_rc,
+                    static_cast<unsigned long long>(state.reentrant_begin_ticket));
+    assert(outer == 1);
+    assert(__atomic_load_n(&state.reentrant_fired, __ATOMIC_ACQUIRE) == 1);
+    assert(state.reentrant_advance_rc == -1);
+    assert(state.reentrant_begin_ticket == 0);
+    assert(state.execute[0] == 1);
+    assert(state.execute[1] == 0);
+    assert(active[0].executed_lane == 1 && active[0].executed_work == 1);
+    assert(active[1].executed_lane == 0 && active[1].executed_work == 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+        assert(nested[i].state == (i < 2 ? reinterpret_cast<EmuState*>(uintptr_t{0x9000} * (i + 1)) : nullptr));
+        assert(nested[i].kernel.tid == 300 + static_cast<int32_t>(i));
+        assert(nested[i].kernel.cpu == i);
+        assert(nested[i].continuation_limit == 9);
+        assert(nested[i].executed_lane == 44 + i);
+        assert(nested[i].executed_work == 55 + i);
+        assert(nested[i].round_max_us == 123 + i);
+        assert(nested[i].service == 8);
+    }
+
+    // Reuse the same pool with a fresh valid ticket and two active lanes.
+    BrowserSmpSlice reuse[4]{};
+    init_raw_targets(reuse, 2, 100, 0, 0);
+    const int reused = ProbePoolRunSync(pool, 3u, 2u, reinterpret_cast<size_t>(reuse), nullptr, 4);
+    assert(reused == 1);
+    assert(state.execute[0] == 2 && state.execute[1] == 1);
+    assert(reuse[0].executed_lane == 1 && reuse[0].executed_work == 1);
+    assert(reuse[1].executed_lane == 2 && reuse[1].executed_work == 1);
+    assert(fk_browser_pool_destroy(pool) == 1);
+    for (uint32_t i = 0; i < 2; ++i) {
+        assert(state.close[i] == 1 && state.retire[i] == 1);
+        assert(state.close_thread[i] == threads[i]);
+    }
+    assert(ProbeLivePthreadCountJs() == 0);
+    std::printf("[b28] browser prelaunch cpu rejection ok\n");
+    std::printf("[b28] browser raw reentrant rejection ok\n");
 }
 
 void TestBrowserPoolProductionLifecycle() {
@@ -1253,20 +1424,20 @@ void TestBrowserPoolProductionLifecycle() {
         BrowserSmpSlice slices[2]{{first}, {second}};
         BrowserSmpSlice duplicate[2]{{first}, {first}};
         BrowserSmpSlice holes[2]{};
-        assert(AArch64_RunBrowserRound(nullptr, slices, 2, 8, 0, stop, nullptr) == 0);
-        assert(AArch64_RunBrowserRound(pool, nullptr, 2, 8, 0, stop, nullptr) == 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 0, 8, 0, stop, nullptr) == 0);
-        assert(AArch64_RunBrowserRound(pool, slices, lane_count + 1, 8, 0, stop, nullptr) == 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 0, 0, stop, nullptr) == 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, nullptr, nullptr) == 0);
-        assert(AArch64_RunBrowserRound(pool, duplicate, 2, 8, 0, stop, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(nullptr, slices, 2, 8, 0, stop, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(pool, nullptr, 2, 8, 0, stop, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(pool, slices, 0, 8, 0, stop, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(pool, slices, lane_count + 1, 8, 0, stop, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 0, 0, stop, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 8, 0, nullptr, nullptr) == 0);
+        assert(ProbeRunBrowserRoundSync(pool, duplicate, 2, 8, 0, stop, nullptr) == 0);
         for (auto* engine : {first, second}) {
             AArch64_RegWrite(engine, 0, 0);
             AArch64_RegWrite(engine, 32, Code);
         }
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, stop, nullptr) == 1);
-        assert(AArch64_RunBrowserRound(pool, holes, 2, 8, 0, stop, nullptr) == 1);
+        assert(ProbeRunBrowserRoundSync(pool, slices, 2, 8, 0, stop, nullptr) == 1);
+        assert(ProbeRunBrowserRoundSync(pool, holes, 2, 8, 0, stop, nullptr) == 1);
         if (lane_count == 4) {
             // The full pool owns all four prewarmed workers, including lane
             // zero; a second create must fail its pthread spawn, roll back,
@@ -1278,7 +1449,7 @@ void TestBrowserPoolProductionLifecycle() {
                 AArch64_RegWrite(engine, 32, Code);
             }
             AArch64_BeginBudgetRound(stop, 0);
-            assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, stop, nullptr) == 1);
+            assert(ProbeRunBrowserRoundSync(pool, slices, 2, 8, 0, stop, nullptr) == 1);
         }
         AArch64_DestroyBrowserPool(pool);
         assert(ProbeLivePthreadCountJs() == 0);
@@ -1356,7 +1527,7 @@ void TestBrowserLeases() {
     reset_plan(generation);
     plan.reserved = 1;
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop, &plan) == 0);
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 32, 0, stop, &plan) == 0);
     assert(plan.slot[1] == -1 && AArch64_RegRead(candidate0, 0) == 0);
     assert(fk_leases_end(leases, generation) == 0);
 
@@ -1367,7 +1538,7 @@ void TestBrowserLeases() {
     reset_candidate(201);
     reset_plan(generation);
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop, &plan) == 1);
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 32, 0, stop, &plan) == 1);
     assert(plan.slot[0] == -1 && plan.slot[1] == 0);
     assert(plan.first_work[0] > 0 && plan.first_work[1] > 0);
     assert(plan.next_work[0] == 0 && plan.next_work[1] > 0);
@@ -1384,7 +1555,7 @@ void TestBrowserLeases() {
     reset_candidate(202);
     reset_plan(generation);
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop, &plan) == 1);
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 32, 0, stop, &plan) == 1);
     assert(plan.slot[0] == -1 && plan.slot[1] == -1 && plan.next_work[1] == 0);
     assert(plan.first_work[1] > 0 && AArch64_RegRead(candidate0, 0) == 0);
     assert(candidates[0].kernel.cpu == 0);
@@ -1398,7 +1569,7 @@ void TestBrowserLeases() {
     AArch64_RegWrite(primary1, 8, 9999);
     AArch64_RegWrite(primary1, 32, ServiceCode);
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop, &plan) == 1);
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 32, 0, stop, &plan) == 1);
     assert(slices[1].service == 1);
     assert(plan.slot[0] == -1 && plan.slot[1] == -1 && plan.next_work[1] == 0);
     assert(plan.first_work[1] > 0 && AArch64_RegRead(candidate0, 0) == 0);
@@ -1413,7 +1584,7 @@ void TestBrowserLeases() {
     reset_plan(generation);
     AArch64_BeginBudgetRound(stop, 0);
     AArch64_RequestUrgentRoundStop(stop);
-    assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop, &plan) == 1);
+    assert(ProbeRunBrowserRoundSync(pool, slices, 2, 32, 0, stop, &plan) == 1);
     assert(plan.slot[0] == -1 && plan.slot[1] == -1 && plan.next_work[1] == 0);
     assert(AArch64_RegRead(candidate0, 0) == 0 && candidates[0].kernel.cpu == 0);
     assert(fk_leases_end(leases, generation) == 0);
@@ -1484,8 +1655,8 @@ void TestBrowserIndependentLaneJobs() {
                 int before_execute[4]{};
                 for (uint32_t i = 0; i < lanes; ++i)
                     before_execute[i] = state.execute[i];
-                const int ok = fk_browser_pool_run(pool, active_mask, lanes, reinterpret_cast<size_t>(targets), nullptr,
-                                                   take_generation());
+                const int ok = ProbePoolRunSync(pool, active_mask, lanes, reinterpret_cast<size_t>(targets), nullptr,
+                                                take_generation());
                 const uint32_t timeout = gate.timed_out.load(std::memory_order_acquire);
                 const uint32_t violation = gate.violation.load(std::memory_order_acquire);
                 const uint32_t held_entered = gate.held_entered.load(std::memory_order_acquire);
@@ -1572,8 +1743,8 @@ void TestBrowserIndependentLaneJobs() {
             }
         }
         gate.bind_targets(targets, hosted_lanes);
-        const int ok = fk_browser_pool_run(pool, 1u << active_lane, hosted_lanes, reinterpret_cast<size_t>(targets),
-                                           nullptr, take_generation());
+        const int ok = ProbePoolRunSync(pool, 1u << active_lane, hosted_lanes, reinterpret_cast<size_t>(targets),
+                                        nullptr, take_generation());
         const uint32_t timeout = gate.timed_out.load(std::memory_order_acquire);
         const uint32_t violation = gate.violation.load(std::memory_order_acquire);
         const uint32_t active_execute = gate.execute[active_lane].load(std::memory_order_acquire);
@@ -1646,7 +1817,7 @@ void TestBrowserIndependentLaneJobs() {
         BrowserSmpSlice targets[4]{};
         setup_targets(targets, 2, 0);
         gate.bind_targets(targets, 2);
-        const int ok = fk_browser_pool_run(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, take_generation());
+        const int ok = ProbePoolRunSync(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, take_generation());
         const uint32_t timeout = gate.timed_out.load(std::memory_order_acquire);
         const uint32_t violation = gate.violation.load(std::memory_order_acquire);
         const uint32_t mismatch_returned = gate.mismatch_returned.load(std::memory_order_acquire);
@@ -1676,6 +1847,304 @@ void TestBrowserIndependentLaneJobs() {
     std::printf("[b28] browser independent lane jobs ok lanes=2,3,4 pairs=20 lane0=1\n");
     std::printf("[b28] browser sparse mask ok hosted=3 active=1\n");
     std::printf("[b28] browser independent mismatch ok tid=1 pinned=1 no_redispatch=1\n");
+}
+
+static uint32_t ProbeSharedLoad(const uint32_t* address) {
+    return __atomic_load_n(address, __ATOMIC_ACQUIRE);
+}
+
+void TestBrowserPendingDispatch() {
+    // Real production Browser path: guest code holds one physical lane on the
+    // promoted backing's PairLock until the owner releases it, while the fast
+    // lane finishes after observing the held lane's published shared flag.
+    assert(ProbeLivePthreadCountJs() == 0);
+    constexpr uint32_t FastBound = 50'000'000;
+    constexpr uint32_t HoldBudget = 300'000'000;
+    constexpr uint64_t AtomicData = Data + 0x1000;
+    constexpr uint64_t PromoteCode = Code + 0x1000;
+    // Held guest publishes on the unpromoted flag page, then executes a real
+    // LDXP on the separately promoted backing; while the owner holds that
+    // backing's PairLock the wide load waits in PairGuard. After release the
+    // remaining block (store + SVC) is far below the 16K stop checkpoint.
+    alignas(4096) std::array<uint32_t, 1024> hold_code{
+        0x52800023, // movz w3, #1
+        0x889ffd43, // stlr w3, [x10]         published
+        0xc87f0c82, // ldxp x2, x3, [x4]      promoted backing gate
+        0x52800025, // movz w5, #1
+        0xb9000945, // str w5, [x10, #8]      success sentinel
+        0xd4000001, // svc #0
+    };
+    alignas(4096) std::array<uint32_t, 1024> fast_code{
+        0x88dffd44, // ldar w4, [x10]         published
+        0x350000c4, // cbnz w4, done
+        0xf100056b, // subs x11, x11, #1
+        0x54ffffa1, // b.ne loop
+        0x52800043, // movz w3, #2
+        0xb9000d43, // str w3, [x10, #12]     timeout marker
+        0x14000003, // b exit
+        0x52800025, // movz w5, #1
+        0xb9000d45, // str w5, [x10, #12]     observed marker
+        0xd4000001, // svc #0
+    };
+    alignas(4096) std::array<uint32_t, 1024> promote_code{
+        0xc87f0c82, // ldxp x2, x3, [x4]
+        0xd4000001, // svc #0
+    };
+    uint64_t tickets[16]{};
+    uint32_t ticket_count = 0;
+    auto note_ticket = [&](uint64_t ticket) {
+        assert(ticket != 0);
+        for (uint32_t i = 0; i < ticket_count; ++i)
+            assert(tickets[i] != ticket);
+        assert(ticket_count < 16);
+        tickets[ticket_count++] = ticket;
+    };
+    uint64_t previous_pool_ticket = 0;
+    for (uint32_t lane_count : {2u, 4u}) {
+        const uint32_t held_lane = lane_count - 1;
+        const uint32_t fast_lane = 0;
+        alignas(4096) std::array<uint32_t, 1024> shared{};
+        alignas(4096) std::array<uint64_t, 512> atomic_data{};
+        char error[256]{};
+        constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
+        auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+        auto* fast = X86_CreateForRun(run);
+        auto* held = X86_CreateForRun(run);
+        auto* stop = AArch64_CreateRoundStop();
+        assert(run && fast && held && stop);
+        auto map_common = [&](EmuState* engine, std::array<uint32_t, 1024>& code) {
+            AArch64_Reset(engine);
+            assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+            assert(AArch64_MemMapHostPage(engine, Data, shared.data(), 3 | 64));
+        };
+        map_common(fast, fast_code);
+        map_common(held, hold_code);
+        assert(AArch64_MemMapHostPage(held, PromoteCode, promote_code.data(), 5));
+        assert(AArch64_MemMapHostPage(held, AtomicData, atomic_data.data(), 3 | 64));
+        auto* pool = ProbeCreateBrowserPool(lane_count);
+        assert(pool);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(lane_count));
+        if (previous_pool_ticket != 0)
+            assert(AArch64_AdvanceBrowserRound(pool, previous_pool_ticket, 1) == -1);
+
+        // Promote the separate aligned atomic backing via a real LDXP service-2
+        // round and owner replay; reset stop before the hold round.
+        BrowserSmpSlice promote_slices[4]{};
+        promote_slices[held_lane].state = held;
+        promote_slices[held_lane].kernel.tid = 300 + static_cast<int32_t>(held_lane);
+        AArch64_RegWrite(held, 4, AtomicData);
+        AArch64_RegWrite(held, 32, PromoteCode);
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(ProbeRunBrowserRoundSync(pool, promote_slices, static_cast<int>(lane_count), 32, 0, stop, nullptr) == 1);
+        assert(promote_slices[held_lane].service == 2);
+        assert(AArch64_RegRead(held, 32) == PromoteCode);
+        assert(AArch64_RunSliceWithMemoryMode(held, 1, 1, 0) >= 0);
+        assert(AArch64_RegRead(held, 32) == PromoteCode + 4);
+        assert(AArch64_RegRead(held, 2) == 0 && AArch64_RegRead(held, 3) == 0);
+        assert(atomic_data[0] == 0 && atomic_data[1] == 0);
+        AArch64_BeginBudgetRound(stop, 0);
+
+        // Hold round setup: flag page remains unpromoted; only atomic_data
+        // is promoted so held's LDXP waits on its PairLock.
+        AArch64_RegWrite(held, 4, AtomicData);
+        AArch64_RegWrite(held, 10, Data);
+        AArch64_RegWrite(held, 32, Code);
+        AArch64_RegWrite(fast, 10, Data);
+        AArch64_RegWrite(fast, 11, FastBound);
+        AArch64_RegWrite(fast, 32, Code);
+        BrowserSmpSlice slices[4]{};
+        slices[fast_lane].state = fast;
+        slices[fast_lane].kernel.tid = 100 + static_cast<int32_t>(fast_lane);
+        slices[held_lane].state = held;
+        slices[held_lane].kernel.tid = 100 + static_cast<int32_t>(held_lane);
+
+        auto& gate_word = fiberish::PairLockFor(atomic_data.data()).held;
+        assert(gate_word.load(std::memory_order_relaxed) == 0);
+        gate_word.store(1, std::memory_order_release);
+        bool gate_held = true;
+        auto release_gate = [&] {
+            if (gate_held) {
+                gate_word.store(0, std::memory_order_release);
+                gate_held = false;
+            }
+        };
+        auto require_gate = [&](bool condition, const char* check) {
+            if (!condition) {
+                release_gate();
+                std::printf("[b28] pending-gate-failure lanes=%u check=%s\n", lane_count, check);
+                assert(condition);
+            }
+        };
+
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t ticket =
+            AArch64_BeginBrowserRound(pool, slices, static_cast<int>(lane_count), HoldBudget, 0, stop, nullptr);
+        if (!ticket)
+            std::printf("[b28] pending-begin failure lanes=%u\n", lane_count);
+        require_gate(ticket != 0, "begin");
+
+        int rc = 2;
+        for (uint64_t attempt = 0; attempt < 2'000'000; ++attempt) {
+            rc = AArch64_AdvanceBrowserRound(pool, ticket, 0);
+            if (rc != 2)
+                break;
+        }
+        if (rc != 3) {
+            std::printf("[b28] pending-first-advance lanes=%u rc=%d published=%u marker=%u fast_marker=%u\n",
+                        lane_count, rc, ProbeSharedLoad(&shared[0]), ProbeSharedLoad(&shared[2]),
+                        ProbeSharedLoad(&shared[3]));
+        }
+        require_gate(rc == 3, "first-advance");
+        // Fast completion processed while held is blocked in PairGuard; only
+        // completed fast slice fields and published shared flags are read.
+        require_gate(ProbeSharedLoad(&shared[0]) == 1, "published");
+        require_gate(ProbeSharedLoad(&shared[2]) == 0, "held-not-finished");
+        require_gate(ProbeSharedLoad(&shared[3]) == 1, "fast-marker");
+        require_gate(slices[fast_lane].executed_lane == fast_lane + 1, "fast-lane");
+        require_gate(slices[fast_lane].executed_work > 0, "fast-work");
+        require_gate(slices[fast_lane].service == 1, "fast-service");
+
+        require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 0) == 2, "no-progress-mode0");
+        require_gate(AArch64_AdvanceBrowserRound(pool, 0, 1) == -1, "zero-ticket");
+        require_gate(AArch64_AdvanceBrowserRound(pool, ticket + 1, 1) == -1, "wrong-ticket");
+        if (previous_pool_ticket != 0)
+            require_gate(AArch64_AdvanceBrowserRound(pool, previous_pool_ticket, 0) == -1, "foreign-ticket");
+        require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 3) == -1, "invalid-mode3");
+        require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 0xffffffffu) == -1, "invalid-mode-max");
+
+        require_gate(AArch64_BeginBrowserRound(pool, slices, static_cast<int>(lane_count), 64, 0, stop, nullptr) == 0,
+                     "overlap-same");
+        BrowserSmpSlice other[4]{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            other[i].state = i == fast_lane ? fast : i == held_lane ? held : nullptr;
+            other[i].kernel.tid = 700 + static_cast<int32_t>(i);
+            other[i].kernel.cpu = 33 + i;
+            other[i].continuation_limit = 9;
+            other[i].executed_lane = 44 + i;
+            other[i].executed_work = 55 + i;
+            other[i].round_max_us = 123 + i;
+            other[i].service = 8;
+        }
+        require_gate(AArch64_BeginBrowserRound(pool, other, static_cast<int>(lane_count), 64, 0, stop, nullptr) == 0,
+                     "overlap-other");
+        for (uint32_t i = 0; i < 4; ++i) {
+            require_gate(other[i].state == (i == fast_lane ? fast : i == held_lane ? held : nullptr), "sentinel-state");
+            require_gate(other[i].kernel.tid == 700 + static_cast<int32_t>(i), "sentinel-tid");
+            require_gate(other[i].kernel.cpu == 33 + i, "sentinel-cpu");
+            require_gate(other[i].continuation_limit == 9, "sentinel-limit");
+            require_gate(other[i].executed_lane == 44 + i, "sentinel-lane");
+            require_gate(other[i].executed_work == 55 + i, "sentinel-work");
+            require_gate(other[i].round_max_us == 123 + i, "sentinel-max-us");
+            require_gate(other[i].service == 8, "sentinel-service");
+        }
+        require_gate(ProbeSharedLoad(&shared[0]) == 1, "published-still");
+        require_gate(ProbeSharedLoad(&shared[2]) == 0, "held-still");
+        require_gate(ProbeSharedLoad(&shared[3]) == 1, "fast-still");
+
+        // Owner opens the promoted backing gate after verifying evidence.
+        release_gate();
+        note_ticket(ticket);
+        std::printf("[b28] browser pending dispatch progress lanes=%u held_lane=%u\n", lane_count, held_lane);
+        rc = AArch64_AdvanceBrowserRound(pool, ticket, 1);
+        if (rc != 1)
+            std::printf("[b28] pending-final-advance lanes=%u rc=%d marker=%u\n", lane_count, rc,
+                        ProbeSharedLoad(&shared[2]));
+        assert(rc == 1);
+        assert(ProbeSharedLoad(&shared[2]) == 1);
+        assert(slices[held_lane].executed_lane == held_lane + 1);
+        assert(slices[held_lane].executed_work > 0);
+        assert(slices[held_lane].service == 1);
+        // Stale/duplicate advance calls are rejected after terminal drain.
+        assert(AArch64_AdvanceBrowserRound(pool, ticket, 0) == -1);
+        assert(AArch64_AdvanceBrowserRound(pool, ticket, 1) == -1);
+        assert(AArch64_AdvanceBrowserRound(pool, ticket, 2) == -1);
+
+        // Zero active mask yields a valid, unique ticket that drains cleanly.
+        BrowserSmpSlice holes[4]{};
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t empty_ticket =
+            AArch64_BeginBrowserRound(pool, holes, static_cast<int>(lane_count), 16, 0, stop, nullptr);
+        assert(empty_ticket != 0);
+        note_ticket(empty_ticket);
+        assert(AArch64_AdvanceBrowserRound(pool, empty_ticket, 1) == 1);
+        assert(AArch64_AdvanceBrowserRound(pool, empty_ticket, 1) == -1);
+        assert(AArch64_AdvanceBrowserRound(pool, ticket, 1) == -1);
+
+        AArch64_DestroyBrowserPool(pool);
+        assert(ProbeLivePthreadCountJs() == 0);
+        previous_pool_ticket = ticket;
+        X86_Destroy(fast);
+        X86_Destroy(held);
+        AArch64_DestroyRoundStop(stop);
+        X86_DestroyRun(run);
+        std::printf("[b28] browser pending dispatch progress lanes=%u held_lane=%u\n", lane_count, held_lane);
+    }
+    assert(ticket_count == 4);
+    std::printf("[b28] browser pending dispatch ok lanes=2,4\n");
+}
+
+void TestBrowserActiveDestroy() {
+    assert(ProbeLivePthreadCountJs() == 0);
+    constexpr uint32_t DestroyBound = 2'000'000;
+    alignas(4096) std::array<uint32_t, 1024> code{
+        0x52800023, // movz w3, #1
+        0x889ffd43, // stlr w3, [x10]         started
+        0xf100056b, // subs x11, x11, #1
+        0x54ffffe1, // b.ne loop
+        0x52800025, // movz w5, #1
+        0xb9000945, // str w5, [x10, #8]      done
+        0xd4000001, // svc #0
+    };
+    for (uint32_t lane_count : {2u, 4u}) {
+        alignas(4096) std::array<uint32_t, 1024> shared{};
+        char error[256]{};
+        constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
+        auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+        auto* engine = X86_CreateForRun(run);
+        auto* stop = AArch64_CreateRoundStop();
+        assert(run && engine && stop);
+        AArch64_Reset(engine);
+        assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+        assert(AArch64_MemMapHostPage(engine, Data, shared.data(), 3 | 64));
+        AArch64_RegWrite(engine, 10, Data);
+        AArch64_RegWrite(engine, 11, DestroyBound);
+        AArch64_RegWrite(engine, 32, Code);
+        const uint32_t active_lane = lane_count - 1;
+        BrowserSmpSlice slices[4]{};
+        slices[active_lane].state = engine;
+        slices[active_lane].kernel.tid = 200 + static_cast<int32_t>(active_lane);
+        auto* pool = ProbeCreateBrowserPool(lane_count);
+        assert(pool);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(lane_count));
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t ticket =
+            AArch64_BeginBrowserRound(pool, slices, static_cast<int>(lane_count), 50'000'000, 0, stop, nullptr);
+        assert(ticket != 0);
+        bool started = false;
+        for (uint64_t attempt = 0; attempt < 100'000'000ull; ++attempt) {
+            if (ProbeSharedLoad(&shared[0]) == 1) {
+                started = true;
+                break;
+            }
+        }
+        if (!started)
+            std::printf("[b28] active-destroy-start-timeout lanes=%u\n", lane_count);
+        assert(started);
+        // Destroy while this submission is still active drains and joins;
+        // caller-owned slice/stop/code/shared storage stays alive throughout.
+        AArch64_DestroyBrowserPool(pool);
+        assert(ProbeLivePthreadCountJs() == 0);
+        auto* recreated = ProbeCreateBrowserPool(lane_count);
+        assert(recreated);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(lane_count));
+        assert(AArch64_AdvanceBrowserRound(recreated, ticket, 1) == -1);
+        AArch64_DestroyBrowserPool(recreated);
+        assert(ProbeLivePthreadCountJs() == 0);
+        X86_Destroy(engine);
+        AArch64_DestroyRoundStop(stop);
+        X86_DestroyRun(run);
+    }
+    std::printf("[b28] browser active destroy ok lanes=2,4\n");
 }
 #endif
 
@@ -1722,18 +2191,18 @@ void Measure(bool memory) {
         AArch64_RegWrite(engines[i], 32, Code);
     }
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, 1, Budget, 0, stop, nullptr));
+    assert(ProbeRunBrowserRoundSync(pool, slices, 1, Budget, 0, stop, nullptr));
     assert(slices[0].jit_installs && !slices[0].jit_peer_reuses);
     installs[0] += slices[0].jit_installs;
     AArch64_BeginBudgetRound(stop, 0);
-    assert(AArch64_RunBrowserRound(pool, slices, Lanes, Budget, 0, stop, nullptr));
+    assert(ProbeRunBrowserRoundSync(pool, slices, Lanes, Budget, 0, stop, nullptr));
     for (int i = 1; i < Lanes; ++i) {
         std::printf("lane %d peer modules %u\n", i, slices[i].jit_peer_reuses);
         assert(slices[i].jit_peer_reuses && !slices[i].jit_evictions);
         installs[i] += slices[i].jit_installs;
     }
     auto parallel = [&](int count) {
-        assert(AArch64_RunBrowserRound(pool, slices, count, Budget, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, slices, count, Budget, 0, stop, nullptr));
         for (int i = 0; i < count; ++i) {
             assert(!slices[i].service);
             installs[i] += slices[i].jit_installs;
@@ -1814,7 +2283,7 @@ void Measure(bool memory) {
         AArch64_RegWrite(engines[i], 0, 0);
         AArch64_RegWrite(engines[i], 32, Code);
         AArch64_BeginBudgetRound(stop, 0);
-        assert(AArch64_RunBrowserRound(pool, one, Lanes, Budget, 0, stop, nullptr));
+        assert(ProbeRunBrowserRoundSync(pool, one, Lanes, Budget, 0, stop, nullptr));
         assert(AArch64_RegRead(engines[i], 0) == Budget);
         assert(one[i].jit_installs == 1 && one[i].jit_peer_reuses == unsigned(i != 1));
     }
@@ -1873,9 +2342,12 @@ int main() {
     TestLinkedWorkerBlocks();
 #endif
     TestBrowserPoolRustAbi();
+    TestBrowserPoolRawRejectionAndReentrant();
     TestBrowserPoolProductionLifecycle();
     TestBrowserLeases();
     TestBrowserIndependentLaneJobs();
+    TestBrowserPendingDispatch();
+    TestBrowserActiveDestroy();
     const int rust_probe = fiber_smp_probe_run();
     std::printf("Rust thread probe returned %d\n", rust_probe);
     assert(rust_probe == 0);
