@@ -730,7 +730,8 @@ dotnet test Fiberish.Tests -c Release
 dotnet test Fiberish.Tests -p:AArch64Jit=ON
 dotnet test Fiberish.Tests -c Release -p:FiberI386Smp=true
 dotnet test Fiberish.Tests -c Release -p:AArch64Jit=ON -p:FiberI386Smp=true
-dotnet publish Podish.Cli -c Release -r osx-arm64 -p:AArch64Jit=ON -p:PublishAot=true -m:1
+MACOSX_DEPLOYMENT_TARGET=14.0 CFLAGS_aarch64_apple_darwin=-mmacosx-version-min=14.0 \
+    dotnet publish Podish.Cli -c Release -r osx-arm64 -p:AArch64Jit=ON -p:PublishAot=true -m:1
 cli=Podish.Cli/bin/aarch64-smp/Release/net12.0/osx-arm64/publish/Podish.Cli
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 1
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 2

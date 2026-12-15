@@ -72,7 +72,7 @@ thread. Measure host CPU cost separately from guest work.
 | 25 (async ioctl and SMP pool landed) | The host service owns queued async driver calls and each SMP lane has a dedicated thread | A guest exits while an ioctl remains pending. Tests exercise cancellation, saturation, partial startup, full four-worker capacity and teardown. Measure host CPU cost separately |
 | 26 (shared timer and signal state landed) | Native and Browser share the Rust timer wheel, timerfd state, signal queues, restart policy and exit epochs. The owner builds guest frames and wakes tasks. | [Lifecycle tests](../Fiberish.Tests/Core/SignalLifecycleTests.cs) cover stale signals after ID reuse. [Guest clock tests](../Fiberish.Tests/Syscalls/WaitSyscallTests.cs) check absolute deadlines immediately after wakeup. The [safe points guest](../tests/browser/smp/safe_points.py) checks timerfd order and counts. |
 | 27 (backing page retirement) | Protect backing pages across SMP execution and mapping changes with Rust reader epochs and per-address-space invalidation acknowledgments | [Lifetime tests](../Fiberish.Tests/Memory/MemoryLifetimeTests.cs) check unmap from sequence zero, fixed replacement, executable page discard, peer acknowledgment, fork and teardown. The safe points guest checks data and code reuse. |
-| 28 (bounded redispatch on both hosts) | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing and urgent stop. Repeat the [live checkpoint test](../tests/snapshots/test_browser_smp_live_checkpoint.py) at 2 and 4 vCPUs after integrating the dispatch changes. |
+| 28 (independent completion within one submission) | Retire and resubmit eligible jobs without waiting for all lanes. Keep the final rendezvous while task roots, stop words and memory grants are shared across the submission. Removing the remaining routine barrier requires moving those resources to independently owned jobs. | Verify independent dispatch, idle wakeups, work stealing and urgent stop. Repeat the [live checkpoint test](../tests/snapshots/test_browser_smp_live_checkpoint.py) at 2 and 4 vCPUs after integrating the dispatch changes. |
 
 Track task switches per owner visit, time spent waiting for peers and host
 service latency separately. Compare performance only against a separate
@@ -171,11 +171,29 @@ intermediate owner returns and urgent drains separately.
 The [Native tests](../Fiberish.Kernel/src/resident/cpu.rs) hold a peer
 while another lane continues its current task or steals an eligible
 ready task. They also exercise urgent ingress and expiration of the
-continuation window. Both production adapters drain outstanding jobs
-at the end of each owner submission. The owner still holds the managed
-roots and grants for the entire submission. Removing that final wait
-requires independently owned request buffers, task roots and memory
-grants that remain valid across owner visits.
+continuation window. Native uses `fk_cpu_pool_begin_v2` and
+`fk_cpu_pool_advance_v1`. A process-wide counter prevents a generation
+from being accepted by another pool. [Managed tests](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)
+exercise stale advances, reuse after release and disposal with a live job.
+The mixed i386 owner still stops AArch64 peers before invoking a managed
+callback.
+
+Both adapters allow one active submission per pool. Mode 0 checks for
+one completion, mode 1 waits for one and mode 2 stops new dispatches
+and drains existing jobs. A Native inline lane can execute one step
+during a check. An invalid ticket or mode returns `-1` without releasing
+anything. Pending results `2` and `3` distinguish no progress from one
+retired job. Only failure `0` and success `1` permit releasing the buffers.
+If an exception leaves a valid ticket outstanding, the owner requests an
+emergency drain. If the ABI cannot confirm that all workers have stopped
+using those resources, the host terminates to prevent unsafe reuse.
+
+The managed run queue still waits for the submission to drain before
+publishing effects or lending the same resources again. A later change
+must keep each job's task, CPU state, stop word and memory grants alive
+across owner visits and isolate shared mapping changes. Checkpoint,
+process teardown and changes to a shared address space still require
+explicit coordination.
 
 **Execution boundary.** Implement one versioned slice request and result
 contract with target-specific CPU entry points. Include task identity,
