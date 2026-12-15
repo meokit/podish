@@ -8,6 +8,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <semaphore>
 #include <thread>
 
@@ -196,6 +197,79 @@ static_assert(offsetof(BrowserSmpSlice, executed_lane) == 252);
 static_assert(offsetof(BrowserSmpSlice, executed_work) == 256);
 static_assert(offsetof(BrowserSmpSlice, round_max_us) == 260);
 
+// Local test mirror of the shared 80-byte StopTraceV1 ABI. Production keeps
+// its own definition; these asserts independently pin the wasm32 layout.
+struct ProbeStopTraceV1 {
+    uint32_t size;
+    uint32_t version;
+    uint32_t phase;
+    uint32_t reason;
+    uint64_t generation;
+    uint64_t initial_active_mask;
+    uint64_t observed_peer_mask;
+    uint64_t remaining_ticket_mask;
+    uint64_t duration_ns;
+    uint32_t terminal_state;
+    uint32_t failed;
+    uint32_t observed_lane;
+    int32_t logical_tid;
+    uint32_t observed_stop_bits;
+    uint32_t failed_lane;
+};
+constexpr uint32_t ProbeStopTraceVersion = 1;
+constexpr uint32_t ProbeStopTraceSize = 80;
+constexpr uint32_t ProbeStopTracePhaseRunning = 1;
+constexpr uint32_t ProbeStopTracePhaseTerminal = 2;
+constexpr uint32_t ProbeStopTraceReasonNone = 0;
+constexpr uint32_t ProbeStopTraceReasonNormal = 1;
+constexpr uint32_t ProbeStopTraceReasonService = 2;
+constexpr uint32_t ProbeStopTraceReasonFaultReplay = 3;
+constexpr uint32_t ProbeStopTraceReasonWait = 4;
+constexpr uint32_t ProbeStopTraceReasonUrgent = 5;
+constexpr uint32_t ProbeStopTraceReasonMode2 = 6;
+constexpr uint32_t ProbeStopTraceReasonFailed = 7;
+constexpr uint32_t ProbeStopTraceTerminalNone = 0;
+constexpr uint32_t ProbeStopTraceTerminalSuccess = 1;
+constexpr uint32_t ProbeStopTraceTerminalFailed = 2;
+constexpr uint32_t ProbeStopTraceLaneNone = 0xffffffffu;
+constexpr int32_t ProbeStopTraceTidNone = -1;
+static_assert(sizeof(ProbeStopTraceV1) == ProbeStopTraceSize);
+static_assert(alignof(ProbeStopTraceV1) == 8);
+static_assert(offsetof(ProbeStopTraceV1, size) == 0);
+static_assert(offsetof(ProbeStopTraceV1, version) == 4);
+static_assert(offsetof(ProbeStopTraceV1, phase) == 8);
+static_assert(offsetof(ProbeStopTraceV1, reason) == 12);
+static_assert(offsetof(ProbeStopTraceV1, generation) == 16);
+static_assert(offsetof(ProbeStopTraceV1, initial_active_mask) == 24);
+static_assert(offsetof(ProbeStopTraceV1, observed_peer_mask) == 32);
+static_assert(offsetof(ProbeStopTraceV1, remaining_ticket_mask) == 40);
+static_assert(offsetof(ProbeStopTraceV1, duration_ns) == 48);
+static_assert(offsetof(ProbeStopTraceV1, terminal_state) == 56);
+static_assert(offsetof(ProbeStopTraceV1, failed) == 60);
+static_assert(offsetof(ProbeStopTraceV1, observed_lane) == 64);
+static_assert(offsetof(ProbeStopTraceV1, logical_tid) == 68);
+static_assert(offsetof(ProbeStopTraceV1, observed_stop_bits) == 72);
+static_assert(offsetof(ProbeStopTraceV1, failed_lane) == 76);
+
+static ProbeStopTraceV1 ProbeStopTraceSentinel() {
+    ProbeStopTraceV1 out{};
+    std::memset(&out, 0xA5, sizeof(out));
+    return out;
+}
+static bool ProbeStopTraceUnchanged(const ProbeStopTraceV1& out) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&out);
+    for (size_t i = 0; i < sizeof(out); ++i)
+        if (bytes[i] != 0xA5)
+            return false;
+    return true;
+}
+static bool ProbeStopTraceBytesUnchanged(const uint8_t* bytes, size_t size) {
+    for (size_t i = 0; i < size; ++i)
+        if (bytes[i] != 0xA5)
+            return false;
+    return true;
+}
+
 extern "C" {
 void* fk_browser_pool_create(uint32_t lanes, const void* hooks, uint32_t* threads, int32_t* status);
 int32_t fk_browser_pool_destroy(void* handle);
@@ -204,6 +278,10 @@ uint64_t fk_browser_pool_begin(void* handle, uint32_t active_mask, uint32_t coun
 int32_t fk_browser_pool_advance(void* handle, uint64_t ticket, uint32_t mode);
 int32_t fk_browser_pool_failed_lane(void* handle);
 uint32_t fk_browser_pool_lanes(void* handle);
+int32_t fk_browser_pool_set_stop_trace_v1(void* handle, uint32_t enabled);
+int32_t fk_browser_pool_stop_trace_v1(void* handle, uint64_t ticket, void* out, uint32_t size);
+int AArch64_SetBrowserStopTraceV1(BrowserSmpPool* pool, uint32_t enabled);
+int AArch64_BrowserStopTraceV1(BrowserSmpPool* pool, uint64_t ticket, void* out, uint32_t size);
 void* fk_leases_new();
 void fk_leases_drop(void* leases);
 uint64_t fk_leases_begin(void* leases, const ProbeLeaseRoute* routes, size_t count, uint64_t active);
@@ -373,6 +451,20 @@ struct ProbePoolHookState {
     uint64_t reentrant_generation = 0;
     int reentrant_advance_rc = 0;
     uint64_t reentrant_begin_ticket = 0;
+    void* stop_trace_handle = nullptr;
+    int stop_trace_armed = 0;
+    int stop_trace_fired = 0;
+    uint64_t stop_trace_ticket = 0;
+    int stop_trace_snapshot_rc = 0;
+    int stop_trace_set_rc = 0;
+    ProbeStopTraceV1 stop_trace_output{};
+    int custom_result = 0;
+    uint32_t custom_exit = 0;
+    uint32_t custom_stop_requested = 0;
+    int32_t custom_service = 0;
+    uint64_t custom_deferred_interrupts = 0;
+    uint64_t custom_deferred_faults = 0;
+    int32_t custom_interrupt_vector = -1;
 };
 
 struct ProbePoolHooks {
@@ -604,6 +696,22 @@ extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t paylo
         return ProbeIndependentExecute(state, lane, payload, out);
     if (state && state->renew)
         return ProbeRenewExecute(state, lane, payload, out);
+    if (state && state->custom_result && lane < 4 && state->fail_lane < 0) {
+        if (out) {
+            out->accepted = 1u;
+            out->exit = state->custom_exit;
+            out->consumed_work = 1u;
+            out->stop_requested = state->custom_stop_requested;
+            out->deferred_interrupts = state->custom_deferred_interrupts;
+            out->deferred_faults = state->custom_deferred_faults;
+            out->service = state->custom_service;
+            out->interrupt_vector = state->custom_interrupt_vector;
+            out->promoted = 0u;
+            out->tid = 100 + static_cast<int32_t>(lane);
+            out->pinned_cpu = lane;
+        }
+        return 1;
+    }
     int ok = 0;
     if (state && lane < 4)
         ok = state->fail_lane >= 0 && lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
@@ -627,6 +735,14 @@ extern "C" int ProbePoolStopRequestedHook(void* context, uint32_t lane) {
         state->reentrant_begin_ticket =
             fk_browser_pool_begin(state->reentrant_handle, state->reentrant_mask, state->reentrant_count,
                                   state->reentrant_payload, nullptr, state->reentrant_generation);
+    }
+    if (__atomic_load_n(&state->stop_trace_armed, __ATOMIC_ACQUIRE) && state->stop_trace_handle &&
+        __atomic_exchange_n(&state->stop_trace_fired, 1, __ATOMIC_ACQ_REL) == 0) {
+        ProbeStopTraceV1 out = ProbeStopTraceSentinel();
+        state->stop_trace_snapshot_rc =
+            fk_browser_pool_stop_trace_v1(state->stop_trace_handle, state->stop_trace_ticket, &out, sizeof(out));
+        state->stop_trace_set_rc = fk_browser_pool_set_stop_trace_v1(state->stop_trace_handle, 0);
+        state->stop_trace_output = out;
     }
     return state->stop_requested_value;
 }
@@ -1104,9 +1220,12 @@ void TestWorkerFutex() {
         lane.kernel.owner = key.owner;
         lane.kernel.user_limit = uint64_t{1} << 39;
     }
+    slices[0].kernel.tid = 200;
+    slices[1].kernel.tid = 201;
 
     // A timed wait must return to the owner without registering a ticket.
     auto* first = slices[0].state;
+    auto* second = slices[1].state;
     slices[0].state = nullptr;
     auto& worker = slices[1];
     prepare(worker, 128, 7, Data + 64);
@@ -1145,6 +1264,52 @@ void TestWorkerFutex() {
     assert(fk_futex_count(table, key) == 0);
     assert(fk_futex_drain(table, key, &completion, 1) == 1 && completion.ticket == ticket && completion.drained);
     assert(fk_futex_drain(table, key, &completion, 1) == 0);
+
+    // Isolated single-active calls attribute service=3 PARK to WAIT and
+    // service=3 WAKE to SERVICE without racing wakers.
+    assert(AArch64_SetBrowserStopTraceV1(pool, 1) == 1);
+    auto run_traced = [&]() -> uint64_t {
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t traced_ticket = AArch64_BeginBrowserRound(pool, slices, 2, 1, 0, stop, nullptr);
+        assert(traced_ticket != 0);
+        int rc = 2;
+        for (uint32_t calls = 0; (rc == 2 || rc == 3) && calls < 100u; ++calls)
+            rc = AArch64_AdvanceBrowserRound(pool, traced_ticket, 1);
+        assert(rc == 1);
+        return traced_ticket;
+    };
+    slices[0].state = nullptr;
+    prepare(worker, 128, 7, 0);
+    const uint64_t park_ticket = run_traced();
+    const uint64_t isolated_ticket = worker.kernel.ticket;
+    assert(worker.service == 3 && isolated_ticket && worker.kernel.created == 1 && worker.kernel.address == address);
+    assert(AArch64_RegRead(worker.state, 0) == address && AArch64_RegRead(worker.state, 32) == Code + 4);
+    assert(fk_futex_count(table, key) == 1);
+    ProbeStopTraceV1 trace{};
+    assert(AArch64_BrowserStopTraceV1(pool, park_ticket, &trace, ProbeStopTraceSize) == 1);
+    assert(trace.phase == ProbeStopTracePhaseTerminal && trace.reason == ProbeStopTraceReasonWait &&
+           trace.generation == park_ticket && trace.initial_active_mask == 2 && trace.observed_peer_mask == 0 &&
+           trace.remaining_ticket_mask == 0 && trace.terminal_state == ProbeStopTraceTerminalSuccess &&
+           trace.failed == 0 && trace.observed_lane == 1 && trace.logical_tid == 201 && trace.observed_stop_bits == 1 &&
+           trace.failed_lane == ProbeStopTraceLaneNone);
+    slices[0].state = first;
+    slices[1].state = nullptr;
+    prepare(slices[0], 129, 1, 0);
+    const uint64_t wake_ticket = run_traced();
+    assert(slices[0].service == 3 && slices[0].kernel.woken == 1 && !slices[0].kernel.ticket);
+    assert(AArch64_RegRead(slices[0].state, 0) == 1);
+    trace = {};
+    assert(AArch64_BrowserStopTraceV1(pool, wake_ticket, &trace, ProbeStopTraceSize) == 1);
+    assert(trace.phase == ProbeStopTracePhaseTerminal && trace.reason == ProbeStopTraceReasonService &&
+           trace.generation == wake_ticket && trace.initial_active_mask == 1 && trace.observed_peer_mask == 0 &&
+           trace.remaining_ticket_mask == 0 && trace.terminal_state == ProbeStopTraceTerminalSuccess &&
+           trace.failed == 0 && trace.observed_lane == 0 && trace.logical_tid == 200 && trace.observed_stop_bits == 1 &&
+           trace.failed_lane == ProbeStopTraceLaneNone);
+    FutexCompletion isolated{};
+    assert(fk_futex_count(table, key) == 0);
+    assert(fk_futex_drain(table, key, &isolated, 1) == 1 && isolated.ticket == isolated_ticket && isolated.drained);
+    assert(fk_futex_drain(table, key, &isolated, 1) == 0);
+    slices[1].state = second;
     AArch64_DestroyBrowserPool(pool);
     AArch64_DestroyRoundStop(stop);
     for (auto& lane : slices)
@@ -1954,6 +2119,8 @@ void TestBrowserPendingDispatch() {
     constexpr uint32_t HoldBudget = 300'000'000;
     constexpr uint64_t AtomicData = Data + 0x1000;
     constexpr uint64_t PromoteCode = Code + 0x1000;
+    constexpr uint64_t ReplayCode = Code + 0x2000;
+    constexpr uint64_t WideData = Data + 0x2000;
     // Held guest publishes on the unpromoted flag page, then executes a real
     // LDXP on the separately promoted backing; while the owner holds that
     // backing's PairLock the wide load waits in PairGuard. After release the
@@ -1978,6 +2145,8 @@ void TestBrowserPendingDispatch() {
         0xb9000d45, // str w5, [x10, #12]     observed marker
         0xd4000001, // svc #0
     };
+    auto ldxp_wait_code = fast_code;
+    ldxp_wait_code[9] = 0xc87f0d82; // ldxp x2, x3, [x12] real owner replay
     alignas(4096) std::array<uint32_t, 1024> promote_code{
         0xc87f0c82, // ldxp x2, x3, [x4]
         0xd4000001, // svc #0
@@ -1995,8 +2164,10 @@ void TestBrowserPendingDispatch() {
     for (uint32_t lane_count : {2u, 4u}) {
         const uint32_t held_lane = lane_count - 1;
         const uint32_t fast_lane = 0;
+        const uint32_t pair_mask = (1u << fast_lane) | (1u << held_lane);
         alignas(4096) std::array<uint32_t, 1024> shared{};
         alignas(4096) std::array<uint64_t, 512> atomic_data{};
+        alignas(4096) std::array<uint64_t, 512> wide_data{};
         char error[256]{};
         constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
         auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
@@ -2011,6 +2182,8 @@ void TestBrowserPendingDispatch() {
         };
         map_common(fast, fast_code);
         map_common(held, hold_code);
+        assert(AArch64_MemMapHostPage(fast, ReplayCode, ldxp_wait_code.data(), 5));
+        assert(AArch64_MemMapHostPage(fast, WideData, wide_data.data(), 3 | 64));
         assert(AArch64_MemMapHostPage(held, PromoteCode, promote_code.data(), 5));
         assert(AArch64_MemMapHostPage(held, AtomicData, atomic_data.data(), 3 | 64));
         auto* pool = ProbeCreateBrowserPool(lane_count);
@@ -2018,6 +2191,11 @@ void TestBrowserPendingDispatch() {
         assert(ProbeLivePthreadCountJs() == static_cast<int>(lane_count));
         if (previous_pool_ticket != 0)
             assert(AArch64_AdvanceBrowserRound(pool, previous_pool_ticket, 1) == -1);
+        ProbeStopTraceV1 trace = ProbeStopTraceSentinel();
+        assert(AArch64_SetBrowserStopTraceV1(pool, 2) == 0);
+        assert(AArch64_BrowserStopTraceV1(pool, 1, &trace, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceUnchanged(trace));
+        assert(AArch64_SetBrowserStopTraceV1(pool, 1) == 1);
 
         // Promote the separate aligned atomic backing via a real LDXP service-2
         // round and owner replay; reset stop before the hold round.
@@ -2027,9 +2205,30 @@ void TestBrowserPendingDispatch() {
         AArch64_RegWrite(held, 4, AtomicData);
         AArch64_RegWrite(held, 32, PromoteCode);
         AArch64_BeginBudgetRound(stop, 0);
-        assert(ProbeRunBrowserRoundSync(pool, promote_slices, static_cast<int>(lane_count), 32, 0, stop, nullptr) == 1);
+        const uint64_t promote_ticket =
+            AArch64_BeginBrowserRound(pool, promote_slices, static_cast<int>(lane_count), 32, 0, stop, nullptr);
+        assert(promote_ticket != 0);
+        int promote_rc = 2;
+        for (uint32_t calls = 0; (promote_rc == 2 || promote_rc == 3) && calls < 100u; ++calls)
+            promote_rc = AArch64_AdvanceBrowserRound(pool, promote_ticket, 1);
+        assert(promote_rc == 1);
         assert(promote_slices[held_lane].service == 2);
         assert(AArch64_RegRead(held, 32) == PromoteCode);
+        trace = {};
+        assert(AArch64_BrowserStopTraceV1(pool, promote_ticket, &trace, ProbeStopTraceSize) == 1);
+        assert(trace.size == ProbeStopTraceSize && trace.version == ProbeStopTraceVersion);
+        assert(trace.phase == ProbeStopTracePhaseTerminal);
+        assert(trace.reason == ProbeStopTraceReasonFaultReplay);
+        assert(trace.generation == promote_ticket);
+        assert(trace.initial_active_mask == (1u << held_lane));
+        assert(trace.observed_peer_mask == 0);
+        assert(trace.remaining_ticket_mask == 0);
+        assert(trace.terminal_state == ProbeStopTraceTerminalSuccess);
+        assert(trace.failed == 0);
+        assert(trace.observed_lane == held_lane);
+        assert(trace.logical_tid == 300 + static_cast<int32_t>(held_lane));
+        assert(trace.observed_stop_bits == 1);
+        assert(trace.failed_lane == ProbeStopTraceLaneNone);
         assert(AArch64_RunSliceWithMemoryMode(held, 1, 1, 0) >= 0);
         assert(AArch64_RegRead(held, 32) == PromoteCode + 4);
         assert(AArch64_RegRead(held, 2) == 0 && AArch64_RegRead(held, 3) == 0);
@@ -2096,6 +2295,51 @@ void TestBrowserPendingDispatch() {
         require_gate(slices[fast_lane].executed_work > 0, "fast-work");
         require_gate(slices[fast_lane].service == 1, "fast-service");
 
+        trace = {};
+        require_gate(AArch64_BrowserStopTraceV1(pool, ticket, &trace, ProbeStopTraceSize) == 1, "trace-partial");
+        require_gate(
+            trace.phase == ProbeStopTracePhaseRunning && trace.reason == ProbeStopTraceReasonService &&
+                trace.generation == ticket && trace.initial_active_mask == pair_mask &&
+                trace.observed_peer_mask == (1u << held_lane) && trace.remaining_ticket_mask == (1u << held_lane) &&
+                trace.terminal_state == ProbeStopTraceTerminalNone && trace.failed == 0 &&
+                trace.observed_lane == fast_lane && trace.logical_tid == 100 + static_cast<int32_t>(fast_lane) &&
+                trace.observed_stop_bits == 1 && trace.failed_lane == ProbeStopTraceLaneNone,
+            "trace-partial-fields");
+        ProbeStopTraceV1 previous{};
+        require_gate(AArch64_BrowserStopTraceV1(pool, promote_ticket, &previous, ProbeStopTraceSize) == 1,
+                     "trace-previous");
+        require_gate(previous.phase == ProbeStopTracePhaseTerminal &&
+                         previous.reason == ProbeStopTraceReasonFaultReplay && previous.generation == promote_ticket &&
+                         previous.terminal_state == ProbeStopTraceTerminalSuccess,
+                     "trace-previous-fields");
+        require_gate(AArch64_SetBrowserStopTraceV1(pool, 0) == 0, "trace-set-active");
+        ProbeStopTraceV1 sentinel = ProbeStopTraceSentinel();
+        trace = sentinel;
+        require_gate(AArch64_BrowserStopTraceV1(pool, ticket, nullptr, ProbeStopTraceSize) == 0, "trace-null-out");
+        require_gate(AArch64_BrowserStopTraceV1(pool, 0, &trace, ProbeStopTraceSize) == 0 &&
+                         ProbeStopTraceUnchanged(trace),
+                     "trace-zero-generation");
+        trace = sentinel;
+        require_gate(AArch64_BrowserStopTraceV1(pool, ticket + 777777, &trace, ProbeStopTraceSize) == 0 &&
+                         ProbeStopTraceUnchanged(trace),
+                     "trace-foreign-generation");
+        for (uint32_t bad_size : {0u, 1u, 79u, 81u, 128u, 0xffffffffu}) {
+            std::array<uint8_t, 128> bytes{};
+            bytes.fill(0xA5);
+            require_gate(AArch64_BrowserStopTraceV1(pool, ticket, bytes.data(), bad_size) == 0 &&
+                             ProbeStopTraceBytesUnchanged(bytes.data(), bytes.size()),
+                         "trace-invalid-size");
+        }
+        alignas(8) std::array<uint8_t, 96> misaligned{};
+        misaligned.fill(0xA5);
+        require_gate(AArch64_BrowserStopTraceV1(pool, ticket, misaligned.data() + 1, ProbeStopTraceSize) == 0 &&
+                         ProbeStopTraceBytesUnchanged(misaligned.data(), misaligned.size()),
+                     "trace-misaligned-output");
+        ProbeStopTraceV1 still{};
+        require_gate(AArch64_BrowserStopTraceV1(pool, ticket, &still, ProbeStopTraceSize) == 1 &&
+                         still.phase == ProbeStopTracePhaseRunning && still.reason == ProbeStopTraceReasonService,
+                     "trace-still-enabled");
+
         require_gate(AArch64_AdvanceBrowserRound(pool, ticket, 0) == 2, "no-progress-mode0");
         require_gate(AArch64_AdvanceBrowserRound(pool, 0, 1) == -1, "zero-ticket");
         require_gate(AArch64_AdvanceBrowserRound(pool, ticket + 1, 1) == -1, "wrong-ticket");
@@ -2146,6 +2390,30 @@ void TestBrowserPendingDispatch() {
         assert(slices[held_lane].executed_lane == held_lane + 1);
         assert(slices[held_lane].executed_work > 0);
         assert(slices[held_lane].service == 1);
+        trace = {};
+        assert(AArch64_BrowserStopTraceV1(pool, ticket, &trace, ProbeStopTraceSize) == 1);
+        assert(trace.size == ProbeStopTraceSize && trace.version == ProbeStopTraceVersion);
+        assert(trace.phase == ProbeStopTracePhaseTerminal);
+        assert(trace.reason == ProbeStopTraceReasonService);
+        assert(trace.generation == ticket);
+        assert(trace.initial_active_mask == pair_mask);
+        assert(trace.observed_peer_mask == (1u << held_lane));
+        assert(trace.remaining_ticket_mask == (1u << held_lane));
+        assert(trace.terminal_state == ProbeStopTraceTerminalSuccess);
+        assert(trace.failed == 0);
+        assert(trace.observed_lane == fast_lane);
+        assert(trace.logical_tid == 100 + static_cast<int32_t>(fast_lane));
+        assert(trace.observed_stop_bits == 1);
+        assert(trace.failed_lane == ProbeStopTraceLaneNone);
+        ProbeStopTraceV1 repeat{};
+        assert(AArch64_BrowserStopTraceV1(pool, ticket, &repeat, ProbeStopTraceSize) == 1);
+        assert(std::memcmp(&trace, &repeat, sizeof(trace)) == 0);
+        misaligned.fill(0xA5);
+        assert(AArch64_BrowserStopTraceV1(pool, ticket, misaligned.data() + 1, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceBytesUnchanged(misaligned.data(), misaligned.size()));
+        trace = sentinel;
+        assert(AArch64_BrowserStopTraceV1(pool, promote_ticket, &trace, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceUnchanged(trace));
         // Stale/duplicate advance calls are rejected after terminal drain.
         assert(AArch64_AdvanceBrowserRound(pool, ticket, 0) == -1);
         assert(AArch64_AdvanceBrowserRound(pool, ticket, 1) == -1);
@@ -2158,7 +2426,23 @@ void TestBrowserPendingDispatch() {
             AArch64_BeginBrowserRound(pool, holes, static_cast<int>(lane_count), 16, 0, stop, nullptr);
         assert(empty_ticket != 0);
         note_ticket(empty_ticket);
+        trace = {};
+        assert(AArch64_BrowserStopTraceV1(pool, empty_ticket, &trace, ProbeStopTraceSize) == 1);
+        assert(trace.phase == ProbeStopTracePhaseRunning && trace.reason == ProbeStopTraceReasonNone &&
+               trace.generation == empty_ticket && trace.initial_active_mask == 0 && trace.observed_peer_mask == 0 &&
+               trace.remaining_ticket_mask == 0 && trace.duration_ns == 0 &&
+               trace.terminal_state == ProbeStopTraceTerminalNone && trace.failed == 0 &&
+               trace.observed_lane == ProbeStopTraceLaneNone && trace.logical_tid == ProbeStopTraceTidNone &&
+               trace.observed_stop_bits == 0 && trace.failed_lane == ProbeStopTraceLaneNone);
         assert(AArch64_AdvanceBrowserRound(pool, empty_ticket, 1) == 1);
+        trace = {};
+        assert(AArch64_BrowserStopTraceV1(pool, empty_ticket, &trace, ProbeStopTraceSize) == 1);
+        assert(trace.phase == ProbeStopTracePhaseTerminal && trace.reason == ProbeStopTraceReasonNormal &&
+               trace.generation == empty_ticket && trace.initial_active_mask == 0 && trace.observed_peer_mask == 0 &&
+               trace.remaining_ticket_mask == 0 && trace.duration_ns == 0 &&
+               trace.terminal_state == ProbeStopTraceTerminalSuccess && trace.failed == 0 &&
+               trace.observed_lane == ProbeStopTraceLaneNone && trace.logical_tid == ProbeStopTraceTidNone &&
+               trace.observed_stop_bits == 0 && trace.failed_lane == ProbeStopTraceLaneNone);
         assert(AArch64_AdvanceBrowserRound(pool, empty_ticket, 1) == -1);
         assert(AArch64_AdvanceBrowserRound(pool, ticket, 1) == -1);
         // Real C++ API mode 3 on a valid zero-active ticket is accepted and
@@ -2172,6 +2456,94 @@ void TestBrowserPendingDispatch() {
         assert(AArch64_AdvanceBrowserRound(pool, empty_renew_ticket, 3) == -1);
         assert(AArch64_AdvanceBrowserRound(pool, ticket, 3) == -1);
 
+        // Real deterministic pending-dispatch LDXP replay: the fast lane waits
+        // for the held lane's publication, then triggers a real wide-atomic
+        // owner-replay fault while the held lane stays in PairGuard.
+        shared.fill(0);
+        AArch64_RegWrite(held, 4, AtomicData);
+        AArch64_RegWrite(held, 10, Data);
+        AArch64_RegWrite(held, 32, Code);
+        AArch64_RegWrite(fast, 12, WideData);
+        AArch64_RegWrite(fast, 10, Data);
+        AArch64_RegWrite(fast, 11, FastBound);
+        AArch64_RegWrite(fast, 32, ReplayCode);
+        assert(gate_word.load(std::memory_order_relaxed) == 0);
+        gate_word.store(1, std::memory_order_release);
+        gate_held = true;
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t replay_ticket =
+            AArch64_BeginBrowserRound(pool, slices, static_cast<int>(lane_count), HoldBudget, 0, stop, nullptr);
+        require_gate(replay_ticket != 0, "trace-replay-begin");
+        int replay_rc = 2;
+        for (uint64_t attempt = 0; attempt < 2'000'000ull; ++attempt) {
+            replay_rc = AArch64_AdvanceBrowserRound(pool, replay_ticket, 0);
+            if (replay_rc != 2)
+                break;
+        }
+        require_gate(replay_rc == 3, "trace-replay-first-advance");
+        require_gate(ProbeSharedLoad(&shared[0]) == 1, "trace-replay-published");
+        require_gate(ProbeSharedLoad(&shared[2]) == 0, "trace-replay-held-blocked");
+        require_gate(ProbeSharedLoad(&shared[3]) == 1, "trace-replay-fast-marker");
+        require_gate(slices[fast_lane].service == 2, "trace-replay-fast-service");
+        trace = {};
+        require_gate(AArch64_BrowserStopTraceV1(pool, replay_ticket, &trace, ProbeStopTraceSize) == 1,
+                     "trace-replay-partial");
+        require_gate(
+            trace.phase == ProbeStopTracePhaseRunning && trace.reason == ProbeStopTraceReasonFaultReplay &&
+                trace.generation == replay_ticket && trace.initial_active_mask == pair_mask &&
+                trace.observed_peer_mask == (1u << held_lane) && trace.remaining_ticket_mask == (1u << held_lane) &&
+                trace.terminal_state == ProbeStopTraceTerminalNone && trace.failed == 0 &&
+                trace.observed_lane == fast_lane && trace.logical_tid == 100 + static_cast<int32_t>(fast_lane) &&
+                trace.observed_stop_bits == 1 && trace.failed_lane == ProbeStopTraceLaneNone,
+            "trace-replay-partial-fields");
+        release_gate();
+        note_ticket(replay_ticket);
+        int replay_drain_rc = 2;
+        for (uint32_t calls = 0; (replay_drain_rc == 2 || replay_drain_rc == 3) && calls < 100u; ++calls)
+            replay_drain_rc = AArch64_AdvanceBrowserRound(pool, replay_ticket, 1);
+        require_gate(replay_drain_rc == 1, "trace-replay-drain");
+        trace = {};
+        assert(AArch64_BrowserStopTraceV1(pool, replay_ticket, &trace, ProbeStopTraceSize) == 1);
+        assert(trace.phase == ProbeStopTracePhaseTerminal);
+        assert(trace.reason == ProbeStopTraceReasonFaultReplay);
+        assert(trace.generation == replay_ticket);
+        assert(trace.initial_active_mask == pair_mask);
+        assert(trace.observed_peer_mask == (1u << held_lane));
+        assert(trace.remaining_ticket_mask == (1u << held_lane));
+        assert(trace.terminal_state == ProbeStopTraceTerminalSuccess);
+        assert(trace.failed == 0);
+        assert(trace.observed_lane == fast_lane);
+        assert(trace.logical_tid == 100 + static_cast<int32_t>(fast_lane));
+        assert(trace.observed_stop_bits == 1);
+        assert(trace.failed_lane == ProbeStopTraceLaneNone);
+        trace = sentinel;
+        assert(AArch64_BrowserStopTraceV1(pool, ticket, &trace, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceUnchanged(trace));
+
+        AArch64_BeginBudgetRound(stop, 0);
+        const uint64_t empty_mode2 =
+            AArch64_BeginBrowserRound(pool, holes, static_cast<int>(lane_count), 16, 0, stop, nullptr);
+        assert(empty_mode2 != 0);
+        note_ticket(empty_mode2);
+        assert(AArch64_AdvanceBrowserRound(pool, empty_mode2, 2) == 1);
+        trace = {};
+        assert(AArch64_BrowserStopTraceV1(pool, empty_mode2, &trace, ProbeStopTraceSize) == 1);
+        assert(trace.phase == ProbeStopTracePhaseTerminal && trace.reason == ProbeStopTraceReasonNormal &&
+               trace.generation == empty_mode2 && trace.initial_active_mask == 0 && trace.observed_peer_mask == 0 &&
+               trace.remaining_ticket_mask == 0 && trace.duration_ns == 0 &&
+               trace.terminal_state == ProbeStopTraceTerminalSuccess && trace.failed == 0 &&
+               trace.observed_lane == ProbeStopTraceLaneNone && trace.logical_tid == ProbeStopTraceTidNone &&
+               trace.observed_stop_bits == 0 && trace.failed_lane == ProbeStopTraceLaneNone);
+        assert(AArch64_SetBrowserStopTraceV1(pool, 0) == 1);
+        trace = sentinel;
+        assert(AArch64_BrowserStopTraceV1(pool, empty_mode2, &trace, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceUnchanged(trace));
+        assert(AArch64_SetBrowserStopTraceV1(pool, 1) == 1);
+        trace = sentinel;
+        assert(AArch64_BrowserStopTraceV1(pool, empty_mode2, &trace, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceUnchanged(trace));
+        assert(AArch64_SetBrowserStopTraceV1(pool, 0) == 1);
+
         AArch64_DestroyBrowserPool(pool);
         assert(ProbeLivePthreadCountJs() == 0);
         previous_pool_ticket = ticket;
@@ -2181,7 +2553,7 @@ void TestBrowserPendingDispatch() {
         X86_DestroyRun(run);
         std::printf("[b28] browser pending dispatch progress lanes=%u held_lane=%u\n", lane_count, held_lane);
     }
-    assert(ticket_count == 6);
+    assert(ticket_count == 10);
     std::printf("[b28] browser cpp mode3 zero-active ok lanes=2,4\n");
     std::printf("[b28] browser pending dispatch ok lanes=2,4\n");
 }
@@ -2813,6 +3185,369 @@ void TestBrowserMode3Renewal() {
     std::printf("[b28] browser mode3 stop negative ok lanes=2,4\n");
     std::printf("[b28] browser mode3 retire closure ok lanes=2\n");
 }
+
+void TestBrowserStopTraceRaw() {
+    assert(ProbeLivePthreadCountJs() == 0);
+    ProbeStopTraceV1 out = ProbeStopTraceSentinel();
+    assert(fk_browser_pool_set_stop_trace_v1(nullptr, 1) == 0);
+    assert(fk_browser_pool_stop_trace_v1(nullptr, 1, &out, ProbeStopTraceSize) == 0);
+    assert(ProbeStopTraceUnchanged(out));
+    assert(AArch64_SetBrowserStopTraceV1(nullptr, 1) == 0);
+    out = ProbeStopTraceSentinel();
+    assert(AArch64_BrowserStopTraceV1(nullptr, 1, &out, ProbeStopTraceSize) == 0);
+    assert(ProbeStopTraceUnchanged(out));
+
+    auto init_targets = [](BrowserSmpSlice* targets, uint32_t lanes) {
+        for (uint32_t i = 0; i < 4; ++i)
+            targets[i] = {};
+        for (uint32_t i = 0; i < lanes; ++i) {
+            targets[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x7000} * (i + 1));
+            targets[i].kernel.tid = 100 + static_cast<int32_t>(i);
+            targets[i].kernel.enabled = 0;
+            targets[i].continuation_limit = 0;
+            targets[i].round_max_us = 0;
+        }
+    };
+    auto make_raw_pool = [](uint32_t lanes, ProbePoolHookState& state, uint32_t* threads) {
+        state.owner_thread = ProbeThreadId();
+        auto hooks = ProbePoolHooksFor(&state);
+        int32_t status = -1;
+        void* pool = fk_browser_pool_create(lanes, &hooks, threads, &status);
+        assert(pool && status == 1);
+        return pool;
+    };
+    uint64_t next_generation = 1;
+    auto take_generation = [&]() { return next_generation++; };
+    auto snapshot = [](void* pool, uint64_t ticket, ProbeStopTraceV1* value) {
+        return fk_browser_pool_stop_trace_v1(pool, ticket, value, ProbeStopTraceSize);
+    };
+    auto expect_running = [&](const ProbeStopTraceV1& s, uint64_t generation, uint64_t active_mask) {
+        assert(s.size == ProbeStopTraceSize);
+        assert(s.version == ProbeStopTraceVersion);
+        assert(s.phase == ProbeStopTracePhaseRunning);
+        assert(s.reason == ProbeStopTraceReasonNone);
+        assert(s.generation == generation);
+        assert(s.initial_active_mask == active_mask);
+        assert(s.observed_peer_mask == 0);
+        assert(s.remaining_ticket_mask == 0);
+        assert(s.duration_ns == 0);
+        assert(s.terminal_state == ProbeStopTraceTerminalNone);
+        assert(s.failed == 0);
+        assert(s.observed_lane == ProbeStopTraceLaneNone);
+        assert(s.logical_tid == ProbeStopTraceTidNone);
+        assert(s.observed_stop_bits == 0);
+        assert(s.failed_lane == ProbeStopTraceLaneNone);
+    };
+    auto expect_normal_terminal = [&](const ProbeStopTraceV1& s, uint64_t generation, uint64_t active_mask) {
+        assert(s.size == ProbeStopTraceSize);
+        assert(s.version == ProbeStopTraceVersion);
+        assert(s.phase == ProbeStopTracePhaseTerminal);
+        assert(s.reason == ProbeStopTraceReasonNormal);
+        assert(s.generation == generation);
+        assert(s.initial_active_mask == active_mask);
+        assert(s.observed_peer_mask == 0);
+        assert(s.remaining_ticket_mask == 0);
+        assert(s.duration_ns == 0);
+        assert(s.terminal_state == ProbeStopTraceTerminalSuccess);
+        assert(s.failed == 0);
+        assert(s.observed_lane == ProbeStopTraceLaneNone);
+        assert(s.logical_tid == ProbeStopTraceTidNone);
+        assert(s.observed_stop_bits == 0);
+        assert(s.failed_lane == ProbeStopTraceLaneNone);
+    };
+    auto expect_cause_terminal = [&](const ProbeStopTraceV1& s, uint64_t generation, uint64_t active_mask,
+                                     uint32_t reason, uint32_t lane, int32_t tid, uint64_t peer_mask,
+                                     uint64_t remaining_mask, uint32_t stop_bits, uint32_t failed = 0,
+                                     uint32_t failed_lane = ProbeStopTraceLaneNone) {
+        assert(s.size == ProbeStopTraceSize);
+        assert(s.version == ProbeStopTraceVersion);
+        assert(s.phase == ProbeStopTracePhaseTerminal);
+        assert(s.reason == reason);
+        assert(s.generation == generation);
+        assert(s.initial_active_mask == active_mask);
+        assert(s.observed_peer_mask == peer_mask);
+        assert(s.remaining_ticket_mask == remaining_mask);
+        assert(s.terminal_state == (failed ? ProbeStopTraceTerminalFailed : ProbeStopTraceTerminalSuccess));
+        assert(s.failed == failed);
+        assert(s.observed_lane == lane);
+        assert(s.logical_tid == tid);
+        assert(s.observed_stop_bits == stop_bits);
+        assert(s.failed_lane == failed_lane);
+    };
+
+    for (uint32_t lane_count : {2u, 4u}) {
+        ProbePoolHookState state{};
+        uint32_t threads[4]{};
+        void* pool = make_raw_pool(lane_count, state, threads);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(lane_count));
+        BrowserSmpSlice slices[4]{};
+        init_targets(slices, lane_count);
+
+        // Disabled pools validate invalid enable values and reject snapshots
+        // without touching caller output, including after a completed round.
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 2) == 0);
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 0xffffffffu) == 0);
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, 1, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        const uint64_t disabled_ticket =
+            fk_browser_pool_begin(pool, 1u, lane_count, reinterpret_cast<size_t>(slices), nullptr, take_generation());
+        assert(disabled_ticket != 0);
+        assert(fk_browser_pool_advance(pool, disabled_ticket, 1) == 1);
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, disabled_ticket, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 1) == 1);
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, disabled_ticket, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+
+        // Active partial, active-only set rejection, invalid pointers/sizes,
+        // foreign tickets, and terminal normal fields.
+        init_targets(slices, lane_count);
+        const uint64_t t1 =
+            fk_browser_pool_begin(pool, 1u, lane_count, reinterpret_cast<size_t>(slices), nullptr, take_generation());
+        assert(t1 != 0 && t1 != disabled_ticket);
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 0) == 0);
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 1) == 0);
+        out = ProbeStopTraceSentinel();
+        assert(fk_browser_pool_stop_trace_v1(pool, t1, nullptr, ProbeStopTraceSize) == 0);
+        assert(snapshot(pool, 0, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(nullptr, t1, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, t1 + 424242, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        std::array<uint8_t, 128> bytes{};
+        for (uint32_t bad_size : {0u, 1u, 79u, 81u, 128u, 0xffffffffu}) {
+            bytes.fill(0xA5);
+            assert(fk_browser_pool_stop_trace_v1(pool, t1, bytes.data(), bad_size) == 0);
+            assert(ProbeStopTraceBytesUnchanged(bytes.data(), bytes.size()));
+        }
+        alignas(8) std::array<uint8_t, 96> misaligned{};
+        misaligned.fill(0xA5);
+        assert(fk_browser_pool_stop_trace_v1(pool, t1, misaligned.data() + 1, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceBytesUnchanged(misaligned.data(), misaligned.size()));
+        out = {};
+        assert(snapshot(pool, t1, &out) == 1);
+        expect_running(out, t1, 1);
+        assert(fk_browser_pool_advance(pool, t1, 1) == 1);
+        out = {};
+        assert(snapshot(pool, t1, &out) == 1);
+        expect_normal_terminal(out, t1, 1);
+        misaligned.fill(0xA5);
+        assert(fk_browser_pool_stop_trace_v1(pool, t1, misaligned.data() + 1, ProbeStopTraceSize) == 0);
+        assert(ProbeStopTraceBytesUnchanged(misaligned.data(), misaligned.size()));
+
+        // A newer active generation exposes both its partial and the previous
+        // last terminal; once the newer generation finishes, the older one is
+        // stale. Changing enable state clears the retained terminal.
+        init_targets(slices, lane_count);
+        const uint64_t t2 =
+            fk_browser_pool_begin(pool, 1u, lane_count, reinterpret_cast<size_t>(slices), nullptr, take_generation());
+        assert(t2 != 0 && t2 != t1);
+        out = {};
+        assert(snapshot(pool, t2, &out) == 1);
+        expect_running(out, t2, 1);
+        out = {};
+        assert(snapshot(pool, t1, &out) == 1);
+        expect_normal_terminal(out, t1, 1);
+        assert(fk_browser_pool_advance(pool, t2, 1) == 1);
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, t1, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        out = {};
+        assert(snapshot(pool, t2, &out) == 1);
+        expect_normal_terminal(out, t2, 1);
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 0) == 1);
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, t2, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+        assert(fk_browser_pool_set_stop_trace_v1(pool, 1) == 1);
+        out = ProbeStopTraceSentinel();
+        assert(snapshot(pool, t2, &out) == 0);
+        assert(ProbeStopTraceUnchanged(out));
+
+        // Owner callback reentrancy sees the busy owner gate and rejects
+        // snapshot/disable without mutating output or recorded state.
+        init_targets(slices, lane_count);
+        const uint64_t t3 =
+            fk_browser_pool_begin(pool, 1u, lane_count, reinterpret_cast<size_t>(slices), nullptr, take_generation());
+        assert(t3 != 0);
+        state.stop_trace_handle = pool;
+        state.stop_trace_ticket = t3;
+        state.stop_trace_armed = 1;
+        state.stop_trace_fired = 0;
+        state.stop_trace_output = ProbeStopTraceSentinel();
+        assert(fk_browser_pool_advance(pool, t3, 1) == 1);
+        __atomic_store_n(&state.stop_trace_armed, 0, __ATOMIC_RELEASE);
+        assert(state.stop_trace_fired == 1);
+        assert(state.stop_trace_snapshot_rc == 0);
+        assert(state.stop_trace_set_rc == 0);
+        assert(ProbeStopTraceUnchanged(state.stop_trace_output));
+        out = {};
+        assert(snapshot(pool, t3, &out) == 1);
+        expect_normal_terminal(out, t3, 1);
+        assert(fk_browser_pool_destroy(pool) == 1);
+        assert(ProbeLivePthreadCountJs() == 0);
+
+        // Mode 2 with outstanding work is owner-caused with no lane/TID; an
+        // empty active mask remains normal through mode 2 and mode 1 partial.
+        {
+            ProbePoolHookState mode_state{};
+            uint32_t mode_threads[4]{};
+            void* mode_pool = make_raw_pool(lane_count, mode_state, mode_threads);
+            assert(fk_browser_pool_set_stop_trace_v1(mode_pool, 1) == 1);
+            BrowserSmpSlice mode_slices[4]{};
+            init_targets(mode_slices, lane_count);
+            const uint64_t mode_ticket = fk_browser_pool_begin(
+                mode_pool, 1u, lane_count, reinterpret_cast<size_t>(mode_slices), nullptr, take_generation());
+            assert(mode_ticket != 0);
+            assert(fk_browser_pool_advance(mode_pool, mode_ticket, 2) == 1);
+            out = {};
+            assert(snapshot(mode_pool, mode_ticket, &out) == 1);
+            expect_cause_terminal(out, mode_ticket, 1, ProbeStopTraceReasonMode2, ProbeStopTraceLaneNone,
+                                  ProbeStopTraceTidNone, 1, 1, 0);
+            BrowserSmpSlice holes[4]{};
+            const uint64_t empty_ticket = fk_browser_pool_begin(
+                mode_pool, 0u, lane_count, reinterpret_cast<size_t>(holes), nullptr, take_generation());
+            assert(empty_ticket != 0 && empty_ticket != mode_ticket);
+            out = {};
+            assert(snapshot(mode_pool, empty_ticket, &out) == 1);
+            expect_running(out, empty_ticket, 0);
+            assert(fk_browser_pool_advance(mode_pool, empty_ticket, 2) == 1);
+            out = {};
+            assert(snapshot(mode_pool, empty_ticket, &out) == 1);
+            expect_normal_terminal(out, empty_ticket, 0);
+            assert(fk_browser_pool_destroy(mode_pool) == 1);
+            assert(ProbeLivePthreadCountJs() == 0);
+        }
+
+        // Raw result classification: ambient stop bits never name a lane or
+        // TID, while attributed wait/STOP/service exits name the completion.
+        {
+            ProbePoolHookState custom_state{};
+            uint32_t custom_threads[4]{};
+            void* custom_pool = make_raw_pool(lane_count, custom_state, custom_threads);
+            assert(fk_browser_pool_set_stop_trace_v1(custom_pool, 1) == 1);
+            BrowserSmpSlice custom_slices[4]{};
+            auto run_custom = [&](uint32_t exit, uint32_t stop_bits, int32_t service, uint64_t deferred_interrupts,
+                                  uint64_t deferred_faults, int32_t interrupt_vector, uint32_t expected_reason,
+                                  uint32_t expected_lane, int32_t expected_tid, uint64_t expected_peer,
+                                  uint32_t expected_bits) {
+                custom_state.custom_result = 1;
+                custom_state.custom_exit = exit;
+                custom_state.custom_stop_requested = stop_bits;
+                custom_state.custom_service = service;
+                custom_state.custom_deferred_interrupts = deferred_interrupts;
+                custom_state.custom_deferred_faults = deferred_faults;
+                custom_state.custom_interrupt_vector = interrupt_vector;
+                init_targets(custom_slices, lane_count);
+                const uint64_t ticket = fk_browser_pool_begin(
+                    custom_pool, 1u, lane_count, reinterpret_cast<size_t>(custom_slices), nullptr, take_generation());
+                assert(ticket != 0);
+                assert(fk_browser_pool_advance(custom_pool, ticket, 1) == 1);
+                ProbeStopTraceV1 snap{};
+                assert(snapshot(custom_pool, ticket, &snap) == 1);
+                expect_cause_terminal(snap, ticket, 1, expected_reason, expected_lane, expected_tid, expected_peer, 0,
+                                      expected_bits);
+                assert(snap.observed_peer_mask == expected_peer);
+            };
+            run_custom(0, 1, 0, 0, 0, -1, ProbeStopTraceReasonService, ProbeStopTraceLaneNone, ProbeStopTraceTidNone, 1,
+                       1);
+            run_custom(0, 2, 0, 0, 0, -1, ProbeStopTraceReasonUrgent, ProbeStopTraceLaneNone, ProbeStopTraceTidNone, 1,
+                       2);
+            run_custom(3, 0, 0, 0, 0, -1, ProbeStopTraceReasonService, 0, 100, 0, 0);
+            run_custom(4, 0, 0, 0, 0, -1, ProbeStopTraceReasonWait, 0, 100, 0, 0);
+            run_custom(5, 0, 0, 0, 0, -1, ProbeStopTraceReasonUrgent, 0, 100, 0, 0);
+            assert(fk_browser_pool_destroy(custom_pool) == 1);
+            assert(ProbeLivePthreadCountJs() == 0);
+        }
+
+        // Failure attributes the failed lane/TID and terminal failure state.
+        {
+            ProbePoolHookState fail_state{};
+            fail_state.fail_lane = 1;
+            uint32_t fail_threads[4]{};
+            void* fail_pool = make_raw_pool(lane_count, fail_state, fail_threads);
+            assert(fk_browser_pool_set_stop_trace_v1(fail_pool, 1) == 1);
+            BrowserSmpSlice fail_slices[4]{};
+            init_targets(fail_slices, lane_count);
+            const uint64_t fail_ticket = fk_browser_pool_begin(
+                fail_pool, 1u << 1, lane_count, reinterpret_cast<size_t>(fail_slices), nullptr, take_generation());
+            assert(fail_ticket != 0);
+            assert(fk_browser_pool_advance(fail_pool, fail_ticket, 1) == 0);
+            out = {};
+            assert(snapshot(fail_pool, fail_ticket, &out) == 1);
+            expect_cause_terminal(out, fail_ticket, 2, ProbeStopTraceReasonFailed, 1, 101, 0, 0, 0, 1, 1);
+            assert(fk_browser_pool_destroy(fail_pool) == 1);
+            assert(ProbeLivePthreadCountJs() == 0);
+        }
+
+        // Ordinary pure budget, including mode-3 renewal and bounded
+        // continuations, never records a stop cause.
+        {
+            ProbeRenewGate gate;
+            ProbePoolHookState renew_state{};
+            renew_state.renew = &gate;
+            uint32_t renew_threads[4]{};
+            void* renew_pool = make_raw_pool(lane_count, renew_state, renew_threads);
+            assert(fk_browser_pool_set_stop_trace_v1(renew_pool, 1) == 1);
+            const uint32_t held_lane = lane_count - 1;
+            const uint32_t fast_lane = 0;
+            const uint32_t active_mask = (1u << lane_count) - 1u;
+            gate.reset(lane_count, held_lane, fast_lane);
+            gate.bind_threads(renew_threads);
+            BrowserSmpSlice renew_slices[4]{};
+            for (uint32_t i = 0; i < lane_count; ++i) {
+                renew_slices[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x8000} * (i + 1));
+                renew_slices[i].kernel.tid = 100 + static_cast<int32_t>(i);
+                // Keep the held lane single-shot so ordinary drain continuations
+                // cannot produce a second execution while peers still renew.
+                renew_slices[i].continuation_limit = i == held_lane ? 0u : 1u;
+                renew_slices[i].round_max_us = 0;
+            }
+            const uint64_t renew_ticket =
+                fk_browser_pool_begin(renew_pool, active_mask, lane_count, reinterpret_cast<size_t>(renew_slices),
+                                      nullptr, take_generation());
+            assert(renew_ticket != 0);
+            for (uint32_t spin = 0; spin < 2'000'000u && gate.held_entered.load(std::memory_order_acquire) == 0; ++spin)
+                std::this_thread::yield();
+            assert(gate.held_entered.load(std::memory_order_acquire) == 1);
+            uint32_t calls = 0;
+            while (gate.execute[fast_lane].load(std::memory_order_acquire) < 3u) {
+                assert(fk_browser_pool_advance(renew_pool, renew_ticket, 3) == 3);
+                assert(++calls < 1000u);
+                assert(gate.violation.load(std::memory_order_acquire) == 0);
+                assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            }
+            assert(gate.execute[held_lane].load(std::memory_order_acquire) == 1);
+            assert(gate.held_returned.load(std::memory_order_acquire) == 0);
+            gate.release.store(1, std::memory_order_release);
+            int rc = 2;
+            uint32_t drain_calls = 0;
+            while (rc == 2 || rc == 3) {
+                rc = fk_browser_pool_advance(renew_pool, renew_ticket, 1);
+                assert(++drain_calls < 1000u);
+            }
+            assert(rc == 1);
+            assert(gate.violation.load(std::memory_order_acquire) == 0);
+            assert(gate.timed_out.load(std::memory_order_acquire) == 0);
+            out = {};
+            assert(snapshot(renew_pool, renew_ticket, &out) == 1);
+            expect_normal_terminal(out, renew_ticket, active_mask);
+            assert(fk_browser_pool_destroy(renew_pool) == 1);
+            assert(ProbeLivePthreadCountJs() == 0);
+        }
+    }
+}
+
+void TestBrowserStopTrace() {
+    TestBrowserStopTraceRaw();
+    std::printf("[b29] browser stop trace ok lanes=2,4\n");
+}
 #endif
 
 void Measure(bool memory) {
@@ -3017,6 +3752,7 @@ int main() {
     TestBrowserPendingDispatch();
     TestBrowserActiveDestroy();
     TestBrowserMode3Renewal();
+    TestBrowserStopTrace();
     const int rust_probe = fiber_smp_probe_run();
     std::printf("Rust thread probe returned %d\n", rust_probe);
     assert(rust_probe == 0);

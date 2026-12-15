@@ -96,7 +96,7 @@ try {
     def log(msg):
         if " template_peer=" in msg.text:
             template_peers.append(int(msg.text.split(" template_peer=")[1]))
-        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ")):
+        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ")):
             rust_thread_marks.append(msg.text)
         print(msg.text, flush=True)
         if msg.text.startswith("sample "):
@@ -146,6 +146,7 @@ try {
         "[b28] browser active destroy ok lanes=2,4",
         "[b28] browser prelaunch cpu rejection ok",
         "[b28] browser raw reentrant rejection ok",
+        "[b29] browser stop trace ok",
     ):
         require(any(mark.startswith(marker) for mark in rust_thread_marks),
                 f"Missing Rust thread probe evidence: {marker}; log={rust_thread_marks}")
