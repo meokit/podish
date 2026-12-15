@@ -1,20 +1,27 @@
 //! Shared lifecycle for a pool of resident workers.
 //!
 //! The pool owns unique generation identities, lane admission, generation-
-//! checked resume delivery and stop ordering. Thread creation stays in the
-//! platform adapter so Browser and Native drive the same state transitions.
+//! checked resume delivery, opt-in tracked job completions and stop/quiesce
+//! ordering. Thread creation stays in the platform adapter so Browser and
+//! Native drive the same state transitions.
+mod completion;
+
+pub use completion::{CompletionPhase, TrackedCompletion, TrackedTicket};
+
 use super::worker::{
     ResumeToken, StepContext, StepOutcome, StepPublication, Worker, WorkerPhase, WorkerStep,
 };
+use completion::CompletionBook;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 const STARTING: u8 = 0;
 const RUNNING: u8 = 1;
 const STOPPING: u8 = 2;
 const STOPPED: u8 = 3;
 const FAILED: u8 = 4;
+const QUIESCING: u8 = 5;
 
 static NEXT_POOL_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -35,6 +42,7 @@ pub enum PoolState {
     Stopping = STOPPING,
     Stopped = STOPPED,
     Failed = FAILED,
+    Quiescing = QUIESCING,
 }
 
 impl PoolState {
@@ -45,6 +53,7 @@ impl PoolState {
             STOPPING => Self::Stopping,
             STOPPED => Self::Stopped,
             FAILED => Self::Failed,
+            QUIESCING => Self::Quiescing,
             _ => unreachable!("invalid pool state {raw}"),
         }
     }
@@ -55,6 +64,12 @@ pub enum PoolError {
     InvalidLane(usize),
     InvalidLaneCount(usize),
     LaneHosted(usize),
+    LaneBusy(usize),
+    NotRunning,
+    GenerationExhausted,
+    NotQuiescing,
+    NotQuiescent,
+    EpochExhausted,
 }
 
 impl fmt::Display for PoolError {
@@ -67,6 +82,12 @@ impl fmt::Display for PoolError {
             Self::LaneHosted(lane) => {
                 write!(f, "pool lane {lane} runs on a thread")
             }
+            Self::LaneBusy(lane) => write!(f, "pool lane {lane} has an active or unconsumed job"),
+            Self::NotRunning => write!(f, "pool admission is not open"),
+            Self::GenerationExhausted => write!(f, "pool lane submission generation exhausted"),
+            Self::NotQuiescing => write!(f, "pool is not quiescing"),
+            Self::NotQuiescent => write!(f, "pool has not drained for quiesce"),
+            Self::EpochExhausted => write!(f, "pool admission epoch exhausted"),
         }
     }
 }
@@ -81,11 +102,13 @@ pub enum PoolFinish {
     Yielded(PoolToken),
 }
 
-/// Resume handle bound to one pool generation and lane. Stale callbacks from
-/// an older pool or an older yield are rejected by `Pool::resume`.
+/// Resume handle bound to one pool generation, admission epoch and lane.
+/// Stale callbacks from an older pool, epoch or yield are rejected by
+/// `Pool::resume`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolToken {
     pool: u64,
+    epoch: u64,
     lane: u32,
     resume: ResumeToken,
 }
@@ -93,6 +116,10 @@ pub struct PoolToken {
 impl PoolToken {
     pub fn pool_generation(self) -> u64 {
         self.pool
+    }
+
+    pub fn epoch(self) -> u64 {
+        self.epoch
     }
 
     pub fn lane(self) -> u32 {
@@ -114,9 +141,22 @@ pub enum ResumeRejection {
 
 pub struct Pool {
     generation: u64,
+    epoch: AtomicU64,
     lanes: Vec<Worker>,
     state: AtomicU8,
     gate: Mutex<()>,
+    completions: Mutex<CompletionBook>,
+    completion_cv: Condvar,
+    quiesce_cv: Condvar,
+}
+
+fn completion_phase(phase: WorkerPhase) -> Option<CompletionPhase> {
+    match phase {
+        WorkerPhase::Done => Some(CompletionPhase::Completed),
+        WorkerPhase::Stopped => Some(CompletionPhase::Stopped),
+        WorkerPhase::Failed => Some(CompletionPhase::Failed),
+        _ => None,
+    }
 }
 
 impl Pool {
@@ -128,14 +168,24 @@ impl Pool {
         }
         Ok(Self {
             generation: next_generation(),
+            epoch: AtomicU64::new(1),
             lanes: (0..lanes).map(|_| Worker::new(spin_us)).collect(),
             state: AtomicU8::new(STARTING),
             gate: Mutex::new(()),
+            completions: Mutex::new(CompletionBook::new(lanes)),
+            completion_cv: Condvar::new(),
+            quiesce_cv: Condvar::new(),
         })
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Current admission epoch. `restore_admission` increments it after a
+    /// checkpoint so pre-checkpoint resume callbacks are rejected.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub fn lane_count(&self) -> usize {
@@ -178,33 +228,202 @@ impl Pool {
         Ok(self.lane(lane)?.phase())
     }
 
-    /// Publish a job to one lane. Admission closes as soon as stop begins or
-    /// a lane fails.
+    /// Publish an untracked job to one lane. Admission closes as soon as stop
+    /// or quiesce begins or a lane fails. A tracked lane cannot be reused
+    /// until its completion has been consumed.
     pub fn submit(&self, lane: usize, payload: usize) -> bool {
         let _gate = self.gate.lock().unwrap();
         if self.state.load(Ordering::Acquire) != RUNNING {
             return false;
         }
-        match self.lane(lane) {
-            Ok(worker) => worker.submit_job(payload),
-            Err(_) => false,
+        let worker = match self.lane(lane) {
+            Ok(worker) => worker,
+            Err(_) => return false,
+        };
+        if !self.completions.lock().unwrap().is_empty(lane) {
+            return false;
+        }
+        worker.submit_job(payload)
+    }
+
+    /// Publish an opt-in tracked job. The returned ticket binds the pool, lane
+    /// and a distinct monotonic per-lane submission generation. A lane accepts
+    /// no tracked or untracked resubmission until the old tracked completion
+    /// has been consumed with `try_take` or `take_any`.
+    pub fn submit_tracked(&self, lane: usize, payload: usize) -> Result<TrackedTicket, PoolError> {
+        let _gate = self.gate.lock().unwrap();
+        if self.state.load(Ordering::Acquire) != RUNNING {
+            return Err(PoolError::NotRunning);
+        }
+        let worker = self.lane(lane)?;
+        let generation = {
+            let book = self.completions.lock().unwrap();
+            if !book.is_empty(lane) {
+                return Err(PoolError::LaneBusy(lane));
+            }
+            book.next_generation(lane)
+                .ok_or(PoolError::GenerationExhausted)?
+        };
+        if !worker.submit_job(payload) {
+            return Err(PoolError::LaneBusy(lane));
+        }
+        let activated = self
+            .completions
+            .lock()
+            .unwrap()
+            .activate(lane, generation, payload);
+        debug_assert!(activated, "tracked lane changed under admission gate");
+        Ok(TrackedTicket {
+            pool: self.generation,
+            lane: lane as u32,
+            generation,
+        })
+    }
+
+    fn sync_terminal_locked(&self, book: &mut CompletionBook) -> bool {
+        let mut active = book.active_mask();
+        let mut changed = false;
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if let Some(phase) = completion_phase(self.lanes[lane].phase()) {
+                changed |= book.complete(lane, phase);
+            }
+        }
+        changed
+    }
+
+    /// Claim a tracked completion without blocking. Returns `None` when the
+    /// ticket is foreign, stale, or the lane's job has not terminated yet.
+    pub fn try_take(&self, ticket: TrackedTicket) -> Option<TrackedCompletion> {
+        if ticket.pool_generation() != self.generation {
+            return None;
+        }
+        let lane = ticket.lane() as usize;
+        if lane >= self.lanes.len() {
+            return None;
+        }
+        let phase = completion_phase(self.lanes[lane].phase());
+        let mut book = self.completions.lock().unwrap();
+        let synced = phase.is_some_and(|phase| book.complete(lane, phase));
+        let completion = book.take_ticket(self.generation, ticket);
+        drop(book);
+        if synced {
+            self.completion_cv.notify_all();
+        }
+        if synced || completion.is_some() {
+            self.quiesce_cv.notify_all();
+        }
+        completion
+    }
+
+    /// Take one ready tracked completion from any lane without blocking.
+    pub fn take_any(&self) -> Option<TrackedCompletion> {
+        let mut book = self.completions.lock().unwrap();
+        let synced = self.sync_terminal_locked(&mut book);
+        let completion = book.take_any(self.generation);
+        drop(book);
+        if synced {
+            self.completion_cv.notify_all();
+        }
+        if completion.is_some() {
+            self.quiesce_cv.notify_all();
+        }
+        completion
+    }
+
+    /// Drain up to `out.len()` ready tracked completions without blocking.
+    /// Returns the number written.
+    pub fn take_any_into(&self, out: &mut [TrackedCompletion]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let mut book = self.completions.lock().unwrap();
+        let synced = self.sync_terminal_locked(&mut book);
+        let count = book.take_any_into(self.generation, out);
+        drop(book);
+        if synced {
+            self.completion_cv.notify_all();
+        }
+        if count != 0 {
+            self.quiesce_cv.notify_all();
+        }
+        count
+    }
+
+    /// Block until any tracked completion is ready, then remove one. Returns
+    /// `None` once the pool is closed and no tracked job remains active.
+    /// Browser owners must not block on this method; they call `take_any`
+    /// from their wake path instead.
+    pub fn wait_any(&self) -> Option<TrackedCompletion> {
+        let book = self.completions.lock().unwrap();
+        let mut book = self.wait_ready(book)?;
+        let completion = book.take_any(self.generation);
+        drop(book);
+        if completion.is_some() {
+            self.quiesce_cv.notify_all();
+        }
+        completion
+    }
+
+    /// Block until at least one tracked completion is ready, then drain up to
+    /// `out.len()` of them without leaving a notification behind. Returns 0
+    /// once the pool is closed and no tracked job remains active.
+    pub fn wait_any_into(&self, out: &mut [TrackedCompletion]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let book = self.completions.lock().unwrap();
+        let Some(mut book) = self.wait_ready(book) else {
+            return 0;
+        };
+        let count = book.take_any_into(self.generation, out);
+        drop(book);
+        if count != 0 {
+            self.quiesce_cv.notify_all();
+        }
+        count
+    }
+
+    fn wait_ready<'a>(
+        &self,
+        mut book: MutexGuard<'a, CompletionBook>,
+    ) -> Option<MutexGuard<'a, CompletionBook>> {
+        loop {
+            let synced = self.sync_terminal_locked(&mut book);
+            if book.has_ready() {
+                if synced {
+                    self.completion_cv.notify_all();
+                }
+                return Some(book);
+            }
+            let raw = self.state.load(Ordering::Acquire);
+            if !matches!(raw, STARTING | RUNNING | QUIESCING) && !book.has_active() {
+                return None;
+            }
+            book = self
+                .completion_cv
+                .wait(book)
+                .unwrap_or_else(|error| error.into_inner());
         }
     }
 
     /// Claim one resumable step from a lane. The admission gate linearizes
-    /// this against `stop`, so no claim can succeed after admission closes.
+    /// this against `stop` and `quiesce`, so no claim can succeed after
+    /// admission closes. Pending work submitted before quiesce still drains.
     pub fn claim_step(&self, lane: usize) -> Result<WorkerStep, PoolError> {
         let _gate = self.gate.lock().unwrap();
         let worker = self.lane(lane)?;
         match self.state.load(Ordering::Acquire) {
-            RUNNING => Ok(worker.claim_step()),
+            RUNNING | QUIESCING => Ok(worker.claim_step()),
             STARTING => Ok(WorkerStep::Park),
             _ => Ok(WorkerStep::Exit),
         }
     }
 
     /// Publish a claimed step outcome and wrap a yield in the pool identity.
-    /// A failed step closes pool admission and is reported separately.
+    /// A failed step closes pool admission and is reported separately. A
+    /// terminating step publishes the lane's tracked completion once.
     pub fn finish_step(
         &self,
         lane: usize,
@@ -214,10 +433,11 @@ impl Pool {
         let _gate = self.gate.lock().unwrap();
         let worker = self.lane(lane)?;
         let failed = outcome == StepOutcome::Failed;
-        if failed && self.state.load(Ordering::Acquire) == RUNNING {
-            self.state.store(FAILED, Ordering::Release);
-        }
         if failed {
+            let raw = self.state.load(Ordering::Acquire);
+            if raw == RUNNING || raw == QUIESCING {
+                self.state.store(FAILED, Ordering::Release);
+            }
             for (index, other) in self.lanes.iter().enumerate() {
                 if index != lane {
                     other.cancel_for_failure();
@@ -225,37 +445,74 @@ impl Pool {
             }
         }
         let publication = worker.finish_step(step, outcome);
+        let published = {
+            let mut book = self.completions.lock().unwrap();
+            let mut published = false;
+            if failed {
+                for (index, other) in self.lanes.iter().enumerate() {
+                    if index != lane && other.is_stopped() {
+                        published |= book.complete(index, CompletionPhase::Stopped);
+                    }
+                }
+            }
+            published |= match publication {
+                StepPublication::Completed => book.complete(lane, CompletionPhase::Completed),
+                StepPublication::Stopped => book.complete(lane, CompletionPhase::Stopped),
+                StepPublication::Failed => book.complete(lane, CompletionPhase::Failed),
+                StepPublication::Yielded(_) => false,
+            };
+            published
+        };
+        if published {
+            self.completion_cv.notify_all();
+        }
+        self.quiesce_cv.notify_all();
+        let epoch = self.epoch.load(Ordering::Acquire);
         Ok(match publication {
             StepPublication::Completed => PoolFinish::Completed,
             StepPublication::Stopped => PoolFinish::Stopped,
             StepPublication::Failed => PoolFinish::Failed,
             StepPublication::Yielded(resume) => PoolFinish::Yielded(PoolToken {
                 pool: self.generation,
+                epoch,
                 lane: lane as u32,
                 resume,
             }),
         })
     }
 
-    /// Deliver a resume callback. The pool generation, lane and worker token
-    /// must all still match an open pool and yielded lane.
+    /// Deliver a resume callback. The pool generation, admission epoch, lane
+    /// and worker token must all still match an open pool and yielded lane.
     pub fn resume(&self, token: PoolToken) -> Result<(), ResumeRejection> {
         if token.pool != self.generation {
             return Err(ResumeRejection::WrongPool);
         }
-        self.resume_lane(token.lane, token.resume)
+        self.resume_inner(token.lane, token.resume, Some(token.epoch))
     }
 
     /// Deliver a lane-scoped resume token for a driver that already owns the
     /// lane binding. The worker still validates its unique token and phase.
     pub fn resume_lane(&self, lane: u32, token: ResumeToken) -> Result<(), ResumeRejection> {
+        self.resume_inner(lane, token, None)
+    }
+
+    fn resume_inner(
+        &self,
+        lane: u32,
+        token: ResumeToken,
+        epoch: Option<u64>,
+    ) -> Result<(), ResumeRejection> {
         let _gate = self.gate.lock().unwrap();
         let worker = self
             .lanes
             .get(lane as usize)
             .ok_or(ResumeRejection::WrongLane)?;
-        if self.state.load(Ordering::Acquire) != RUNNING {
+        let raw = self.state.load(Ordering::Acquire);
+        if raw != RUNNING && raw != QUIESCING {
             return Err(ResumeRejection::Stopped);
+        }
+        if epoch.is_some_and(|epoch| epoch != self.epoch.load(Ordering::Acquire)) {
+            return Err(ResumeRejection::Stale);
         }
         if worker.resume(token) {
             Ok(())
@@ -284,7 +541,9 @@ impl Pool {
 
     /// Close admission, cancel unclaimed and yielded work and mark running
     /// lanes stopping. The admission gate prevents any later claim from
-    /// starting work. The driver must still join every started lane.
+    /// starting work. Every active tracked job receives one terminal
+    /// completion, immediately for cancelled work or on drain for running
+    /// steps. The driver must still join every started lane.
     pub fn stop(&self) {
         {
             let _gate = self.gate.lock().unwrap();
@@ -295,7 +554,15 @@ impl Pool {
             for worker in &self.lanes {
                 worker.stop();
             }
+            let mut book = self.completions.lock().unwrap();
+            for (index, worker) in self.lanes.iter().enumerate() {
+                if worker.is_stopped() {
+                    let _ = book.complete(index, CompletionPhase::Stopped);
+                }
+            }
         }
+        self.completion_cv.notify_all();
+        self.quiesce_cv.notify_all();
         self.refresh_stopped();
     }
 
@@ -307,6 +574,82 @@ impl Pool {
             worker.wait_stopped();
         }
         self.refresh_stopped();
+    }
+
+    /// Close admission for a normal checkpoint without cancelling or stopping
+    /// any lane. Pending, yielded and running work continues to drain through
+    /// `claim_step`, `resume` and `finish_step`. Returns false unless the pool
+    /// was running.
+    pub fn quiesce(&self) -> bool {
+        let _gate = self.gate.lock().unwrap();
+        if self.state.load(Ordering::Acquire) != RUNNING {
+            return false;
+        }
+        {
+            let _book = self.completions.lock().unwrap();
+            self.state.store(QUIESCING, Ordering::Release);
+        }
+        self.quiesce_cv.notify_all();
+        true
+    }
+
+    fn quiescent_locked(&self, book: &CompletionBook) -> bool {
+        self.state.load(Ordering::Acquire) == QUIESCING
+            && book.is_drained()
+            && self
+                .lanes
+                .iter()
+                .all(|worker| matches!(worker.phase(), WorkerPhase::Idle | WorkerPhase::Done))
+    }
+
+    /// Explicit rendezvous check for checkpoint: admission is closed, every
+    /// tracked lane is empty (no active job and no unconsumed completion
+    /// payload), and every worker has drained its current job.
+    pub fn is_quiescent(&self) -> bool {
+        let book = self.completions.lock().unwrap();
+        self.quiescent_locked(&book)
+    }
+
+    /// Block until the checkpoint rendezvous succeeds. Returns false if the
+    /// pool left quiescing (stopped or failed) before draining.
+    pub fn wait_quiescent(&self) -> bool {
+        let mut book = self.completions.lock().unwrap();
+        loop {
+            if self.quiescent_locked(&book) {
+                return true;
+            }
+            if self.state.load(Ordering::Acquire) != QUIESCING {
+                return false;
+            }
+            book = self
+                .quiesce_cv
+                .wait(book)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    /// Restore admission after a completed checkpoint rendezvous with a fresh
+    /// admission epoch. Every resume token issued before the checkpoint is
+    /// rejected as stale and every lane's submission counter stays monotonic.
+    pub fn restore_admission(&self) -> Result<u64, PoolError> {
+        let _gate = self.gate.lock().unwrap();
+        let book = self.completions.lock().unwrap();
+        if self.state.load(Ordering::Acquire) != QUIESCING {
+            return Err(PoolError::NotQuiescing);
+        }
+        if !self.quiescent_locked(&book) {
+            return Err(PoolError::NotQuiescent);
+        }
+        let next = self
+            .epoch
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(PoolError::EpochExhausted)?;
+        self.epoch.store(next, Ordering::Release);
+        self.state.store(RUNNING, Ordering::Release);
+        drop(book);
+        self.quiesce_cv.notify_all();
+        Ok(next)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -401,6 +744,7 @@ mod tests {
         assert_eq!(second.resume(token), Err(ResumeRejection::WrongPool));
         let wrong_lane = PoolToken {
             pool: first.generation(),
+            epoch: token.epoch(),
             lane: 3,
             resume: token.resume(),
         };
@@ -615,5 +959,468 @@ mod tests {
         pool.wait_stopped();
         assert_eq!(pool.state(), PoolState::Stopped);
         assert_eq!(pool.lane_phase(5).unwrap(), WorkerPhase::Failed);
+    }
+
+    #[test]
+    fn tracked_submissions_have_distinct_generations_and_single_delivery() {
+        let pool = pooled(2);
+        let first = pool.submit_tracked(0, 41).unwrap();
+        assert_ticket(&first, &pool, 0, 1);
+        assert_eq!(
+            pool.submit_tracked(0, 42).unwrap_err(),
+            PoolError::LaneBusy(0)
+        );
+        assert!(!pool.submit(0, 42));
+
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected tracked step");
+        };
+        assert_eq!(step.payload, 41);
+        assert!(pool.try_take(first).is_none());
+        assert_eq!(
+            pool.finish_step(0, step, StepOutcome::Complete).unwrap(),
+            PoolFinish::Completed
+        );
+        assert_eq!(
+            pool.submit_tracked(0, 42).unwrap_err(),
+            PoolError::LaneBusy(0)
+        );
+        assert!(!pool.submit(0, 42));
+
+        let completion = pool.try_take(first).expect("completion visible once");
+        assert_eq!(completion.ticket, first);
+        assert_eq!(completion.payload, 41);
+        assert_eq!(completion.phase(), CompletionPhase::Completed);
+        assert!(pool.try_take(first).is_none());
+
+        let second = pool.submit_tracked(0, 42).unwrap();
+        assert_ticket(&second, &pool, 0, 2);
+        assert_ne!(
+            first.submission_generation(),
+            second.submission_generation()
+        );
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected second step");
+        };
+        pool.finish_step(0, step, StepOutcome::Complete).unwrap();
+        // An old ticket cannot consume the new generation's completion.
+        assert!(pool.try_take(first).is_none());
+        let completion = pool.try_take(second).expect("new generation completion");
+        assert_eq!(completion.payload, 42);
+        assert_eq!(completion.phase(), CompletionPhase::Completed);
+    }
+
+    fn assert_ticket(ticket: &TrackedTicket, pool: &Pool, lane: u32, generation: u64) {
+        assert_eq!(ticket.pool_generation(), pool.generation());
+        assert_eq!(ticket.lane(), lane);
+        assert_eq!(ticket.submission_generation(), generation);
+    }
+
+    #[test]
+    fn wait_any_and_take_any_deliver_multiple_completions_without_loss() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let pool = std::sync::Arc::new(pooled(4));
+        let a = pool.submit_tracked(1, 11).unwrap();
+        let b = pool.submit_tracked(3, 33).unwrap();
+        let c = pool.submit_tracked(0, 5).unwrap();
+        let d = pool.submit_tracked(2, 7).unwrap();
+        for lane in [0usize, 1, 2, 3] {
+            let WorkerStep::Run(step) = pool.claim_step(lane).unwrap() else {
+                panic!("expected step on lane {lane}");
+            };
+            pool.finish_step(lane, step, StepOutcome::Complete).unwrap();
+        }
+        let mut out = [pool.take_any().expect("first take_any"); 4];
+        assert_eq!(pool.take_any_into(&mut out[1..]), 3);
+        let mut seen = out
+            .iter()
+            .map(|item| (item.lane(), item.payload(), item.phase()))
+            .collect::<Vec<_>>();
+        seen.sort_unstable_by_key(|item| item.0);
+        assert_eq!(
+            seen,
+            vec![
+                (0, 5, CompletionPhase::Completed),
+                (1, 11, CompletionPhase::Completed),
+                (2, 7, CompletionPhase::Completed),
+                (3, 33, CompletionPhase::Completed),
+            ]
+        );
+        assert!(pool.try_take(a).is_none());
+        assert!(pool.try_take(b).is_none());
+        assert!(pool.try_take(c).is_none());
+        assert!(pool.try_take(d).is_none());
+
+        let (sender, receiver) = mpsc::channel();
+        let waiter_pool = std::sync::Arc::clone(&pool);
+        let waiter = std::thread::spawn(move || {
+            let first = waiter_pool.wait_any().expect("first waited completion");
+            let mut rest = [first; 4];
+            let count = waiter_pool.wait_any_into(&mut rest[..3]);
+            let mut collected = vec![(first.lane(), first.payload(), first.phase())];
+            for item in &rest[..count] {
+                collected.push((item.lane(), item.payload(), item.phase()));
+            }
+            let _ = sender.send(collected);
+        });
+        let e = pool.submit_tracked(1, 91).unwrap();
+        let f = pool.submit_tracked(3, 93).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(1).unwrap() else {
+            panic!("expected step on lane 1");
+        };
+        pool.finish_step(1, step, StepOutcome::Complete).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let WorkerStep::Run(step) = pool.claim_step(3).unwrap() else {
+            panic!("expected step on lane 3");
+        };
+        pool.finish_step(3, step, StepOutcome::Complete).unwrap();
+        let mut collected = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait-any lost a completion notification");
+        waiter.join().unwrap();
+        collected.sort_unstable_by_key(|item| item.0);
+        assert_eq!(
+            collected,
+            vec![
+                (1, 91, CompletionPhase::Completed),
+                (3, 93, CompletionPhase::Completed),
+            ]
+        );
+        assert!(pool.try_take(e).is_none());
+        assert!(pool.try_take(f).is_none());
+    }
+
+    #[test]
+    fn cancellation_paths_publish_once_without_stale_writes() {
+        // Pending cancellation.
+        let pool = pooled(1);
+        let pending = pool.submit_tracked(0, 9).unwrap();
+        pool.stop();
+        let completion = pool.try_take(pending).expect("pending completion");
+        assert_eq!(completion.payload, 9);
+        assert_eq!(completion.phase, CompletionPhase::Stopped);
+        assert!(pool.try_take(pending).is_none());
+        pool.stop();
+        pool.wait_stopped();
+        assert!(pool.try_take(pending).is_none());
+
+        // Yielded cancellation and stale resume callback.
+        let pool = pooled(1);
+        let yielded = pool.submit_tracked(0, 8).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected step");
+        };
+        let PoolFinish::Yielded(token) = pool.finish_step(0, step, StepOutcome::Yield).unwrap()
+        else {
+            panic!("expected yield");
+        };
+        assert!(pool.try_take(yielded).is_none());
+        pool.stop();
+        assert_eq!(pool.resume(token), Err(ResumeRejection::Stopped));
+        let completion = pool.try_take(yielded).expect("yielded completion");
+        assert_eq!(completion.phase, CompletionPhase::Stopped);
+        assert_eq!(completion.payload, 8);
+        assert!(pool.try_take(yielded).is_none());
+        pool.wait_stopped();
+
+        // Running drain publishes Stopped rather than Completed.
+        let pool = pooled(1);
+        let running = pool.submit_tracked(0, 6).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected step");
+        };
+        pool.stop();
+        assert!(pool.try_take(running).is_none());
+        assert_eq!(
+            pool.finish_step(0, step, StepOutcome::Complete).unwrap(),
+            PoolFinish::Stopped
+        );
+        let completion = pool.try_take(running).expect("drained completion");
+        assert_eq!(completion.phase, CompletionPhase::Stopped);
+        assert_eq!(completion.payload, 6);
+        assert!(pool.try_take(running).is_none());
+        pool.wait_stopped();
+    }
+
+    #[test]
+    fn failed_sibling_completes_cancelled_and_draining_tracked_lanes() {
+        let pool = pooled(4);
+        let pending = pool.submit_tracked(0, 10).unwrap();
+        let yielded = pool.submit_tracked(1, 11).unwrap();
+        let running = pool.submit_tracked(2, 12).unwrap();
+        let failing = pool.submit_tracked(3, 13).unwrap();
+
+        let WorkerStep::Run(yielded_step) = pool.claim_step(1).unwrap() else {
+            panic!("expected yielded step");
+        };
+        let PoolFinish::Yielded(_) = pool
+            .finish_step(1, yielded_step, StepOutcome::Yield)
+            .unwrap()
+        else {
+            panic!("expected yield");
+        };
+        let WorkerStep::Run(running_step) = pool.claim_step(2).unwrap() else {
+            panic!("expected running step");
+        };
+        let WorkerStep::Run(fail_step) = pool.claim_step(3).unwrap() else {
+            panic!("expected failing step");
+        };
+        assert_eq!(
+            pool.finish_step(3, fail_step, StepOutcome::Failed).unwrap(),
+            PoolFinish::Failed
+        );
+        assert_eq!(pool.state(), PoolState::Failed);
+
+        let failed_completion = pool.try_take(failing).expect("failed lane completion");
+        assert_eq!(failed_completion.phase, CompletionPhase::Failed);
+        let pending_completion = pool.try_take(pending).expect("pending sibling completion");
+        assert_eq!(pending_completion.phase, CompletionPhase::Stopped);
+        let yielded_completion = pool.try_take(yielded).expect("yielded sibling completion");
+        assert_eq!(yielded_completion.phase, CompletionPhase::Stopped);
+        assert!(pool.try_take(running).is_none());
+        assert_eq!(
+            pool.finish_step(2, running_step, StepOutcome::Complete)
+                .unwrap(),
+            PoolFinish::Stopped
+        );
+        let running_completion = pool.try_take(running).expect("running sibling completion");
+        assert_eq!(running_completion.phase, CompletionPhase::Stopped);
+        assert_eq!(running_completion.payload, 12);
+        assert!(pool.try_take(pending).is_none());
+        assert!(pool.try_take(yielded).is_none());
+        assert!(pool.try_take(failing).is_none());
+        assert!(pool.try_take(running).is_none());
+        pool.stop();
+        pool.wait_stopped();
+    }
+
+    #[test]
+    fn quiesce_drains_checkpoint_restores_fresh_epoch_and_rejects_stale() {
+        let pool = pooled(2);
+        let epoch = pool.epoch();
+
+        // A pending tracked job survives quiesce and drains without cancellation.
+        let pending = pool.submit_tracked(1, 77).unwrap();
+        assert!(pool.quiesce());
+        assert!(!pool.quiesce());
+        assert_eq!(pool.state(), PoolState::Quiescing);
+        assert_eq!(
+            pool.submit_tracked(0, 1).unwrap_err(),
+            PoolError::NotRunning
+        );
+        assert!(!pool.submit(0, 1));
+        assert!(!pool.is_quiescent());
+        assert_eq!(
+            pool.restore_admission().unwrap_err(),
+            PoolError::NotQuiescent
+        );
+
+        let WorkerStep::Run(step) = pool.claim_step(1).unwrap() else {
+            panic!("quiesce must still drain pending work");
+        };
+        assert_eq!(step.payload, 77);
+        assert_eq!(
+            pool.finish_step(1, step, StepOutcome::Complete).unwrap(),
+            PoolFinish::Completed
+        );
+        // The completion payload must be consumed before checkpoint rendezvous.
+        assert!(!pool.is_quiescent());
+        let completion = pool.try_take(pending).expect("drained completion");
+        assert_eq!(completion.payload, 77);
+        assert_eq!(completion.phase, CompletionPhase::Completed);
+        assert!(pool.is_quiescent());
+
+        let restored = pool.restore_admission().unwrap();
+        assert_eq!(restored, epoch + 1);
+        assert_eq!(pool.epoch(), epoch + 1);
+        assert_eq!(pool.state(), PoolState::Running);
+        assert_eq!(
+            pool.restore_admission().unwrap_err(),
+            PoolError::NotQuiescing
+        );
+
+        // Restored admission uses a fresh epoch and keeps submission
+        // generations monotonic, rejecting both stale tickets and callbacks.
+        let fresh = pool.submit_tracked(1, 88).unwrap();
+        assert_ticket(&fresh, &pool, 1, 2);
+        let WorkerStep::Run(step) = pool.claim_step(1).unwrap() else {
+            panic!("expected restored step");
+        };
+        pool.finish_step(1, step, StepOutcome::Complete).unwrap();
+        assert!(pool.try_take(pending).is_none());
+        let completion = pool.try_take(fresh).expect("fresh generation completion");
+        assert_eq!(completion.payload, 88);
+        assert_eq!(completion.phase, CompletionPhase::Completed);
+
+        // Yield on lane zero after restore to exercise epoch-checked resumes.
+        let yielded_job = pool.submit_tracked(0, 99).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected yield step");
+        };
+        let PoolFinish::Yielded(token) = pool.finish_step(0, step, StepOutcome::Yield).unwrap()
+        else {
+            panic!("expected yield");
+        };
+        assert_eq!(token.epoch(), epoch + 1);
+        let stale_epoch = PoolToken { epoch, ..token };
+        assert_eq!(pool.resume(stale_epoch), Err(ResumeRejection::Stale));
+        assert_eq!(pool.resume(token), Ok(()));
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected resumed step");
+        };
+        pool.finish_step(0, step, StepOutcome::Complete).unwrap();
+        let completion = pool.try_take(yielded_job).expect("yielded completion");
+        assert_eq!(completion.phase, CompletionPhase::Completed);
+    }
+
+    #[test]
+    fn quiesce_drains_yielded_work_and_wait_quiescent_wakes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let pool = std::sync::Arc::new(pooled(1));
+        let ticket = pool.submit_tracked(0, 31).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected yield step");
+        };
+        let PoolFinish::Yielded(token) = pool.finish_step(0, step, StepOutcome::Yield).unwrap()
+        else {
+            panic!("expected yield");
+        };
+        assert!(pool.quiesce());
+        let (sender, receiver) = mpsc::channel();
+        let waiter = {
+            let pool = std::sync::Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let _ = sender.send(pool.wait_quiescent());
+            })
+        };
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!pool.is_quiescent());
+        // Resume is still accepted while quiescing so yielded work drains.
+        assert_eq!(pool.resume(token), Ok(()));
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected resumed step");
+        };
+        assert_eq!(
+            pool.finish_step(0, step, StepOutcome::Complete).unwrap(),
+            PoolFinish::Completed
+        );
+        assert!(!pool.is_quiescent());
+        let completion = pool.try_take(ticket).expect("drained yielded completion");
+        assert_eq!(completion.phase, CompletionPhase::Completed);
+        assert!(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
+        waiter.join().unwrap();
+        assert!(pool.restore_admission().is_ok());
+    }
+
+    #[test]
+    fn stop_during_quiesce_fails_rendezvous_and_closes_waiters() {
+        let pool = std::sync::Arc::new(pooled(1));
+        let ticket = pool.submit_tracked(0, 12).unwrap();
+        assert!(pool.quiesce());
+        let waiter = {
+            let pool = std::sync::Arc::clone(&pool);
+            std::thread::spawn(move || pool.wait_quiescent())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        pool.stop();
+        assert!(!waiter.join().unwrap());
+        assert!(!pool.wait_quiescent());
+        let completion = pool.try_take(ticket).expect("stopped completion");
+        assert_eq!(completion.phase, CompletionPhase::Stopped);
+        assert!(pool.wait_any().is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_pool_hosted_lanes_retire_resubmit_and_shutdown_tracked() {
+        use crate::resident::{NativePool, StepHandler};
+        use std::sync::Barrier;
+
+        let entered = std::sync::Arc::new(Barrier::new(2));
+        let release = std::sync::Arc::new(Barrier::new(2));
+        let handler: std::sync::Arc<StepHandler> = {
+            let entered = std::sync::Arc::clone(&entered);
+            let release = std::sync::Arc::clone(&release);
+            std::sync::Arc::new(move |lane, _step| {
+                if lane == 1 {
+                    entered.wait();
+                    release.wait();
+                }
+                StepOutcome::Complete
+            })
+        };
+        let pool = NativePool::start(2, 0, "tracked vCPU", handler).unwrap();
+        let blocked = pool.pool().submit_tracked(1, 0x1111).unwrap();
+        entered.wait();
+        assert_eq!(pool.pool().lane_phase(1).unwrap(), WorkerPhase::Running);
+
+        let mut previous = None;
+        for round in 0..5usize {
+            let ticket = pool.pool().submit_tracked(0, 200 + round).unwrap();
+            assert_eq!(ticket.submission_generation(), round as u64 + 1);
+            if round % 2 == 0 {
+                let completion = pool.pool().wait_any().expect("tracked completion");
+                assert_eq!(completion.ticket, ticket);
+                assert_eq!(completion.payload, 200 + round);
+                assert_eq!(completion.phase, CompletionPhase::Completed);
+            } else {
+                assert_eq!(pool.wait_job(0).unwrap(), WorkerPhase::Done);
+                let completion = pool.pool().try_take(ticket).expect("try_take completion");
+                assert_eq!(completion.payload, 200 + round);
+                assert_eq!(completion.phase, CompletionPhase::Completed);
+            }
+            if let Some(old) = previous {
+                assert!(pool.pool().try_take(old).is_none());
+            }
+            previous = Some(ticket);
+            // Resubmission succeeds only after the old completion is consumed.
+            assert_eq!(pool.pool().lane_phase(0).unwrap(), WorkerPhase::Done);
+        }
+
+        release.wait();
+        let completion = pool.pool().wait_any().expect("blocked lane completion");
+        assert_eq!(completion.ticket, blocked);
+        assert_eq!(completion.payload, 0x1111);
+        assert_eq!(completion.phase, CompletionPhase::Completed);
+        pool.shutdown().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_pool_shutdown_drains_tracked_running_and_cancels_pending() {
+        use crate::resident::{NativePool, StepHandler};
+        use std::sync::Barrier;
+
+        let entered = std::sync::Arc::new(Barrier::new(2));
+        let release = std::sync::Arc::new(Barrier::new(2));
+        let handler: std::sync::Arc<StepHandler> = {
+            let entered = std::sync::Arc::clone(&entered);
+            let release = std::sync::Arc::clone(&release);
+            std::sync::Arc::new(move |lane, _step| {
+                if lane == 0 {
+                    entered.wait();
+                    release.wait();
+                }
+                StepOutcome::Complete
+            })
+        };
+        let pool = NativePool::start(2, 0, "shutdown vCPU", handler).unwrap();
+        let running = pool.pool().submit_tracked(0, 1).unwrap();
+        entered.wait();
+        let pending = pool.pool().submit_tracked(1, 2).unwrap();
+        pool.request_stop();
+        let cancelled = pool.pool().try_take(pending).expect("pending cancellation");
+        assert_eq!(cancelled.phase, CompletionPhase::Stopped);
+        assert!(pool.pool().try_take(running).is_none());
+        release.wait();
+        let shared = std::sync::Arc::clone(pool.pool());
+        pool.shutdown().unwrap();
+        let drained = shared.try_take(running).expect("running drain completion");
+        assert_eq!(drained.phase, CompletionPhase::Stopped);
+        assert_eq!(drained.payload, 1);
     }
 }
