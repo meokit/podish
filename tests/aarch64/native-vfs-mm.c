@@ -65,8 +65,13 @@ int main(int argc, char** argv) {
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(local[0] == 0x71 && shared[2 * page] == 0x45);
+    // The mapped file is unlinked and all descriptors are closed. The
+    // fork alias dirtied the last page. Its partial range must remain valid.
+    assert(msync(shared + 2 * page, 1, MS_ASYNC) == 0);
+    assert(msync(shared + 2 * page, 1, MS_SYNC) == 0);
     assert(mprotect(local + page, page, PROT_READ) == 0);
     assert(munmap(local + page, page) == 0);
+    assert(msync(local, size, MS_SYNC) == -1 && errno == ENOMEM);
     assert(local[0] == 0x71);
     assert(munmap(local, page) == 0 && munmap(local + 2 * page, page) == 0);
     assert(munmap(shared, size) == 0);
