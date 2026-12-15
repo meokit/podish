@@ -216,6 +216,12 @@ internal static unsafe partial class AArch64Native
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_AdvanceBrowserRound")]
     internal static partial int AdvanceBrowserRound(nint pool, ulong ticket, uint mode);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_SetBrowserStopTraceV1")]
+    internal static partial int SetBrowserStopTraceV1(nint pool, uint enabled);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_BrowserStopTraceV1")]
+    internal static partial int BrowserStopTraceV1(nint pool, ulong ticket, void* output, uint size);
 #endif
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunSliceWithMemoryMode")]
     internal static partial int RunSliceWithMemoryMode(nint state, ulong budget, int singleStep, int sharedMemory);

@@ -8,6 +8,9 @@ use super::cpu::{
     CPU_SLICE_EXIT_STOP, CPU_SLICE_EXIT_WAIT,
 };
 use super::pool::{CompletionPhase, Pool, PoolFinish, PoolState, PoolToken, TrackedCompletion};
+use super::stop_trace::{
+    StopTraceCause, StopTraceObservation, StopTraceRecorder, StopTraceV1, STOP_TRACE_SIZE,
+};
 use super::worker::{StepContext, StepOutcome, WorkerStep};
 use crate::browser::{accumulate_work, BrowserKernel};
 use crate::leases::Leases;
@@ -737,6 +740,10 @@ struct BrowserPoolHandle {
     /// borrowing this cell, and drops every borrow before waiting on the pool
     /// or invoking an external hook.
     round: UnsafeCell<Option<BrowserRound>>,
+    /// Owner-only stop recorder. Accessed only while the single owner holds a
+    /// reservation from `active_ticket`; the CAS rejects reentrant/concurrent
+    /// API calls and workers never borrow this cell.
+    stop_trace: UnsafeCell<StopTraceRecorder>,
 }
 
 // SAFETY: `BrowserPoolHandle` is used by the single scheduler owner. It may be
@@ -899,6 +906,7 @@ pub unsafe extern "C" fn fk_browser_pool_create(
         threads,
         active_ticket: AtomicU64::new(0),
         round: UnsafeCell::new(None),
+        stop_trace: UnsafeCell::new(StopTraceRecorder::new()),
     })) as *mut c_void
 }
 
@@ -942,7 +950,8 @@ pub unsafe extern "C" fn fk_browser_pool_destroy(handle: *mut c_void) -> i32 {
     // normally advance/drain first; then `active_ticket` is already zero and
     // this is a no-op (no double drain).
     if current != 0 {
-        unsafe { drain_reserved_round_for_destroy(&core, &handle) };
+        let trace = unsafe { &mut *handle.stop_trace.get() };
+        drain_reserved_round_for_destroy(&core, &handle, trace, current);
     }
     core.closing.store(true, Ordering::Release);
     core.pool.stop();
@@ -1007,6 +1016,199 @@ impl LaneJob {
 }
 
 type LaneJobs = [LaneJob; MAX_LANES as usize];
+
+fn trace_peer_mask(initial_active_mask: u64, lane: Option<u32>) -> u64 {
+    match lane {
+        Some(lane) => match 1u64.checked_shl(lane) {
+            Some(bit) => initial_active_mask & !bit,
+            None => initial_active_mask,
+        },
+        None => initial_active_mask,
+    }
+}
+
+struct OwnerTrace<'a> {
+    generation: u64,
+    recorder: &'a mut StopTraceRecorder,
+}
+
+fn observe_trace(trace: &mut StopTraceRecorder, observation: StopTraceObservation) -> bool {
+    if !trace.is_enabled() {
+        return false;
+    }
+    trace.observe(observation, Instant::now())
+}
+
+fn observe_trace_failure(
+    trace: &mut StopTraceRecorder,
+    lane: Option<u32>,
+    logical_tid: i32,
+    peer_mask: u64,
+    remaining_ticket_mask: u64,
+    stop_bits: u32,
+) -> bool {
+    if !trace.is_enabled() {
+        return false;
+    }
+    trace.observe_failure(
+        lane,
+        logical_tid,
+        peer_mask,
+        remaining_ticket_mask,
+        stop_bits,
+        Instant::now(),
+    )
+}
+
+fn finish_trace(trace: &mut StopTraceRecorder, generation: u64, failed: bool) -> bool {
+    if !trace.is_enabled() {
+        return false;
+    }
+    trace.finish(generation, failed, Instant::now())
+}
+
+fn browser_result_cause(
+    target: *mut u8,
+    result: &BrowserStepResult,
+) -> Option<(StopTraceCause, bool)> {
+    let stop_bits = result.stop_requested;
+    if result.exit == CPU_SLICE_EXIT_FAULT
+        || result.deferred_faults != 0
+        || result.service == 2
+        || result.promoted != 0
+    {
+        return Some((StopTraceCause::FaultReplay, true));
+    }
+    if result.exit == CPU_SLICE_EXIT_WAIT {
+        return Some((StopTraceCause::Wait, true));
+    }
+    if result.service == 3 {
+        // service=3 covers both park (ticket != 0) and wake (ticket == 0 and
+        // woken > 0). Read only this just-completed lane's own target kernel;
+        // the caller checked tracing is enabled and validated the target.
+        let ticket =
+            unsafe { slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, ticket)) };
+        let woken = unsafe { slice_kernel_i32(target, std::mem::offset_of!(BrowserKernel, woken)) };
+        let cause = if ticket == 0 && woken > 0 {
+            StopTraceCause::Service
+        } else {
+            StopTraceCause::Wait
+        };
+        return Some((cause, true));
+    }
+    if result.service == 1 || result.deferred_interrupts != 0 || result.interrupt_vector >= 0 {
+        return Some((StopTraceCause::Service, true));
+    }
+    if result.exit == CPU_SLICE_EXIT_STOP {
+        return Some((
+            StopTraceCause::Urgent,
+            stop_bits & GUEST_ROUND_URGENT_INGRESS == 0,
+        ));
+    }
+    if result.exit == CPU_SLICE_EXIT_SERVICE {
+        if stop_bits & GUEST_ROUND_URGENT_INGRESS != 0 {
+            return Some((StopTraceCause::Urgent, false));
+        }
+        return Some((
+            StopTraceCause::Service,
+            stop_bits & GUEST_ROUND_SERVICE_STOP == 0,
+        ));
+    }
+    if stop_bits & GUEST_ROUND_URGENT_INGRESS != 0 {
+        return Some((StopTraceCause::Urgent, false));
+    }
+    if stop_bits & GUEST_ROUND_SERVICE_STOP != 0 {
+        return Some((StopTraceCause::Service, false));
+    }
+    None
+}
+
+fn observe_browser_result(
+    trace: &mut StopTraceRecorder,
+    round: &BrowserRound,
+    lane: usize,
+    logical_tid: i32,
+    target: *mut u8,
+    result: &BrowserStepResult,
+) -> bool {
+    if !trace.is_enabled() {
+        return false;
+    }
+    let Some((cause, attributed)) = browser_result_cause(target, result) else {
+        return false;
+    };
+    let observed_lane = attributed.then_some(lane as u32);
+    trace.observe(
+        StopTraceObservation {
+            cause,
+            lane: observed_lane,
+            logical_tid: if attributed { logical_tid } else { -1 },
+            peer_mask: trace_peer_mask(round.initial_active_mask, observed_lane),
+            remaining_ticket_mask: round.running as u64,
+            stop_bits: result.stop_requested,
+        },
+        Instant::now(),
+    )
+}
+
+fn observe_ambient_stop_bits(
+    trace: &mut StopTraceRecorder,
+    round: &BrowserRound,
+    stop_bits: u32,
+) -> bool {
+    let cause = if stop_bits & GUEST_ROUND_URGENT_INGRESS != 0 {
+        StopTraceCause::Urgent
+    } else if stop_bits & GUEST_ROUND_SERVICE_STOP != 0 {
+        StopTraceCause::Service
+    } else {
+        return false;
+    };
+    observe_trace(
+        trace,
+        StopTraceObservation {
+            cause,
+            lane: None,
+            logical_tid: -1,
+            peer_mask: round.initial_active_mask,
+            remaining_ticket_mask: round.running as u64,
+            stop_bits,
+        },
+    )
+}
+
+fn observe_mode2(trace: &mut StopTraceRecorder, round: &BrowserRound) -> bool {
+    if round.running == 0 {
+        return false;
+    }
+    observe_trace(
+        trace,
+        StopTraceObservation {
+            cause: StopTraceCause::Mode2,
+            lane: None,
+            logical_tid: -1,
+            peer_mask: round.initial_active_mask,
+            remaining_ticket_mask: round.running as u64,
+            stop_bits: 0,
+        },
+    )
+}
+
+fn fail_round_trace(
+    trace: &mut StopTraceRecorder,
+    round: &BrowserRound,
+    lane: Option<u32>,
+    logical_tid: i32,
+    stop_bits: u32,
+) -> bool {
+    observe_trace_failure(
+        trace,
+        lane,
+        logical_tid,
+        trace_peer_mask(round.initial_active_mask, lane),
+        round.running as u64,
+        stop_bits,
+    )
+}
 
 fn start_tracked_job(
     core: &Arc<BrowserPoolCore>,
@@ -1104,6 +1306,8 @@ unsafe fn continuation_aliases_running(
 
 struct BrowserRound {
     count: u32,
+    /// Active lane mask fixed at begin; sparse holes stay zero.
+    initial_active_mask: u64,
     /// True only for a full hosted pool submission: at least two pool lanes,
     /// count equals the configured pool lane count, and every primary lane is
     /// active with no holes.
@@ -1162,7 +1366,12 @@ unsafe fn begin_round(
     payload: usize,
     plan: *mut BrowserLeasePlan,
     dispatch_generation: u64,
+    trace: OwnerTrace<'_>,
 ) -> Option<BrowserRound> {
+    let OwnerTrace {
+        generation,
+        recorder: trace,
+    } = trace;
     if payload == 0 {
         return None;
     }
@@ -1348,6 +1557,7 @@ unsafe fn begin_round(
     let full_active = core.lanes >= 2 && count == core.lanes as u32 && active_mask == all_lanes;
     let mut round = BrowserRound {
         count,
+        initial_active_mask: active_mask as u64,
         full_active,
         plan,
         fresh_cap,
@@ -1367,6 +1577,8 @@ unsafe fn begin_round(
         fresh_jobs: 0,
         renewal_closed: false,
     };
+    trace.begin(generation, active_mask as u64);
+    let mut failed_start_lane = None;
     for lane in 0..count as usize {
         if active_mask & (1u32 << lane) == 0 {
             continue;
@@ -1381,15 +1593,26 @@ unsafe fn begin_round(
             payload,
             true,
         ) {
+            failed_start_lane = Some(lane as u32);
             round.failed = true;
             break;
         }
     }
     if round.failed {
+        if let Some(lane) = failed_start_lane {
+            let tid =
+                if (lane as usize) < MAX_LANES as usize && (lane as usize) < round.count as usize {
+                    round.lanes[lane as usize].target_tid
+                } else {
+                    -1
+                };
+            fail_round_trace(trace, &round, Some(lane), tid, 0);
+        }
         if round.running != 0 {
             core.pool.stop();
             let _ = drain_started_tickets(core, round.running);
         }
+        finish_trace(trace, generation, true);
         return None;
     }
     Some(round)
@@ -1403,12 +1626,18 @@ fn process_completion(
     round: &mut BrowserRound,
     completion: TrackedCompletion,
     allow_renewal: bool,
+    trace: &mut StopTraceRecorder,
 ) {
     let lane = completion.lane() as usize;
     if lane >= MAX_LANES as usize
         || lane >= round.count as usize
         || round.running & (1u32 << lane) == 0
     {
+        let fail_lane = (lane < MAX_LANES as usize).then_some(lane as u32);
+        let tid = fail_lane
+            .filter(|_| lane < round.count as usize)
+            .map_or(-1, |_| round.lanes[lane].target_tid);
+        fail_round_trace(trace, round, fail_lane, tid, 0);
         round.failed = true;
         round.stop_new = true;
         if core.pool.state() == PoolState::Running {
@@ -1441,6 +1670,8 @@ fn process_completion(
         return;
     }
     if !envelope_valid || phase != CompletionPhase::Completed {
+        let tid = round.lanes[lane].target_tid;
+        fail_round_trace(trace, round, Some(lane as u32), tid, 0);
         round.failed = true;
         round.stop_new = true;
         if core.pool.state() == PoolState::Running {
@@ -1479,6 +1710,13 @@ fn process_completion(
         && result.pinned_cpu == round.lanes[lane].job_pinned_cpu
         && result.pinned_cpu < 64;
     if !result_valid {
+        fail_round_trace(
+            trace,
+            round,
+            Some(lane as u32),
+            target_tid,
+            result.stop_requested,
+        );
         round.failed = true;
         round.stop_new = true;
         if core.pool.state() == PoolState::Running {
@@ -1486,6 +1724,7 @@ fn process_completion(
         }
         return;
     }
+    observe_browser_result(trace, round, lane, target_tid, target, &result);
     if needs_owner_rendezvous(&result) {
         round.stop_new = true;
     }
@@ -1502,6 +1741,7 @@ fn process_completion(
         // Live stop is respected even when the ordinary 2ms horizon has
         // already elapsed.
         if mode3_live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS) != 0 {
+            observe_ambient_stop_bits(trace, round, mode3_live_stop);
             round.stop_new = true;
             return;
         }
@@ -1532,6 +1772,8 @@ fn process_completion(
             ) {
                 round.renewal_closed = prior_renewal_closed;
             } else {
+                let tid = round.lanes[lane].target_tid;
+                fail_round_trace(trace, round, Some(lane as u32), tid, 0);
                 round.failed = true;
                 round.stop_new = true;
                 core.pool.stop();
@@ -1552,6 +1794,7 @@ fn process_completion(
         core.stop_requested(lane as u32)
     };
     if live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS) != 0 {
+        observe_ambient_stop_bits(trace, round, live_stop);
         round.stop_new = true;
         return;
     }
@@ -1569,6 +1812,8 @@ fn process_completion(
             });
             if let Some(slot) = claimed {
                 if slot < 0 || slot as u32 >= round.candidate_count {
+                    let tid = round.lanes[lane].target_tid;
+                    fail_round_trace(trace, round, Some(lane as u32), tid, 0);
                     round.failed = true;
                     round.stop_new = true;
                     core.pool.stop();
@@ -1576,6 +1821,8 @@ fn process_completion(
                 }
                 let slot = slot as usize;
                 if slot >= MAX_LANES as usize || round.candidate_claimed & (1u32 << slot) != 0 {
+                    let tid = round.lanes[lane].target_tid;
+                    fail_round_trace(trace, round, Some(lane as u32), tid, 0);
                     round.failed = true;
                     round.stop_new = true;
                     core.pool.stop();
@@ -1610,6 +1857,8 @@ fn process_completion(
                     round.renewal_closed = prior_renewal_closed;
                     scheduled = true;
                 } else {
+                    let tid = round.lanes[lane].target_tid;
+                    fail_round_trace(trace, round, Some(lane as u32), tid, 0);
                     round.failed = true;
                     round.stop_new = true;
                     core.pool.stop();
@@ -1651,6 +1900,8 @@ fn process_completion(
                 payload,
                 false,
             ) {
+                let tid = round.lanes[lane].target_tid;
+                fail_round_trace(trace, round, Some(lane as u32), tid, 0);
                 round.failed = true;
                 round.stop_new = true;
                 core.pool.stop();
@@ -1690,30 +1941,42 @@ fn wait_and_process_one(
     core: &Arc<BrowserPoolCore>,
     round: &mut BrowserRound,
     allow_renewal: bool,
+    trace: &mut StopTraceRecorder,
 ) -> bool {
     let Some(completion) = core.pool.wait_any() else {
+        let remaining = round.running as u64;
         round.failed = true;
         round.stop_new = true;
         round.running = 0;
+        observe_trace_failure(trace, None, -1, round.initial_active_mask, remaining, 0);
         return false;
     };
-    process_completion(core, round, completion, allow_renewal);
+    process_completion(core, round, completion, allow_renewal, trace);
     true
 }
 
 /// Stop admitting fresh jobs and drain every started tracked job to terminal.
 /// Shared by advance mode 2 and destroy's active-round drain.
-fn drain_round(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound) -> i32 {
+fn drain_round(
+    core: &Arc<BrowserPoolCore>,
+    round: &mut BrowserRound,
+    trace: &mut StopTraceRecorder,
+) -> i32 {
     round.stop_new = true;
     while round.running != 0 {
-        if !wait_and_process_one(core, round, false) {
+        if !wait_and_process_one(core, round, false, trace) {
             break;
         }
     }
     drained_status(core, round)
 }
 
-fn advance_owned_round(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound, mode: u32) -> i32 {
+fn advance_owned_round(
+    core: &Arc<BrowserPoolCore>,
+    round: &mut BrowserRound,
+    mode: u32,
+    trace: &mut StopTraceRecorder,
+) -> i32 {
     if round.running == 0 {
         return drained_status(core, round);
     }
@@ -1722,18 +1985,21 @@ fn advance_owned_round(core: &Arc<BrowserPoolCore>, round: &mut BrowserRound, mo
             let Some(completion) = core.pool.take_any() else {
                 return 2;
             };
-            process_completion(core, round, completion, false);
+            process_completion(core, round, completion, false, trace);
             pending_or_drained(core, round)
         }
         1 => {
-            if !wait_and_process_one(core, round, false) {
+            if !wait_and_process_one(core, round, false, trace) {
                 return 0;
             }
             pending_or_drained(core, round)
         }
-        2 => drain_round(core, round),
+        2 => {
+            observe_mode2(trace, round);
+            drain_round(core, round, trace)
+        }
         3 => {
-            if !wait_and_process_one(core, round, true) {
+            if !wait_and_process_one(core, round, true, trace) {
                 return 0;
             }
             pending_or_drained(core, round)
@@ -1784,6 +2050,7 @@ pub unsafe extern "C" fn fk_browser_pool_begin(
         handle.active_ticket.store(0, Ordering::Release);
         return 0;
     };
+    let trace = unsafe { &mut *handle.stop_trace.get() };
     let round = unsafe {
         begin_round(
             &handle.core,
@@ -1792,6 +2059,10 @@ pub unsafe extern "C" fn fk_browser_pool_begin(
             payload,
             plan,
             dispatch_generation,
+            OwnerTrace {
+                generation: ticket,
+                recorder: trace,
+            },
         )
     };
     match round {
@@ -1850,32 +2121,37 @@ pub unsafe extern "C" fn fk_browser_pool_advance(
     {
         return -1;
     }
+    let trace = unsafe { &mut *handle.stop_trace.get() };
     let cell = unsafe { handle.round_cell() };
     let Some(mut round) = (unsafe { (*cell).take() }) else {
         handle.active_ticket.store(ticket, Ordering::Release);
         return -1;
     };
-    let status = advance_owned_round(&handle.core, &mut round, mode);
+    let status = advance_owned_round(&handle.core, &mut round, mode, trace);
     if status == 2 || status == 3 {
         unsafe {
             *cell = Some(round);
         }
         handle.active_ticket.store(ticket, Ordering::Release);
     } else {
+        finish_trace(trace, ticket, status != 1);
         handle.active_ticket.store(0, Ordering::Release);
     }
     status
 }
 
-unsafe fn drain_reserved_round_for_destroy(
+fn drain_reserved_round_for_destroy(
     core: &Arc<BrowserPoolCore>,
     handle: &BrowserPoolHandle,
+    trace: &mut StopTraceRecorder,
+    generation: u64,
 ) {
     let cell = unsafe { handle.round_cell() };
     let Some(mut round) = (unsafe { (*cell).take() }) else {
         return;
     };
-    let _ = drain_round(core, &mut round);
+    let status = drain_round(core, &mut round, trace);
+    finish_trace(trace, generation, status != 1);
 }
 
 #[no_mangle]
@@ -1895,6 +2171,107 @@ pub unsafe extern "C" fn fk_browser_pool_lanes(handle: *mut c_void) -> u32 {
     }
     let handle = unsafe { &*handle.cast::<BrowserPoolHandle>() };
     handle.core.lanes as u32
+}
+
+/// Enable or disable per-pool stop accounting. Accepted only while idle and
+/// non-reentrant; returns 1 accepted, 0 rejected without mutation.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by `fk_browser_pool_create`
+/// that has not been destroyed. The caller must be the single scheduler owner
+/// and must not race destroy or any other owner API on this handle; reentrant
+/// or concurrent calls are rejected through the owner reservation.
+#[no_mangle]
+pub unsafe extern "C" fn fk_browser_pool_set_stop_trace_v1(
+    handle: *mut c_void,
+    enabled: u32,
+) -> i32 {
+    if handle.is_null() || enabled > 1 {
+        return 0;
+    }
+    let owner = unsafe { &*handle.cast::<BrowserPoolHandle>() };
+    if owner.active_ticket.load(Ordering::Acquire) != 0 {
+        return 0;
+    }
+    if owner
+        .active_ticket
+        .compare_exchange(0, RESERVED_TICKET, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
+    let accepted = {
+        let recorder = unsafe { &mut *owner.stop_trace.get() };
+        recorder.set_enabled(enabled != 0)
+    };
+    owner.active_ticket.store(0, Ordering::Release);
+    i32::from(accepted)
+}
+
+/// Copy a fixed 80-byte stop trace snapshot for a valid active partial or
+/// retained terminal generation. Returns 1 written, 0 rejected without
+/// mutating `out`; the owner reservation rejects reentrant/concurrent calls.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by `fk_browser_pool_create`
+/// that has not been destroyed. The caller must be the single scheduler owner
+/// and must not race destroy or any other owner API on this handle. `out` must
+/// be null or, when `size == STOP_TRACE_SIZE`, point to `size` writable bytes
+/// aligned to `std::mem::align_of::<StopTraceV1>()` that are disjoint from the
+/// pool handle, its recorder state, and any concurrently borrowed memory; any
+/// non-null `out` passed must remain writable for the duration of the call.
+/// Misaligned, null, wrong-size, disabled, stale or busy calls are rejected
+/// without writing and leave `out` untouched.
+#[no_mangle]
+pub unsafe extern "C" fn fk_browser_pool_stop_trace_v1(
+    handle: *mut c_void,
+    ticket: u64,
+    out: *mut c_void,
+    size: u32,
+) -> i32 {
+    if handle.is_null()
+        || out.is_null()
+        || size as usize != STOP_TRACE_SIZE
+        || !(out as usize).is_multiple_of(std::mem::align_of::<StopTraceV1>())
+        || ticket == 0
+    {
+        return 0;
+    }
+    let owner = unsafe { &*handle.cast::<BrowserPoolHandle>() };
+    let current = owner.active_ticket.load(Ordering::Acquire);
+    if current == RESERVED_TICKET {
+        return 0;
+    }
+    if owner
+        .active_ticket
+        .compare_exchange(
+            current,
+            RESERVED_TICKET,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return 0;
+    }
+    let written = {
+        let recorder = unsafe { &mut *owner.stop_trace.get() };
+        if recorder.is_enabled() {
+            match recorder.snapshot(ticket, Instant::now()) {
+                Some(snapshot) => {
+                    unsafe {
+                        out.cast::<StopTraceV1>().write(snapshot);
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        }
+    };
+    owner.active_ticket.store(current, Ordering::Release);
+    i32::from(written)
 }
 
 extern "C" {

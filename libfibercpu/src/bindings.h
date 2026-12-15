@@ -214,6 +214,19 @@ uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices
 // 1 success drained, 2 pending no progress, 3 pending after one completion
 // (possibly resubmitted).
 int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t mode);
+// Opt-in per-pool stop accounting. Both calls require a non-null live pool on
+// its owner thread and reject foreign, reentrant and orphaned pools; callers
+// must not race destroy. Set accepts enabled 0/1, requires C++ submission state
+// Idle (rejects Preparing/Beginning/Active/Advancing/Draining/Finalizing), and
+// returns 1 when accepted or 0 without mutation. Snapshot requires C++ state
+// Idle or Active (rejects Preparing/Beginning/Advancing/Draining/Finalizing)
+// and copies the 80-byte StopTraceV1 for the active partial or retained
+// terminal generation matching ticket. On success, out must point to 80
+// writable bytes aligned to 8 and disjoint from pool/handle state; null,
+// misaligned, wrong-size, stale, disabled or busy calls return 0 without
+// modifying out.
+int AArch64_SetBrowserStopTraceV1(BrowserSmpPool* pool, uint32_t enabled);
+int AArch64_BrowserStopTraceV1(BrowserSmpPool* pool, uint64_t ticket, void* out, uint32_t size);
 #endif
 // Only the faulting callback may install. The caller owns a fresh pooled
 // backing and sets shared whenever another scheduled engine uses the MMU.

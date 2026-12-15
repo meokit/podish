@@ -24,6 +24,7 @@ public partial class KernelScheduler
         private readonly AArch64Native.BrowserSlice[] _candidates;
         private readonly AArch64Native.BrowserLeasePlan[] _leasePlan;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
+        private readonly bool _stopTrace;
         private long _identities, _queries, _clocks, _fallbacks, _futexes, _parks, _wakes, _fdCalls;
         private long _dups, _closes, _reads, _preads, _crossCloses, _pageReads;
         private readonly NativeFutex?[] _borrowedTables;
@@ -59,6 +60,38 @@ public partial class KernelScheduler
             _leasePlan = GC.AllocateArray<AArch64Native.BrowserLeasePlan>(1, pinned: true);
             _pool = AArch64Native.CreateBrowserPool(count);
             if (_pool == 0) throw new InvalidOperationException("Cannot start Browser vCPU workers.");
+            _stopTrace = TryEnableStopTrace(_pool);
+        }
+
+        private static bool TryEnableStopTrace(nint pool)
+        {
+            if (!GuestStopTrace.EnabledFromEnvironment()) return false;
+            try
+            {
+                return AArch64Native.SetBrowserStopTraceV1(pool, 1) == 1;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private unsafe void ReportStopTrace(ulong ticket)
+        {
+            if (!_stopTrace || _pool == 0 || ticket == 0) return;
+            try
+            {
+                var snapshot = default(GuestStopTraceV1);
+                if (AArch64Native.BrowserStopTraceV1(_pool, ticket, &snapshot, GuestStopTraceV1.AbiSize) != 1)
+                    return;
+                if (!GuestStopTrace.Validate(in snapshot, ticket))
+                    return;
+                GuestStopTrace.WriteBrowser(in snapshot);
+            }
+            catch
+            {
+                // Diagnostic snapshot errors must not alter drain or cleanup proof.
+            }
         }
 
         private void CollectMemoryContexts(out MemoryRuntimeContext? first, out MemoryRuntimeContext[]? extra)
@@ -318,12 +351,21 @@ public partial class KernelScheduler
                         try { AArch64Native.RequestUrgentRoundStop(execution.Stop); }
                         catch { /* emergency mode 2 drain still must run */ }
                         roundSucceeded = DrainBrowserRound(ticket, profile);
+                        terminal = true;
                     }
-                    _browserLeases.End(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr, roundSucceeded);
-                    GC.KeepAlive(counts);
-                    GC.KeepAlive(work);
-                    GC.KeepAlive(candidates);
-                    GC.KeepAlive(leasePlan);
+                    try
+                    {
+                        _browserLeases.End(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr, roundSucceeded);
+                    }
+                    finally
+                    {
+                        GC.KeepAlive(counts);
+                        GC.KeepAlive(work);
+                        GC.KeepAlive(candidates);
+                        GC.KeepAlive(leasePlan);
+                        if (terminal && ticket != 0)
+                            ReportStopTrace(ticket);
+                    }
                 }
                 if (profile != null)
                 {

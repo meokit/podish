@@ -363,6 +363,8 @@ extern "C" int fk_browser_pool_advance(BrowserPoolHandle* handle, uint64_t ticke
 extern "C" void fk_browser_pool_resume(uint32_t resume_id);
 extern "C" int fk_browser_pool_failed_lane(BrowserPoolHandle* handle);
 extern "C" uint32_t fk_browser_pool_lanes(BrowserPoolHandle* handle);
+extern "C" int fk_browser_pool_set_stop_trace_v1(BrowserPoolHandle* handle, uint32_t enabled);
+extern "C" int fk_browser_pool_stop_trace_v1(BrowserPoolHandle* handle, uint64_t ticket, void* out, uint32_t size);
 
 // Pool-owned active submission. The owner writes the input references while
 // Preparing and publishes Beginning before the Rust begin call. Hooks are
@@ -834,5 +836,24 @@ int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t 
     }
     submission.state.store(BrowserActiveSubmission::Active, std::memory_order_release);
     return -1;
+}
+
+int AArch64_SetBrowserStopTraceV1(BrowserSmpPool* pool, uint32_t enabled) {
+    if (!pool) return 0;
+    if (!BrowserOwnerThread(pool)) return 0;
+    if (pool->active.state.load(std::memory_order_acquire) != BrowserActiveSubmission::Idle) return 0;
+    if (fiberish::browser_lane) return 0;
+    if (!pool->rust || pool->orphaned) return 0;
+    return fk_browser_pool_set_stop_trace_v1(pool->rust, enabled);
+}
+
+int AArch64_BrowserStopTraceV1(BrowserSmpPool* pool, uint64_t ticket, void* out, uint32_t size) {
+    if (!pool) return 0;
+    if (!BrowserOwnerThread(pool)) return 0;
+    const uint32_t state = pool->active.state.load(std::memory_order_acquire);
+    if (state != BrowserActiveSubmission::Idle && state != BrowserActiveSubmission::Active) return 0;
+    if (fiberish::browser_lane) return 0;
+    if (!pool->rust || pool->orphaned) return 0;
+    return fk_browser_pool_stop_trace_v1(pool->rust, ticket, out, size);
 }
 #endif
