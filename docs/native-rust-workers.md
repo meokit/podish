@@ -137,7 +137,20 @@ B28 上连续四次运行，两端的计算结果均一致。Browser 每次报�
 - `generation` 标识一次池提交。`reason` 依次编码为正常结束（1）、服务（2）、故障或重放（3）、等待（4）、紧急事件（5）、调度线程请求排空（6）和失败（7）。后续失败另记 `failed` 和 `failed_lane`，保留初始原因。
 - `active` 是初始活跃 lane 集合。能定位发起 lane 时，`peers` 排除该 lane。只看到共享停止位时，`peers` 包含整个活跃集合，`lane` 与 `tid` 均为 -1。能定位 lane 但缺少可靠任务身份时，`tid` 仍为 -1。
 - `remaining` 记录首次观测时尚未取回的作业票据，包含已完成但未领取的结果。`duration_ns` 从调度线程首次观察到原因计至排空。两者都无法说明某个同伴实际暂停了多久，也不能把某次停机归到特定系统调用。
-- 当前记录范围是池的一轮提交。单任务等待、空闲 lane 休眠、局部同步和定向失效确认仍需各自的事件来源。判断全局停机还需核对目标集合及逐 lane 的确认代次。
+- `[guest-stop]` 只覆盖一轮提交。判断定向失效是否完成，还需要核对目标集合和逐 lane 的确认代次。
+
+### 区分任务等待、lane 等待和整池汇合
+
+Rust 端可以调用 [`Pool::observe()`](../Fiberish.Kernel/src/resident/pool.rs) 按需读取[池快照](../Fiberish.Kernel/src/resident/pool/observation.rs)。读取保留全部完成票据，不改变准入状态。各 lane 依次采样，不能把所有位当作同一瞬间的状态。池重建后 `generation` 改变，恢复准入后 `epoch` 改变。两者都匹配也只能确认快照的来源。
+
+| 要判断的状态 | 依据 |
+| --- | --- |
+| 单个任务等待异步结果 | 查看该任务的[异步操作](../Fiberish.Kernel/src/task/async_op.rs)和任务状态。任务等待时原 lane 可以执行其他任务 |
+| worker 等待下一步 | `parked_mask` 表示已登记 `wait_for_step`，且采样时仍未满足唤醒条件。仅凭 Idle 或 Done 无法判断线程是否等待，观察结果也不代表宿主操作系统已将它移出 CPU |
+| 单个 lane 等待恢复 | `yielded_mask` 表示当前步骤已让出并保留恢复票据。此时驱动线程也可能在 `parked_mask` 中 |
+| 整池已汇合 | 用 `Pool::is_quiescent()` 或 `wait_quiescent()` 确认。池必须已关闭准入并进入 Quiescing，所有 lane 都处于 Idle 或 Done，且没有未完成作业或尚未领取的结果 |
+
+`tracked_active_mask` 记录在途作业，`tracked_ready_mask` 记录已结束、尚未领取的结果。两者互斥。即使只有后者非零，恢复准入仍会失败。快照仅供诊断，释放资源时仍须遵循原有汇合协议。
 
 ### 用进度证明隔离
 

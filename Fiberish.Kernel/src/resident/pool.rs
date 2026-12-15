@@ -5,8 +5,10 @@
 //! ordering. Thread creation stays in the platform adapter so Browser and
 //! Native drive the same state transitions.
 mod completion;
+mod observation;
 
 pub use completion::{CompletionPhase, TrackedCompletion, TrackedTicket};
+pub use observation::PoolObservation;
 
 use super::worker::{
     ResumeToken, StepContext, StepOutcome, StepPublication, Worker, WorkerPhase, WorkerStep,
@@ -25,11 +27,22 @@ const QUIESCING: u8 = 5;
 
 static NEXT_POOL_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-fn next_generation() -> u64 {
+// Checked, non-recycling generation allocation. `0` is reserved and reaching
+// `u64::MAX` exhausts the counter permanently.
+fn allocate_generation(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
     loop {
-        let generation = NEXT_POOL_GENERATION.fetch_add(1, Ordering::Relaxed);
-        if generation != 0 {
-            return generation;
+        if current == 0 || current == u64::MAX {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(current),
+            Err(actual) => current = actual,
         }
     }
 }
@@ -84,7 +97,7 @@ impl fmt::Display for PoolError {
             }
             Self::LaneBusy(lane) => write!(f, "pool lane {lane} has an active or unconsumed job"),
             Self::NotRunning => write!(f, "pool admission is not open"),
-            Self::GenerationExhausted => write!(f, "pool lane submission generation exhausted"),
+            Self::GenerationExhausted => write!(f, "pool generation exhausted"),
             Self::NotQuiescing => write!(f, "pool is not quiescing"),
             Self::NotQuiescent => write!(f, "pool has not drained for quiesce"),
             Self::EpochExhausted => write!(f, "pool admission epoch exhausted"),
@@ -163,11 +176,21 @@ impl Pool {
     /// Create a starting pool. Lanes accept no work and no resumes until the
     /// platform adapter calls `activate` after all startup work succeeds.
     pub fn new(lanes: usize, spin_us: u32) -> Result<Self, PoolError> {
+        Self::new_with_generation_counter(lanes, spin_us, &NEXT_POOL_GENERATION)
+    }
+
+    fn new_with_generation_counter(
+        lanes: usize,
+        spin_us: u32,
+        generation_counter: &AtomicU64,
+    ) -> Result<Self, PoolError> {
         if lanes == 0 || lanes > 64 {
             return Err(PoolError::InvalidLaneCount(lanes));
         }
+        let generation =
+            allocate_generation(generation_counter).ok_or(PoolError::GenerationExhausted)?;
         Ok(Self {
-            generation: next_generation(),
+            generation,
             epoch: AtomicU64::new(1),
             lanes: (0..lanes).map(|_| Worker::new(spin_us)).collect(),
             state: AtomicU8::new(STARTING),
@@ -600,6 +623,35 @@ impl Pool {
                 .lanes
                 .iter()
                 .all(|worker| matches!(worker.phase(), WorkerPhase::Idle | WorkerPhase::Done))
+    }
+
+    /// Read an allocation-free diagnostic snapshot of pool identity, worker
+    /// phases, real parked drivers and tracked completion masks. See
+    /// `PoolObservation` for snapshot consistency and limits: this is not a
+    /// global stop, and `is_quiescent`/`wait_quiescent` remain the only
+    /// checkpoint rendezvous proof. Observation does not sync or consume
+    /// completions and never changes admission, jobs or wakeups.
+    pub fn observe(&self) -> PoolObservation {
+        let _gate = self.gate.lock().unwrap();
+        let mut state = PoolState::from_raw(self.state.load(Ordering::Acquire));
+        if state == PoolState::Stopping && self.lanes.iter().all(Worker::is_terminal) {
+            state = PoolState::Stopped;
+        }
+        let mut observation = PoolObservation::new(
+            self.generation,
+            self.epoch.load(Ordering::Acquire),
+            state,
+            self.lanes.len(),
+        );
+        for (lane, worker) in self.lanes.iter().enumerate() {
+            let (phase, parked) = worker.observe_phase_and_parked();
+            observation.record_lane(lane, phase, parked);
+        }
+        let book = self.completions.lock().unwrap();
+        observation.tracked_active_mask = book.active_mask();
+        observation.tracked_ready_mask = book.ready_mask();
+        observation.quiescent = self.quiescent_locked(&book);
+        observation
     }
 
     /// Explicit rendezvous check for checkpoint: admission is closed, every
@@ -1422,5 +1474,385 @@ mod tests {
         let drained = shared.try_take(running).expect("running drain completion");
         assert_eq!(drained.phase, CompletionPhase::Stopped);
         assert_eq!(drained.payload, 1);
+    }
+
+    #[test]
+    fn observation_tracks_single_lane_phases_yield_resume_and_ready_masks() {
+        let pool = pooled(1);
+        let initial = pool.observe();
+        assert_eq!(initial.generation, pool.generation());
+        assert_eq!(initial.epoch, pool.epoch());
+        assert_eq!(initial.state, PoolState::Running);
+        assert_eq!(initial.lane_count, 1);
+        assert_eq!(initial.idle_mask, 1);
+        // Merely Idle is not a parked driver.
+        assert_eq!(initial.parked_mask, 0);
+        assert_eq!(initial.tracked_active_mask, 0);
+        assert_eq!(initial.tracked_ready_mask, 0);
+        assert!(!initial.is_quiescing());
+        assert!(!initial.is_quiescent());
+
+        let ticket = pool.submit_tracked(0, 55).unwrap();
+        let pending = pool.observe();
+        assert_eq!(pending.pending_mask, 1);
+        assert_eq!(pending.idle_mask, 0);
+        assert_eq!(pending.tracked_active_mask, 1);
+        assert_eq!(pending.tracked_ready_mask, 0);
+
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected running step");
+        };
+        let running = pool.observe();
+        assert_eq!(running.running_mask, 1);
+        assert_eq!(running.pending_mask, 0);
+        assert_eq!(running.parked_mask, 0);
+        assert_eq!(running.tracked_active_mask, 1);
+
+        let PoolFinish::Yielded(token) = pool.finish_step(0, step, StepOutcome::Yield).unwrap()
+        else {
+            panic!("expected yield");
+        };
+        let yielded = pool.observe();
+        assert_eq!(yielded.yielded_mask, 1);
+        assert_eq!(yielded.running_mask, 0);
+        assert_eq!(yielded.resumed_mask, 0);
+        assert_eq!(yielded.parked_mask, 0);
+        assert_eq!(yielded.tracked_active_mask, 1);
+        assert_eq!(yielded.tracked_ready_mask, 0);
+
+        assert_eq!(pool.resume(token), Ok(()));
+        let resumed = pool.observe();
+        assert_eq!(resumed.resumed_mask, 1);
+        assert_eq!(resumed.yielded_mask, 0);
+        assert_eq!(resumed.running_mask, 0);
+
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected resumed step");
+        };
+        pool.finish_step(0, step, StepOutcome::Complete).unwrap();
+        let ready = pool.observe();
+        assert_eq!(ready.done_mask, 1);
+        assert_eq!(ready.parked_mask, 0);
+        assert_eq!(ready.tracked_active_mask, 0);
+        assert_eq!(ready.tracked_ready_mask, 1);
+        assert_eq!(pool.try_take(ticket).unwrap().payload, 55);
+        let consumed = pool.observe();
+        assert_eq!(consumed.tracked_active_mask, 0);
+        assert_eq!(consumed.tracked_ready_mask, 0);
+    }
+
+    fn observe_until(pool: &Pool, ready: impl Fn(&PoolObservation) -> bool) -> PoolObservation {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let observation = pool.observe();
+            if ready(&observation) {
+                return observation;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "observation condition not reached: {observation:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn observation_separates_parked_waiter_from_idle_done_and_running_lanes() {
+        use std::sync::Arc;
+
+        struct WaiterGuard {
+            pool: Arc<Pool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl WaiterGuard {
+            fn shutdown(mut self) {
+                self.pool.stop();
+                if let Some(handle) = self.handle.take() {
+                    handle.join().unwrap();
+                }
+            }
+        }
+
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.handle.take() {
+                    self.pool.stop();
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let pool = Arc::new(pooled(2));
+        let waiter = WaiterGuard {
+            pool: Arc::clone(&pool),
+            handle: Some({
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || loop {
+                    match pool.claim_step(1).unwrap() {
+                        WorkerStep::Park => {
+                            if pool.wait_for_step(1).is_err() {
+                                return;
+                            }
+                        }
+                        WorkerStep::Exit => return,
+                        WorkerStep::Run(step) => {
+                            pool.finish_step(1, step, StepOutcome::Complete).unwrap();
+                        }
+                    }
+                })
+            }),
+        };
+        // Lane 0 is merely Idle; lane 1 is registered in wait_for_step.
+        let parked = observe_until(&pool, |o| o.parked_mask == 0b10);
+        assert_eq!(parked.idle_mask, 0b11);
+        assert_eq!(parked.parked_mask, 0b10);
+        assert_eq!(parked.running_mask, 0);
+
+        let held = pool.submit_tracked(0, 10).unwrap();
+        let WorkerStep::Run(held_step) = pool.claim_step(0).unwrap() else {
+            panic!("expected held step");
+        };
+        let held_observation = pool.observe();
+        assert_eq!(held_observation.running_mask, 0b01);
+        assert_eq!(held_observation.idle_mask, 0b10);
+        assert_eq!(held_observation.parked_mask, 0b10);
+        assert_eq!(held_observation.tracked_active_mask, 0b01);
+
+        assert!(pool.submit(1, 20));
+        let completed_waiter = observe_until(&pool, |o| {
+            o.done_mask == 0b10 && o.parked_mask == 0b10 && o.running_mask == 0b01
+        });
+        assert_eq!(completed_waiter.tracked_ready_mask, 0);
+        assert_eq!(completed_waiter.tracked_active_mask, 0b01);
+
+        assert_eq!(
+            pool.finish_step(0, held_step, StepOutcome::Complete)
+                .unwrap(),
+            PoolFinish::Completed
+        );
+        let done = pool.observe();
+        assert_eq!(done.done_mask, 0b11);
+        // Lane 0 is Done without a parked driver; lane 1 is Done and parked.
+        assert_eq!(done.parked_mask, 0b10);
+        assert_eq!(done.tracked_active_mask, 0);
+        assert_eq!(done.tracked_ready_mask, 0b01);
+        assert_eq!(pool.try_take(held).unwrap().payload, 10);
+
+        waiter.shutdown();
+        let stopped = pool.observe();
+        assert_eq!(stopped.state, PoolState::Stopped);
+        assert_eq!(stopped.stopped_mask, 0b11);
+        assert_eq!(stopped.parked_mask, 0);
+        assert_eq!(stopped.tracked_active_mask, 0);
+        assert_eq!(stopped.tracked_ready_mask, 0);
+    }
+
+    #[test]
+    fn observation_handles_sparse_sixty_four_lane_masks() {
+        let pool = pooled(64);
+        let idle = pool.observe();
+        assert_eq!(idle.lane_count, 64);
+        assert_eq!(idle.idle_mask, u64::MAX);
+        assert_eq!(idle.parked_mask, 0);
+        assert_eq!(idle.tracked_active_mask, 0);
+        assert_eq!(idle.tracked_ready_mask, 0);
+
+        let done_ticket = pool.submit_tracked(0, 10).unwrap();
+        let WorkerStep::Run(step0) = pool.claim_step(0).unwrap() else {
+            panic!("expected lane 0 step");
+        };
+        pool.finish_step(0, step0, StepOutcome::Complete).unwrap();
+        assert_eq!(done_ticket.pool_generation(), pool.generation());
+
+        assert!(pool.submit(5, 11));
+        let _yielded_ticket = pool.submit_tracked(37, 12).unwrap();
+        let WorkerStep::Run(step37) = pool.claim_step(37).unwrap() else {
+            panic!("expected lane 37 step");
+        };
+        let PoolFinish::Yielded(_) = pool.finish_step(37, step37, StepOutcome::Yield).unwrap()
+        else {
+            panic!("expected lane 37 yield");
+        };
+
+        let _running_ticket = pool.submit_tracked(63, 13).unwrap();
+        let WorkerStep::Run(_step63) = pool.claim_step(63).unwrap() else {
+            panic!("expected lane 63 step");
+        };
+
+        let occupied = (1u64 << 0) | (1u64 << 5) | (1u64 << 37) | (1u64 << 63);
+        let sparse = pool.observe();
+        assert_eq!(sparse.idle_mask, !occupied);
+        assert_eq!(sparse.done_mask, 1u64 << 0);
+        assert_eq!(sparse.pending_mask, 1u64 << 5);
+        assert_eq!(sparse.yielded_mask, 1u64 << 37);
+        assert_eq!(sparse.running_mask, 1u64 << 63);
+        assert_eq!(sparse.parked_mask, 0);
+        assert_eq!(sparse.tracked_active_mask, (1u64 << 37) | (1u64 << 63));
+        assert_eq!(sparse.tracked_ready_mask, 1u64 << 0);
+        assert!(!sparse.is_quiescent());
+    }
+
+    #[test]
+    fn observation_ready_completion_blocks_quiescence_until_consumed_and_restore_changes_epoch() {
+        let pool = pooled(1);
+        let initial = pool.observe();
+        let ticket = pool.submit_tracked(0, 7).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected tracked step");
+        };
+        pool.finish_step(0, step, StepOutcome::Complete).unwrap();
+
+        let ready = pool.observe();
+        assert_eq!(ready.tracked_active_mask, 0);
+        assert_eq!(ready.tracked_ready_mask, 1);
+        assert_eq!(ready.done_mask, 1);
+        assert!(!ready.is_quiescent());
+
+        assert!(pool.quiesce());
+        let quiescing = pool.observe();
+        assert_eq!(quiescing.state, PoolState::Quiescing);
+        assert!(quiescing.is_quiescing());
+        assert!(!quiescing.is_quiescent());
+        assert_eq!(quiescing.tracked_active_mask, 0);
+        assert_eq!(quiescing.tracked_ready_mask, 1);
+        assert_eq!(
+            pool.restore_admission().unwrap_err(),
+            PoolError::NotQuiescent
+        );
+
+        assert_eq!(pool.try_take(ticket).unwrap().payload, 7);
+        let quiescent = pool.observe();
+        assert!(quiescent.is_quiescing());
+        assert!(quiescent.is_quiescent());
+        assert_eq!(quiescent.tracked_ready_mask, 0);
+        assert_eq!(quiescent.tracked_active_mask, 0);
+
+        let next_epoch = pool.restore_admission().unwrap();
+        let reopened = pool.observe();
+        assert_eq!(reopened.generation, initial.generation);
+        assert_eq!(reopened.epoch, next_epoch);
+        assert_eq!(reopened.state, PoolState::Running);
+        assert!(!reopened.is_quiescing());
+        assert!(!reopened.is_quiescent());
+
+        // Retained snapshots from before restore cannot match the reopened
+        // pool's epoch, and a newly created pool gets a fresh generation.
+        assert!(initial.matches(initial.generation, initial.epoch));
+        assert!(!initial.matches(reopened.generation, reopened.epoch));
+        assert!(!quiescent.matches(reopened.generation, reopened.epoch));
+        assert!(reopened.matches(reopened.generation, reopened.epoch));
+        let other = pooled(1);
+        let other_observation = other.observe();
+        assert_ne!(other_observation.generation, reopened.generation);
+        assert!(!reopened.matches(other_observation.generation, other_observation.epoch));
+    }
+
+    #[test]
+    fn pool_generation_allocator_is_checked_and_exhaustion_returns_error() {
+        use std::sync::atomic::Ordering;
+
+        let local = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_generation(&local), Some(u64::MAX - 1));
+        assert_eq!(local.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(allocate_generation(&local), None);
+        assert_eq!(allocate_generation(&local), None);
+        assert_eq!(local.load(Ordering::Relaxed), u64::MAX);
+
+        let sentinel = AtomicU64::new(0);
+        assert_eq!(allocate_generation(&sentinel), None);
+        assert_eq!(sentinel.load(Ordering::Relaxed), 0);
+
+        let exhausted = AtomicU64::new(u64::MAX);
+        assert_eq!(
+            Pool::new_with_generation_counter(1, 0, &exhausted).err(),
+            Some(PoolError::GenerationExhausted)
+        );
+        assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn observation_reports_only_unsatisfied_registered_step_waits() {
+        // Real submit notifies while the synthetic registration remains set,
+        // modeling the publisher-releases-Meta-before-waiter-reacquires window.
+        let pool = pooled(1);
+        pool.lanes[0].set_registered_step_wait_for_test(true);
+        assert_eq!(pool.observe().parked_mask, 1);
+        assert!(pool.submit(0, 1));
+        assert!(pool.lanes[0].registered_step_wait_for_test());
+        let submitted = pool.observe();
+        assert_eq!(submitted.pending_mask, 1);
+        assert_eq!(submitted.parked_mask, 0);
+
+        // Real resume leaves the registration set but Resumed is runnable.
+        let pool = pooled(1);
+        assert!(pool.submit(0, 2));
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected yielded step");
+        };
+        let PoolFinish::Yielded(token) = pool.finish_step(0, step, StepOutcome::Yield).unwrap()
+        else {
+            panic!("expected yield");
+        };
+        pool.lanes[0].set_registered_step_wait_for_test(true);
+        assert_eq!(pool.resume(token), Ok(()));
+        assert!(pool.lanes[0].registered_step_wait_for_test());
+        let resumed = pool.observe();
+        assert_eq!(resumed.resumed_mask, 1);
+        assert_eq!(resumed.parked_mask, 0);
+
+        // Real stop leaves the terminal Stopped lane excluded.
+        let pool = pooled(1);
+        pool.lanes[0].set_registered_step_wait_for_test(true);
+        pool.stop();
+        assert!(pool.lanes[0].registered_step_wait_for_test());
+        let stopped = pool.observe();
+        assert_eq!(stopped.stopped_mask, 1);
+        assert_eq!(stopped.state, PoolState::Stopped);
+        assert_eq!(stopped.parked_mask, 0);
+
+        // A failed step excludes the terminal Failed lane.
+        let pool = pooled(1);
+        assert!(pool.submit(0, 3));
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected failing step");
+        };
+        pool.lanes[0].set_registered_step_wait_for_test(true);
+        assert_eq!(
+            pool.finish_step(0, step, StepOutcome::Failed).unwrap(),
+            PoolFinish::Failed
+        );
+        assert!(pool.lanes[0].registered_step_wait_for_test());
+        let failed = pool.observe();
+        assert_eq!(failed.failed_mask, 1);
+        assert_eq!(failed.parked_mask, 0);
+
+        // A Done lane is a valid registered wait until failure cancellation
+        // sets wake_parked; then the same Done phase must not report parked.
+        let pool = pooled(2);
+        assert!(pool.submit(0, 4));
+        let WorkerStep::Run(done_step) = pool.claim_step(0).unwrap() else {
+            panic!("expected completed step");
+        };
+        pool.finish_step(0, done_step, StepOutcome::Complete)
+            .unwrap();
+        assert!(pool.submit(1, 5));
+        let WorkerStep::Run(fail_step) = pool.claim_step(1).unwrap() else {
+            panic!("expected failing sibling step");
+        };
+        pool.lanes[0].set_registered_step_wait_for_test(true);
+        let waiting_done = pool.observe();
+        assert_eq!(waiting_done.done_mask, 0b01);
+        assert_eq!(waiting_done.parked_mask, 0b01);
+        assert_eq!(
+            pool.finish_step(1, fail_step, StepOutcome::Failed).unwrap(),
+            PoolFinish::Failed
+        );
+        assert!(pool.lanes[0].registered_step_wait_for_test());
+        let woken_done = pool.observe();
+        assert_eq!(woken_done.done_mask & 0b01, 0b01);
+        assert_eq!(woken_done.failed_mask & 0b10, 0b10);
+        assert_eq!(woken_done.parked_mask & 0b01, 0);
     }
 }

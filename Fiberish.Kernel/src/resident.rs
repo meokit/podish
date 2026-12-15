@@ -12,7 +12,9 @@ pub mod stop_trace;
 mod threads;
 mod worker;
 
-pub use pool::{Pool, PoolError, PoolFinish, PoolState, PoolToken, ResumeRejection};
+pub use pool::{
+    Pool, PoolError, PoolFinish, PoolObservation, PoolState, PoolToken, ResumeRejection,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use threads::{InlineOutcome, NativePool, ShutdownError, StartError, StepHandler};
 pub use worker::{

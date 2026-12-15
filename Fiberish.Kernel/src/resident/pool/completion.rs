@@ -273,6 +273,13 @@ impl CompletionBook {
         self.active
     }
 
+    /// Lanes whose terminal result is stored but has not been consumed by
+    /// `take_any`, `take_any_into` or `try_take`. Independent of the active
+    /// mask: a ready lane is never executing.
+    pub(super) fn ready_mask(&self) -> u64 {
+        self.ready
+    }
+
     /// True when every tracked lane has neither an active job nor an
     /// unconsumed completion payload.
     pub(super) fn is_drained(&self) -> bool {

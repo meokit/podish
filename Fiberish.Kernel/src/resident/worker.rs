@@ -120,6 +120,10 @@ struct Meta {
     next_resume: u64,
     active_resume: Option<u64>,
     payload: usize,
+    /// True while a driver has registered a `wait_for_step` wait under
+    /// `lock` and the step predicate was still false. Observers recheck the
+    /// predicate under `lock`, so a woken lane is never reported parked.
+    step_wait_registered: bool,
 }
 
 pub struct Worker {
@@ -146,6 +150,7 @@ impl Worker {
                 next_resume: 0,
                 active_resume: None,
                 payload: 0,
+                step_wait_registered: false,
             }),
             changed: Condvar::new(),
             spin,
@@ -328,7 +333,7 @@ impl Worker {
         self.changed.notify_all();
     }
 
-    fn await_phase(&self, ready: impl Fn(u8) -> bool) {
+    fn await_phase(&self, track_step_wait: bool, ready: impl Fn(u8) -> bool) {
         if ready(self.phase.load(Ordering::Acquire)) {
             return;
         }
@@ -341,18 +346,41 @@ impl Worker {
                 std::hint::spin_loop();
             }
         }
-        let mut guard = self.lock.lock().unwrap();
+        let mut meta = self.lock.lock().unwrap();
         while !ready(self.phase.load(Ordering::Acquire)) {
-            guard = self.changed.wait(guard).unwrap();
+            if track_step_wait {
+                meta.step_wait_registered = true;
+            }
+            meta = self.changed.wait(meta).unwrap();
+            if track_step_wait {
+                meta.step_wait_registered = false;
+            }
         }
     }
 
-    /// Park until a step is runnable or the worker is stopped.
+    fn step_predicate(&self, raw: u8) -> bool {
+        matches!(raw, PENDING | RESUMED | STOPPED | FAILED)
+            || self.wake_parked.load(Ordering::Acquire)
+    }
+
+    fn step_ready(&self) -> bool {
+        self.step_predicate(self.phase.load(Ordering::Acquire))
+    }
+
+    /// Park until a step is runnable or the worker is stopped. Only this wait
+    /// registers step-wait tracking under the existing lock.
     pub fn wait_for_step(&self) {
-        self.await_phase(|raw| {
-            matches!(raw, PENDING | RESUMED | STOPPED | FAILED)
-                || self.wake_parked.load(Ordering::Acquire)
-        });
+        self.await_phase(true, |raw| self.step_predicate(raw));
+    }
+
+    /// Read the phase and effective registered step wait as one lock-consistent
+    /// pair. A notification may leave `step_wait_registered` set until the
+    /// waiter reacquires `Meta`, so the predicate is rechecked under the lock.
+    pub(super) fn observe_phase_and_parked(&self) -> (WorkerPhase, bool) {
+        let meta = self.lock.lock().unwrap();
+        let phase = WorkerPhase::from_raw(self.phase.load(Ordering::Acquire));
+        let parked = meta.step_wait_registered && !self.step_ready();
+        (phase, parked)
     }
 
     /// Wait for the current job, including a job already running at stop time.
@@ -360,20 +388,32 @@ impl Worker {
     /// terminal phase so the owner can distinguish failure from completion or
     /// stop.
     pub fn wait_job(&self) -> WorkerPhase {
-        self.await_phase(|raw| matches!(raw, IDLE | DONE | STOPPED | FAILED));
+        self.await_phase(false, |raw| matches!(raw, IDLE | DONE | STOPPED | FAILED));
         self.phase()
     }
 
     /// Wait until the current step yields or reaches a terminal phase.
     /// Returns true when the worker is yielded.
     pub fn wait_yielded(&self) -> bool {
-        self.await_phase(|raw| matches!(raw, YIELDED | DONE | STOPPED | FAILED));
+        self.await_phase(false, |raw| {
+            matches!(raw, YIELDED | DONE | STOPPED | FAILED)
+        });
         self.phase() == WorkerPhase::Yielded
     }
 
     /// Wait until a stopped or failed worker reaches a terminal phase.
     pub fn wait_stopped(&self) {
-        self.await_phase(|raw| matches!(raw, STOPPED | FAILED));
+        self.await_phase(false, |raw| matches!(raw, STOPPED | FAILED));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_registered_step_wait_for_test(&self, registered: bool) {
+        self.lock.lock().unwrap().step_wait_registered = registered;
+    }
+
+    #[cfg(test)]
+    pub(super) fn registered_step_wait_for_test(&self) -> bool {
+        self.lock.lock().unwrap().step_wait_registered
     }
 }
 
@@ -540,5 +580,62 @@ mod tests {
         worker.stop();
         thread.join().unwrap();
         assert_eq!(worker.phase(), WorkerPhase::Stopped);
+    }
+
+    #[test]
+    fn wait_for_step_publishes_parked_only_while_sleeping() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct WaiterGuard {
+            worker: std::sync::Arc<Worker>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl WaiterGuard {
+            fn join(mut self) {
+                if let Some(handle) = self.handle.take() {
+                    handle.join().unwrap();
+                }
+            }
+        }
+
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.handle.take() {
+                    self.worker.stop();
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let worker = std::sync::Arc::new(Worker::new(0));
+        let waiter = std::sync::Arc::clone(&worker);
+        let (sender, receiver) = mpsc::channel();
+        let waiter_guard = WaiterGuard {
+            worker: std::sync::Arc::clone(&worker),
+            handle: Some(std::thread::spawn(move || {
+                waiter.wait_for_step();
+                let _ = sender.send(());
+            })),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (phase, parked) = worker.observe_phase_and_parked();
+            if parked {
+                assert_eq!(phase, WorkerPhase::Idle);
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker never parked");
+            std::thread::yield_now();
+        }
+        assert!(worker.submit_job(9));
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_for_step did not wake");
+        waiter_guard.join();
+        let (phase, parked) = worker.observe_phase_and_parked();
+        assert_eq!(phase, WorkerPhase::Pending);
+        assert!(!parked);
     }
 }
