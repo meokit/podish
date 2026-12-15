@@ -96,7 +96,7 @@ try {
     def log(msg):
         if " template_peer=" in msg.text:
             template_peers.append(int(msg.text.split(" template_peer=")[1]))
-        if msg.text.startswith("[b23a] "):
+        if msg.text.startswith("[b23a] ") or msg.text.startswith("[b25b] "):
             rust_thread_marks.append(msg.text)
         print(msg.text, flush=True)
         if msg.text.startswith("sample "):
@@ -127,6 +127,11 @@ try {
         "[b23a] rust-thread-rollback ok",
         "[b23a] rust-thread-blocking-live ok",
         "[b23a] rust-resume-boundary ok",
+        "[b25b] browser lane-zero pthread ok",
+        "[b25b] browser pool partial startup ok",
+        "[b25b] browser strict pool capacity ok",
+        "[b25b] browser pool idle stop ok",
+        "[b25b] browser lane-zero module reuse ok",
     ):
         require(any(mark.startswith(marker) for mark in rust_thread_marks),
                 f"Missing Rust thread probe evidence: {marker}; log={rust_thread_marks}")

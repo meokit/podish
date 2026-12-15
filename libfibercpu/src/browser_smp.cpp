@@ -160,8 +160,8 @@ constexpr int MaxLanes = 4;
 
 // Only standalone SMP modules travel over this per-pool channel. Instances,
 // tables and the decoded block cache stay private to each execution lane.
-// The pending counts also bound messages when a lane is idle or the owner
-// is running synchronously for many rounds without pumping its event loop.
+// The pending counts also bound messages when a lane is idle or its worker
+// has not yet pumped its JS event loop.
 // clang-format off
 EM_JS(void, ReportTemplates, (int index, unsigned lookups, unsigned local, unsigned peer), {
     console.log('[browser-smp] lane=' + index + ' template_lookups=' + lookups +
@@ -263,19 +263,20 @@ EM_JS(void, OpenModuleChannel, (unsigned* pending, int index, int count, int loc
         bus.attach(e.ports);
         received();
     }
-    if (index && typeof addEventListener !== 'undefined') addEventListener('message', connect, true);
+    if (typeof addEventListener !== 'undefined') addEventListener('message', connect, true);
     if (!globalThis.__fiberJitBuses) globalThis.__fiberJitBuses = new Map();
     globalThis.__fiberJitBuses.set(pending, bus);
 });
 
-// Only bootstrap uses the Emscripten pthread registry. Each pair then
-// exchanges structured clones directly, even while the owner is in Wasm.
+// Only bootstrap uses the Emscripten pthread registry. All vCPUs are
+// pthreads, so every lane receives its channel bootstrap while the host
+// thread waits outside Wasm. Each pair then exchanges structured clones
+// directly, even while the host is blocked in a round.
 EM_JS(void, ConnectModuleChannels, (unsigned* pending, pthread_t* threads, int count), {
-    var bus = globalThis.__fiberJitBuses?.get(pending);
-    if (!bus || typeof MessageChannel == 'undefined' || typeof PThread == 'undefined' || !PThread.pthreads) return;
+    if (typeof MessageChannel == 'undefined' || typeof PThread == 'undefined' || !PThread.pthreads) return;
     var ports = Array.from({length:count}, () => []);
     var workers = [];
-    for (var i = 1; i < count; ++i) {
+    for (var i = 0; i < count; ++i) {
         workers[i] = PThread.pthreads[HEAPU32[(threads >>> 2) + i]];
         if (!workers[i]) return;
     }
@@ -286,8 +287,7 @@ EM_JS(void, ConnectModuleChannels, (unsigned* pending, pthread_t* threads, int c
             ports[j].push(pair.port2);
         }
     }
-    bus.attach(ports[0]);
-    for (var i = 1; i < count; ++i) {
+    for (var i = 0; i < count; ++i) {
         Atomics.add(HEAPU32, (pending >>> 2) + i, 1);
         workers[i].postMessage({fiberJitPool:pending}, ports[i]);
     }
@@ -335,7 +335,6 @@ struct BrowserPoolHooks {
     void* context;
     int (*bind)(void* context, uint32_t lane);
     int (*pump)(void* context, uint32_t lane, uint32_t resume_id);
-    int (*execute)(void* context, uint32_t lane, size_t payload);
     void (*close)(void* context, uint32_t lane);
     void (*retire)(void* context, uint32_t lane);
     int (*pending)(void* context, uint32_t lane);
@@ -379,14 +378,14 @@ int BrowserHookBind(void* context, uint32_t lane) {
 
 int BrowserHookPending(void* context, uint32_t lane) {
     auto* pool = static_cast<BrowserSmpPool*>(context);
-    if (!pool || lane == 0 || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
     const auto& browser_lane = pool->lanes[lane];
     return __atomic_load_n(&pool->pending[browser_lane.index], __ATOMIC_ACQUIRE) != 0;
 }
 
 int BrowserHookPump(void* context, uint32_t lane, uint32_t resume_id) {
     auto* pool = static_cast<BrowserSmpPool*>(context);
-    if (!pool || lane == 0 || lane >= static_cast<uint32_t>(pool->lane_count)) return -1;
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return -1;
     const auto& browser_lane = pool->lanes[lane];
     const auto count = __atomic_load_n(&pool->pending[browser_lane.index], __ATOMIC_ACQUIRE);
     if (!count) return 0;
@@ -408,11 +407,6 @@ int BrowserHookExecuteV2(void* context, uint32_t lane, size_t payload, BrowserSt
     const uint64_t task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slice->state));
     const uint64_t generation = pool->dispatch_generation.load(std::memory_order_acquire);
     return browser_lane.Execute(slice, task, generation, pinned_cpu, out) ? 1 : 0;
-}
-
-int BrowserHookExecute(void* context, uint32_t lane, size_t payload) {
-    BrowserStepResult result{};
-    return BrowserHookExecuteV2(context, lane, payload, &result);
 }
 
 int BrowserHookFollowup(void* context, uint32_t lane, uint32_t slot, uint32_t pinned_cpu, BrowserStepResult* out) {
@@ -478,7 +472,6 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
     BrowserPoolHooks hooks{pool,
                            BrowserHookBind,
                            BrowserHookPump,
-                           BrowserHookExecute,
                            BrowserHookClose,
                            BrowserHookRetire,
                            BrowserHookPending,
@@ -491,10 +484,9 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
         fk_browser_pool_create(static_cast<uint32_t>(lanes), &hooks, reinterpret_cast<uint32_t*>(threads), &status);
     if (!pool->rust) {
         if (status != 2) {
-            CloseModuleChannel(pool->pending);
             delete pool;
         } else {
-            EM_ASM({ console.error('[browser-smp] pool startup left an unjoined peer; context retained'); });
+            EM_ASM({ console.error('[browser-smp] pool startup left an unjoined lane; context retained'); });
         }
         return nullptr;
     }
@@ -506,7 +498,7 @@ void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
     if (!pool) return;
     if (pool->rust) {
         if (fk_browser_pool_destroy(pool->rust) != 1) {
-            EM_ASM({ console.error('[browser-smp] pool destroy left an unjoined peer; context retained'); });
+            EM_ASM({ console.error('[browser-smp] pool destroy left an unjoined lane; context retained'); });
             return;
         }
         pool->rust = nullptr;
@@ -526,7 +518,6 @@ void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
             ReportTemplates(i, lane.template_lookups, lane.template_local, lane.template_peer);
         }
     }
-    CloseModuleChannel(pool->pending);
     delete pool;
 }
 

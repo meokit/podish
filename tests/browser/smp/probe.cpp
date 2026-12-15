@@ -13,6 +13,7 @@
 #ifdef __EMSCRIPTEN__
 #include "browser_smp.h"
 #include <emscripten/emscripten.h>
+#include <pthread.h>
 
 // clang-format off
 using ProbeResumeCallback = void (*)(unsigned);
@@ -83,6 +84,11 @@ EM_JS(int, ProbeRetireBlockListenerJs, (unsigned token), {
 EM_JS(void, ProbeForgetWorkerJs, (unsigned token), {
     var workers = globalThis.__fiberSmpProbeWorkers;
     if (workers) workers.delete(token);
+});
+
+EM_JS(int, ProbeLivePthreadCountJs, (), {
+    if (typeof PThread === 'undefined' || !PThread.pthreads) return -1;
+    return Object.keys(PThread.pthreads).length;
 });
 
 EM_JS(void, ProbeCacheWorkerJs, (unsigned thread, unsigned token), {
@@ -195,6 +201,10 @@ uint64_t fk_leases_begin(void* leases, const ProbeLeaseRoute* routes, size_t cou
 int32_t fk_leases_end(void* leases, uint64_t generation);
 }
 
+static unsigned ProbeThreadId() {
+    return static_cast<unsigned>(reinterpret_cast<uintptr_t>(pthread_self()));
+}
+
 struct ProbePoolHookState {
     int bind[4]{};
     int pump[4]{};
@@ -203,13 +213,17 @@ struct ProbePoolHookState {
     int retire[4]{};
     int pending[4]{};
     int fail_lane = -1;
+    int fail_bind_lane = -1;
+    unsigned owner_thread = 0;
+    unsigned bind_thread[4]{};
+    unsigned execute_thread[4]{};
+    unsigned close_thread[4]{};
 };
 
 struct ProbePoolHooks {
     void* context;
     int (*bind)(void*, uint32_t);
     int (*pump)(void*, uint32_t, uint32_t);
-    int (*execute)(void*, uint32_t, size_t);
     void (*close)(void*, uint32_t);
     void (*retire)(void*, uint32_t);
     int (*pending)(void*, uint32_t);
@@ -217,14 +231,15 @@ struct ProbePoolHooks {
     int (*followup)(void*, uint32_t, uint32_t, uint32_t, BrowserStepResult*);
     int (*stop_requested)(void*, uint32_t);
 };
-static_assert(sizeof(ProbePoolHooks) == 10 * sizeof(void*), "probe hook table layout");
+static_assert(sizeof(ProbePoolHooks) == 9 * sizeof(void*), "probe hook table layout");
 
 extern "C" int ProbePoolBindHook(void* context, uint32_t lane) {
     auto* state = static_cast<ProbePoolHookState*>(context);
     if (!state || lane >= 4)
         return 0;
     ++state->bind[lane];
-    return 1;
+    state->bind_thread[lane] = ProbeThreadId();
+    return state->fail_bind_lane >= 0 && lane == static_cast<uint32_t>(state->fail_bind_lane) ? 0 : 1;
 }
 extern "C" int ProbePoolPumpHook(void* context, uint32_t lane, uint32_t resume_id) {
     (void)resume_id;
@@ -234,18 +249,12 @@ extern "C" int ProbePoolPumpHook(void* context, uint32_t lane, uint32_t resume_i
     ++state->pump[lane];
     return 0;
 }
-extern "C" int ProbePoolExecuteHook(void* context, uint32_t lane, size_t payload) {
-    (void)payload;
-    auto* state = static_cast<ProbePoolHookState*>(context);
-    if (!state || lane >= 4)
-        return 0;
-    ++state->execute[lane];
-    return lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
-}
 extern "C" void ProbePoolCloseHook(void* context, uint32_t lane) {
     auto* state = static_cast<ProbePoolHookState*>(context);
-    if (state && lane < 4)
-        ++state->close[lane];
+    if (!state || lane >= 4)
+        return;
+    ++state->close[lane];
+    state->close_thread[lane] = ProbeThreadId();
 }
 extern "C" void ProbePoolRetireHook(void* context, uint32_t lane) {
     auto* state = static_cast<ProbePoolHookState*>(context);
@@ -259,9 +268,16 @@ extern "C" int ProbePoolPendingHook(void* context, uint32_t lane) {
     return state->pending[lane];
 }
 extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t payload, BrowserStepResult* out) {
+    (void)payload;
     if (out)
         *out = {};
-    const int ok = ProbePoolExecuteHook(context, lane, payload);
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    int ok = 0;
+    if (state && lane < 4) {
+        ++state->execute[lane];
+        state->execute_thread[lane] = ProbeThreadId();
+        ok = state->fail_lane >= 0 && lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
+    }
     if (out) {
         out->accepted = ok ? 1u : 0u;
         out->exit = ok ? 0u : 6u;
@@ -286,6 +302,18 @@ extern "C" int ProbePoolStopRequestedHook(void* context, uint32_t lane) {
     (void)context;
     (void)lane;
     return 0;
+}
+
+ProbePoolHooks ProbePoolHooksFor(ProbePoolHookState* state) {
+    return ProbePoolHooks{state,
+                          ProbePoolBindHook,
+                          ProbePoolPumpHook,
+                          ProbePoolCloseHook,
+                          ProbePoolRetireHook,
+                          ProbePoolPendingHook,
+                          ProbePoolExecuteV2Hook,
+                          ProbePoolFollowupHook,
+                          ProbePoolStopRequestedHook};
 }
 #endif
 
@@ -862,38 +890,128 @@ void TestBrowserPoolRustAbi() {
     assert(fk_browser_pool_lanes(nullptr) == 0);
     for (int iteration = 0; iteration < 3; ++iteration) {
         ProbePoolHookState state{};
-        ProbePoolHooks hooks{&state,
-                             ProbePoolBindHook,
-                             ProbePoolPumpHook,
-                             ProbePoolExecuteHook,
-                             ProbePoolCloseHook,
-                             ProbePoolRetireHook,
-                             ProbePoolPendingHook,
-                             ProbePoolExecuteV2Hook,
-                             ProbePoolFollowupHook,
-                             ProbePoolStopRequestedHook};
+        state.owner_thread = ProbeThreadId();
+        auto hooks = ProbePoolHooksFor(&state);
         status = -1;
         assert(fk_browser_pool_create(5, &hooks, threads, &status) == nullptr && status == 0);
         assert(fk_browser_pool_create(2, &hooks, nullptr, &status) == nullptr && status == 0);
         void* pool = fk_browser_pool_create(2, &hooks, threads, &status);
-        assert(pool && status == 1 && threads[0] == 0 && threads[1] != 0);
+        assert(pool && status == 1);
+        // Lane zero runs on its own Rust-owned pthread, distinct from the
+        // owner and every other lane.
+        assert(threads[0] != 0 && threads[1] != 0 && threads[0] != threads[1]);
+        assert(threads[0] != state.owner_thread && threads[1] != state.owner_thread);
+        assert(state.bind[0] == 1 && state.bind[1] == 1);
+        assert(state.bind_thread[0] == threads[0] && state.bind_thread[1] == threads[1]);
+        assert(ProbeLivePthreadCountJs() == 2);
         assert(fk_browser_pool_lanes(pool) == 2);
         // Invalid round arguments are rejected before touching the lanes.
         assert(fk_browser_pool_run(pool, 0, 0, 0, nullptr, 1) == 0);
         assert(fk_browser_pool_run(pool, 0x4, 2, 0, nullptr, 1) == 0);
         assert(fk_browser_pool_run(pool, 3, 3, 0, nullptr, 1) == 0);
-        // All-hole and full active rounds both run through the Rust pool.
+        // All-hole rounds leave both lanes idle; full rounds own one thread each.
         assert(fk_browser_pool_run(pool, 0, 2, 0, nullptr, 1) == 1);
+        assert(state.execute[0] == 0 && state.execute[1] == 0);
         assert(fk_browser_pool_run(pool, 3, 2, 0, nullptr, 1) == 1);
         assert(state.execute[0] == 1 && state.execute[1] == 1);
-        // Inject a real lane failure and verify visibility and cleanup.
-        state.fail_lane = 1;
+        assert(state.execute_thread[0] == threads[0] && state.execute_thread[1] == threads[1]);
+        // Inject a real lane failure on either lane and verify visibility and
+        // cleanup, including lane zero's channel and owning thread.
+        const int fail_lane = iteration % 2;
+        state.fail_lane = fail_lane;
         assert(fk_browser_pool_run(pool, 3, 2, 0, nullptr, 1) == 0);
-        assert(fk_browser_pool_failed_lane(pool) == 1);
+        assert(fk_browser_pool_failed_lane(pool) == fail_lane);
         assert(fk_browser_pool_destroy(pool) == 1);
         assert(state.retire[0] == 1 && state.retire[1] == 1);
-        assert(state.close[1] == 1);
+        assert(state.close[0] == 1 && state.close[1] == 1);
+        assert(state.close_thread[0] == threads[0] && state.close_thread[1] == threads[1]);
+        assert(ProbeLivePthreadCountJs() == 0);
     }
+    // A peer that fails bind startup rolls back every started pthread cleanly.
+    for (int fail_lane : {0, 1}) {
+        ProbePoolHookState state{};
+        state.owner_thread = ProbeThreadId();
+        state.fail_bind_lane = fail_lane;
+        auto hooks = ProbePoolHooksFor(&state);
+        status = -1;
+        assert(fk_browser_pool_create(2, &hooks, threads, &status) == nullptr && status == 0);
+        assert(state.bind[0] == 1 && state.bind[1] == 1);
+        assert(state.bind_thread[0] != state.owner_thread && state.bind_thread[1] != state.owner_thread);
+        assert(state.bind_thread[0] != state.bind_thread[1]);
+        assert(state.close[0] == 1 && state.close[1] == 1);
+        assert(state.close_thread[0] == state.bind_thread[0]);
+        assert(state.close_thread[1] == state.bind_thread[1]);
+        assert(state.retire[0] == 1 && state.retire[1] == 1);
+        assert(ProbeLivePthreadCountJs() == 0);
+    }
+    // A partially spawned pool cleans up the lanes it started, including lane
+    // zero's channel, without disturbing an existing pool.
+    {
+        ProbePoolHookState existing_state{};
+        existing_state.owner_thread = ProbeThreadId();
+        auto existing_hooks = ProbePoolHooksFor(&existing_state);
+        status = -1;
+        void* existing = fk_browser_pool_create(2, &existing_hooks, threads, &status);
+        assert(existing && status == 1);
+        assert(ProbeLivePthreadCountJs() == 2);
+        ProbePoolHookState partial{};
+        partial.owner_thread = ProbeThreadId();
+        auto partial_hooks = ProbePoolHooksFor(&partial);
+        uint32_t partial_threads[4]{};
+        status = -1;
+        assert(fk_browser_pool_create(4, &partial_hooks, partial_threads, &status) == nullptr && status == 0);
+        assert(partial.bind[0] == 1 && partial.bind[1] == 1);
+        assert(partial.bind[2] == 0 && partial.bind[3] == 0);
+        assert(partial.close[0] == 1 && partial.close[1] == 1);
+        assert(partial.close[2] == 0 && partial.close[3] == 0);
+        assert(partial.close_thread[0] == partial.bind_thread[0]);
+        assert(partial.close_thread[1] == partial.bind_thread[1]);
+        assert(partial.retire[0] == 1 && partial.retire[1] == 1);
+        assert(partial.retire[2] == 0 && partial.retire[3] == 0);
+        assert(ProbeLivePthreadCountJs() == 2);
+        assert(fk_browser_pool_run(existing, 3, 2, 0, nullptr, 1) == 1);
+        assert(existing_state.execute[0] == 1 && existing_state.execute[1] == 1);
+        assert(fk_browser_pool_destroy(existing) == 1);
+        assert(ProbeLivePthreadCountJs() == 0);
+    }
+    std::printf("[b25b] browser pool partial startup ok\n");
+    // N=4 owns all four prewarmed workers: a second pool is rejected without
+    // stealing a lane, and the first pool still runs rounds.
+    {
+        ProbePoolHookState state{};
+        state.owner_thread = ProbeThreadId();
+        auto hooks = ProbePoolHooksFor(&state);
+        uint32_t full_threads[4]{};
+        status = -1;
+        void* full = fk_browser_pool_create(4, &hooks, full_threads, &status);
+        assert(full && status == 1);
+        assert(ProbeLivePthreadCountJs() == 4);
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+            assert(full_threads[lane] != 0 && full_threads[lane] != state.owner_thread);
+            assert(state.bind_thread[lane] == full_threads[lane]);
+            for (uint32_t prior = 0; prior < lane; ++prior)
+                assert(full_threads[lane] != full_threads[prior]);
+        }
+        uint32_t extra[4]{};
+        status = -1;
+        assert(fk_browser_pool_create(2, &hooks, extra, &status) == nullptr && status == 0);
+        assert(ProbeLivePthreadCountJs() == 4);
+        assert(fk_browser_pool_run(full, 0xf, 4, 0, nullptr, 1) == 1);
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+            assert(state.execute[lane] == 1 && state.execute_thread[lane] == full_threads[lane]);
+        }
+        assert(fk_browser_pool_destroy(full) == 1);
+        assert(state.close[0] == 1 && state.close[1] == 1 && state.close[2] == 1 && state.close[3] == 1);
+        assert(ProbeLivePthreadCountJs() == 0);
+        status = -1;
+        void* reused = fk_browser_pool_create(2, &hooks, extra, &status);
+        assert(reused && status == 1);
+        assert(fk_browser_pool_destroy(reused) == 1);
+        assert(ProbeLivePthreadCountJs() == 0);
+    }
+    std::printf("[b25b] browser lane-zero pthread ok threads=owner_detached\n");
+    std::printf("[b25b] browser strict pool capacity ok\n");
+    std::printf("[b25b] browser pool idle stop ok\n");
 }
 
 void TestBrowserPoolProductionLifecycle() {
@@ -912,6 +1030,7 @@ void TestBrowserPoolProductionLifecycle() {
         const int lane_count = 2 + (iteration % 3);
         auto* pool = AArch64_CreateBrowserPool(lane_count);
         assert(pool);
+        assert(ProbeLivePthreadCountJs() == lane_count);
         auto* first = X86_CreateForRun(run);
         auto* second = X86_CreateForRun(run);
         assert(first && second);
@@ -939,10 +1058,11 @@ void TestBrowserPoolProductionLifecycle() {
         assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, stop, nullptr) == 1);
         assert(AArch64_RunBrowserRound(pool, holes, 2, 8, 0, stop, nullptr) == 1);
         if (lane_count == 4) {
-            // The full pool owns all three prewarmed peers; a second create
-            // must fail its real peer spawn, roll back, and leave this pool
-            // operational.
+            // The full pool owns all four prewarmed workers, including lane
+            // zero; a second create must fail its pthread spawn, roll back,
+            // and leave this pool operational.
             assert(AArch64_CreateBrowserPool(2) == nullptr);
+            assert(ProbeLivePthreadCountJs() == 4);
             for (auto* engine : {first, second}) {
                 AArch64_RegWrite(engine, 0, 0);
                 AArch64_RegWrite(engine, 32, Code);
@@ -951,6 +1071,7 @@ void TestBrowserPoolProductionLifecycle() {
             assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, stop, nullptr) == 1);
         }
         AArch64_DestroyBrowserPool(pool);
+        assert(ProbeLivePthreadCountJs() == 0);
         X86_Destroy(first);
         X86_Destroy(second);
     }
@@ -1227,7 +1348,7 @@ void Measure(bool memory) {
     AArch64_MemUnmap(engines[0], Code, 4096);
     code = {0x91000800, 0x17ffffff}; // add x0, x0, #2; b
     assert(AArch64_MemMapHostPage(engines[0], Code, code.data(), 5));
-    for (int i : {1, 2}) {
+    for (int i : {1, 2, 0}) {
         BrowserSmpSlice one[Lanes]{};
         one[i].state = engines[i];
         AArch64_RegWrite(engines[i], 0, 0);
@@ -1235,8 +1356,9 @@ void Measure(bool memory) {
         AArch64_BeginBudgetRound(stop, 0);
         assert(AArch64_RunBrowserRound(pool, one, Lanes, Budget, 0, stop, nullptr));
         assert(AArch64_RegRead(engines[i], 0) == Budget);
-        assert(one[i].jit_installs == 1 && one[i].jit_peer_reuses == unsigned(i == 2));
+        assert(one[i].jit_installs == 1 && one[i].jit_peer_reuses == unsigned(i != 1));
     }
+    std::printf("[b25b] browser lane-zero module reuse ok\n");
     // Shoot down a JIT block, reuse the very same backing and exercise
     // contended LSE on all lanes. Old entries must be unreachable.
     AArch64_MemUnmap(engines[0], Code, 4096);

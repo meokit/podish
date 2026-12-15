@@ -67,8 +67,9 @@ def run_browser(browser, site, guest, count, profile, metrics=None, *, service_p
                 if any("pageerror:" in line or "[WasmJIT]" in line and "failed" in line for line in log):
                     raise RuntimeError("Browser execution error")
                 peers = sum("/dotnet.native." in url for url in workers)
-                if peers != count - 1:
-                    raise RuntimeError(f"Expected {count - 1} pthread workers, got {workers}")
+                expected_workers = count if count > 1 else 0
+                if peers != expected_workers:
+                    raise RuntimeError(f"Expected {expected_workers} pthread workers, got {workers}")
                 if profile and count > 1:
                     for i in range(count):
                         if not any(f"[browser-smp] lane={i} jit_installed" in line for line in log):

@@ -9,7 +9,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const PEERS: usize = 3;
-const SLOT_PEERS: usize = PEERS + 1;
+const POOL_WORKERS: usize = 4;
+const SLOT_PEERS: usize = POOL_WORKERS + 1;
 const WAVES: usize = 8;
 const ROUNDS: u32 = 4;
 
@@ -421,43 +422,43 @@ fn test_partial_startup() -> Result<(), String> {
     let drops = shared.manual_drops.load(Ordering::SeqCst);
     let sum = shared.manual_sum.load(Ordering::SeqCst);
 
-    // Fill the three prewarmed Browser workers, then observe a real
-    // pthread_create EAGAIN for a fourth peer. Rollback joins the three live
+    // Fill the four prewarmed Browser workers, then observe a real
+    // pthread_create EAGAIN for a fifth peer. Rollback joins the four live
     // peers and leaves the pool reusable.
     let full = Arc::new(PeerShared::new());
     let mut full_handles = Vec::new();
-    for index in 0..PEERS {
+    for index in 0..POOL_WORKERS {
         full_handles.push(spawn_peer(&full, index, 0x601 + index as u32, false)?);
     }
     wait_until(
-        || full.ready.load(Ordering::Acquire) >= PEERS as u32,
+        || full.ready.load(Ordering::Acquire) >= POOL_WORKERS as u32,
         5000,
         "full pool peers",
     )?;
-    let exhaustion_error = match spawn_peer(&full, PEERS, 0x604, false) {
+    let exhaustion_error = match spawn_peer(&full, POOL_WORKERS, 0x605, false) {
         Ok(handle) => {
             full_handles.push(handle);
             let _ = stop_and_join(&full, full_handles);
-            return Err("expected pthread pool exhaustion EAGAIN for fourth peer".to_string());
+            return Err("expected pthread pool exhaustion EAGAIN for fifth peer".to_string());
         }
         Err(error) => error,
     };
     stop_and_join(&full, full_handles)?;
-    check_lane_cleanup(&full, 0b111, &[0x601, 0x602, 0x603])?;
+    check_lane_cleanup(&full, 0b1111, &[0x601, 0x602, 0x603, 0x604])?;
     let full_drops = full.manual_drops.load(Ordering::SeqCst);
 
     let recovered = Arc::new(PeerShared::new());
     let mut recovered_handles = Vec::new();
-    for index in 0..PEERS {
+    for index in 0..POOL_WORKERS {
         recovered_handles.push(spawn_peer(&recovered, index, 0x701 + index as u32, false)?);
     }
     wait_until(
-        || recovered.ready.load(Ordering::Acquire) >= PEERS as u32,
+        || recovered.ready.load(Ordering::Acquire) >= POOL_WORKERS as u32,
         5000,
         "recovered peers",
     )?;
     stop_and_join(&recovered, recovered_handles)?;
-    check_lane_cleanup(&recovered, 0b111, &[0x701, 0x702, 0x703])?;
+    check_lane_cleanup(&recovered, 0b1111, &[0x701, 0x702, 0x703, 0x704])?;
     println!(
         "[b23a] rust-thread-rollback ok injected_started={partial_started} injected_drops={drops} injected_sum={sum} eagain={exhaustion_error:?} eagain_drops={full_drops} recovered=1"
     );

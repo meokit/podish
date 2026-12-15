@@ -107,8 +107,9 @@ def run_browser(browser, site, guest, vcpus):
                 if any("pageerror:" in line or ("[WasmJIT]" in line and "failed" in line) for line in log):
                     raise RuntimeError("Browser execution error")
                 peers = sum("/dotnet.native." in url for url in workers)
-                if peers != vcpus - 1:
-                    raise RuntimeError(f"expected {vcpus - 1} pthread workers, got {workers}")
+                expected_workers = vcpus if vcpus > 1 else 0
+                if peers != expected_workers:
+                    raise RuntimeError(f"expected {expected_workers} pthread workers, got {workers}")
                 output = result.text_content()
                 validate_output(output, vcpus)
                 return output

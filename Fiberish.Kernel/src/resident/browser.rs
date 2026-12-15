@@ -27,7 +27,6 @@ const GUEST_ROUND_URGENT_INGRESS: u32 = 2;
 
 type BindHook = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type PumpHook = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
-type ExecuteHook = unsafe extern "C" fn(*mut c_void, u32, usize) -> i32;
 type CloseHook = unsafe extern "C" fn(*mut c_void, u32);
 type RetireHook = unsafe extern "C" fn(*mut c_void, u32);
 type PendingHook = unsafe extern "C" fn(*mut c_void, u32) -> i32;
@@ -92,7 +91,6 @@ pub struct BrowserPoolHooks {
     pub context: *mut c_void,
     pub bind: Option<BindHook>,
     pub pump: Option<PumpHook>,
-    pub execute: Option<ExecuteHook>,
     pub close: Option<CloseHook>,
     pub retire: Option<RetireHook>,
     pub pending: Option<PendingHook>,
@@ -239,7 +237,7 @@ impl BrowserPoolCore {
     }
 
     fn cleanup_lane(&self, lane: u32) {
-        if lane == 0 || lane >= self.lanes as u32 {
+        if lane >= self.lanes as u32 {
             return;
         }
         let bit = 1u32 << lane;
@@ -391,7 +389,7 @@ unsafe extern "C" fn followup_claim(context: usize, slot: i32) -> i32 {
 }
 
 fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> StepAction {
-    if lane != 0 && step.resume.is_none() && core.pending(lane) {
+    if step.resume.is_none() && core.pending(lane) {
         let id = reserve_binding(core, lane);
         let armed = core.pump(lane, id);
         if armed < 0 {
@@ -634,7 +632,6 @@ fn rollback_startup(core: &Arc<BrowserPoolCore>, launched: &[(u32, u32)]) -> boo
     }
     if joined {
         clear_pool_bindings(core.generation);
-        core.retire(0);
         for &(lane, _) in launched {
             core.retire(lane);
         }
@@ -647,7 +644,6 @@ fn rollback_startup(core: &Arc<BrowserPoolCore>, launched: &[(u32, u32)]) -> boo
 fn validate_hooks(hooks: &BrowserPoolHooks) -> bool {
     hooks.bind.is_some()
         && hooks.pump.is_some()
-        && hooks.execute.is_some()
         && hooks.close.is_some()
         && hooks.retire.is_some()
         && hooks.pending.is_some()
@@ -656,7 +652,7 @@ fn validate_hooks(hooks: &BrowserPoolHooks) -> bool {
         && hooks.stop_requested.is_some()
 }
 
-/// Create a Browser pool owned by Rust and start the prewarmed peers.
+/// Create a Browser pool owned by Rust and start one pthread per lane.
 ///
 /// # Safety
 /// `hooks` must point to a live hook table for the pool lifetime and
@@ -688,7 +684,7 @@ pub unsafe extern "C" fn fk_browser_pool_create(
         hooks,
         lanes: lanes as usize,
         startup: Mutex::new(Startup {
-            expected_peers: lanes as usize - 1,
+            expected_peers: lanes as usize,
             ready: 0,
             failed: false,
         }),
@@ -699,16 +695,10 @@ pub unsafe extern "C" fn fk_browser_pool_create(
         round_plan: AtomicUsize::new(0),
     });
 
-    if !core.bind(0) {
-        core.record_failure(0);
-        core.retire(0);
-        return ptr::null_mut();
-    }
-
     let mut threads = vec![0u32; lanes as usize];
     let mut launched = Vec::new();
     let mut spawn_failed = false;
-    for lane in 1..lanes {
+    for lane in 0..lanes {
         let launch = Box::new(PeerLaunch {
             core: Arc::clone(&core),
             lane,
@@ -766,7 +756,7 @@ pub unsafe extern "C" fn fk_browser_pool_create(
     })) as *mut c_void
 }
 
-/// Destroy a Browser pool, joining every peer before releasing its buffers.
+/// Destroy a Browser pool, joining every lane before releasing its buffers.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_pool_destroy(handle: *mut c_void) -> i32 {
     if handle.is_null() {
@@ -777,7 +767,7 @@ pub unsafe extern "C" fn fk_browser_pool_destroy(handle: *mut c_void) -> i32 {
     core.closing.store(true, Ordering::Release);
     core.pool.stop();
     let mut joined = true;
-    for lane in 1..core.lanes {
+    for lane in 0..core.lanes {
         let thread = handle.threads[lane];
         if thread == 0 {
             core.record_failure(lane as u32);
@@ -847,7 +837,7 @@ pub unsafe extern "C" fn fk_browser_pool_run(
 
     let mut submitted = 0u32;
     let mut failed = false;
-    for lane in 1..count as usize {
+    for lane in 0..count as usize {
         if active_mask & (1u32 << lane) == 0 {
             continue;
         }
@@ -858,27 +848,7 @@ pub unsafe extern "C" fn fk_browser_pool_run(
             failed = true;
         }
     }
-    if active_mask & 1 != 0 {
-        if core.pool.submit(0, payload) {
-            match core.pool.claim_step(0) {
-                Ok(WorkerStep::Run(step)) => match step_action(core, 0, step) {
-                    StepAction::Continue => {}
-                    StepAction::Yielded | StepAction::Exited => {
-                        core.record_failure(0);
-                        failed = true;
-                    }
-                },
-                Ok(WorkerStep::Park) | Ok(WorkerStep::Exit) | Err(_) => {
-                    core.record_failure(0);
-                    failed = true;
-                }
-            }
-        } else {
-            core.record_failure(0);
-            failed = true;
-        }
-    }
-    for lane in 1..count as usize {
+    for lane in 0..count as usize {
         if submitted & (1u32 << lane) == 0 {
             continue;
         }
