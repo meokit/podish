@@ -1,5 +1,7 @@
 #if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using Fiberish.Cpu.Native;
 using Fiberish.Memory;
 using Fiberish.Syscalls;
@@ -16,6 +18,11 @@ public partial class KernelScheduler
     {
         private readonly KernelScheduler _scheduler;
         private nint _pool;
+        private bool _roundActive;
+        private bool _disposePending;
+        private readonly AArch64Native.BrowserSlice[] _work;
+        private readonly AArch64Native.BrowserSlice[] _candidates;
+        private readonly AArch64Native.BrowserLeasePlan[] _leasePlan;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
         private long _identities, _queries, _clocks, _fallbacks, _futexes, _parks, _wakes, _fdCalls;
         private long _dups, _closes, _reads, _preads, _crossCloses, _pageReads;
@@ -46,6 +53,10 @@ public partial class KernelScheduler
             Slices = new GuestSlice[count];
             Staged = new (FiberTask, bool)[count];
             for (int i = 0; i < count; ++i) Slices[i] = new GuestSlice(i);
+            _work = GC.AllocateArray<AArch64Native.BrowserSlice>(count, pinned: true);
+            _candidates = GC.AllocateArray<AArch64Native.BrowserSlice>(AArch64Native.BrowserLeasePlan.MaxLanes,
+                pinned: true);
+            _leasePlan = GC.AllocateArray<AArch64Native.BrowserLeasePlan>(1, pinned: true);
             _pool = AArch64Native.CreateBrowserPool(count);
             if (_pool == 0) throw new InvalidOperationException("Cannot start Browser vCPU workers.");
         }
@@ -103,9 +114,45 @@ public partial class KernelScheduler
             return MemoryLifetimeScope.Enter(first, extra);
         }
 
+        private static unsafe T* Pointer<T>(T[] array) where T : unmanaged =>
+            array.Length == 0 ? null : (T*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array));
+
         public unsafe void Run(int count, bool allowContinuation)
         {
-            var work = stackalloc AArch64Native.BrowserSlice[count];
+            if (_roundActive)
+                throw new InvalidOperationException("A Browser vCPU round is already active.");
+            if (_pool == 0 || _disposePending)
+                throw new ObjectDisposedException(nameof(GuestVirtualCpus));
+            _roundActive = true;
+            try
+            {
+                RunRound(count, allowContinuation);
+            }
+            finally
+            {
+                _roundActive = false;
+                if (_disposePending)
+                {
+                    _disposePending = false;
+                    DisposeCore();
+                }
+            }
+        }
+
+        private unsafe void RunRound(int count, bool allowContinuation)
+        {
+            var work = _work;
+            var candidates = _candidates;
+            var leasePlan = _leasePlan;
+            if ((uint)count > (uint)work.Length)
+                throw new ArgumentOutOfRangeException(nameof(count));
+            // Reused pinned slots are cleared so shorter rounds cannot retain stale state.
+            Array.Clear(work);
+            Array.Clear(candidates);
+            leasePlan[0] = default;
+            var workPtr = Pointer(work);
+            var candidatesPtr = Pointer(candidates);
+            var planPtr = Pointer(leasePlan);
             for (int i = 0; i < count; ++i)
             {
                 var slice = Slices[i];
@@ -120,8 +167,6 @@ public partial class KernelScheduler
                         ContinuationLimit = AArch64Native.BrowserBudgetContinuationLimit
                     };
             }
-            var candidates = stackalloc AArch64Native.BrowserSlice[AArch64Native.BrowserLeasePlan.MaxLanes];
-            var leasePlan = default(AArch64Native.BrowserLeasePlan);
             // Amortize the Worker barrier on hot JIT loops. Stop earlier for
             // host IRQs, deferred services or two milliseconds of guest work.
             const uint instructions = 6_000_000;
@@ -153,25 +198,30 @@ public partial class KernelScheduler
                     work[i].Kernel.Nofile = SyscallManager.BrowserNoFileLimit(task);
                 }
                 var profile = _scheduler.BrowserServices;
-                fixed (ulong* counters = profile?.Counts)
+                var counts = profile?.Counts;
+                var counters = counts == null
+                    ? null
+                    : (ulong*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(counts));
+                if (counters != null)
+                    for (var i = 0; i < count; ++i)
+                        work[i].Kernel.ProfileCounts = (ulong)(nuint)(counters + i * AArch64Native.BrowserProfileSlots);
+                var planActive = _browserLeases.Begin(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr);
+                var roundSucceeded = false;
+                try
                 {
-                    if (counters != null)
-                        for (var i = 0; i < count; ++i)
-                            work[i].Kernel.ProfileCounts = (ulong)(nuint)(counters + i * AArch64Native.BrowserProfileSlots);
-                    var planActive = _browserLeases.Begin(_scheduler, Slices, count, work, candidates, &leasePlan);
-                    var roundSucceeded = false;
-                    try
-                    {
-                        if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop,
-                                planActive ? &leasePlan : null) == 0)
-                            throw new InvalidOperationException("Invalid Browser vCPU round.");
-                        roundSucceeded = true;
-                    }
-                    finally
-                    {
-                        if (planActive)
-                            _browserLeases.End(_scheduler, Slices, count, work, candidates, &leasePlan, roundSucceeded);
-                    }
+                    if (AArch64Native.RunBrowserRound(_pool, workPtr, count, instructions, 2000, execution.Stop,
+                            planActive ? planPtr : null) == 0)
+                        throw new InvalidOperationException("Invalid Browser vCPU round.");
+                    roundSucceeded = true;
+                }
+                finally
+                {
+                    if (planActive)
+                        _browserLeases.End(_scheduler, Slices, count, workPtr, candidatesPtr, planPtr, roundSucceeded);
+                    GC.KeepAlive(counts);
+                    GC.KeepAlive(work);
+                    GC.KeepAlive(candidates);
+                    GC.KeepAlive(leasePlan);
                 }
                 if (profile != null)
                 {
@@ -205,7 +255,8 @@ public partial class KernelScheduler
                 failure?.Throw();
             }
 #if PODISH_BOOT_PROFILE
-            _scheduler._browserBootProfile?.RecordPool(poolStart, new ReadOnlySpan<AArch64Native.BrowserSlice>(work, count));
+            _scheduler._browserBootProfile?.RecordPool(poolStart,
+                new ReadOnlySpan<AArch64Native.BrowserSlice>(work, 0, count));
 #endif
             for (int i = 0; i < count; ++i)
             {
@@ -272,6 +323,17 @@ public partial class KernelScheduler
         public void ReleaseBrowserLeases() => _browserLeases.Release();
 
         public void Dispose()
+        {
+            if (_pool == 0) return;
+            if (_roundActive)
+            {
+                _disposePending = true;
+                return;
+            }
+            DisposeCore();
+        }
+
+        private void DisposeCore()
         {
             if (_pool == 0) return;
             AArch64Native.DestroyBrowserPool(_pool);

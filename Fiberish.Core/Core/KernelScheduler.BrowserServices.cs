@@ -15,7 +15,8 @@ public partial class KernelScheduler
     internal sealed class BrowserServiceProfile(int lanes)
     {
         private const int Slots = AArch64Native.BrowserProfileSlots;
-        internal readonly ulong[] Counts = new ulong[lanes * Slots];
+        // Native lanes write their rows directly for the whole pool lifetime.
+        internal readonly ulong[] Counts = GC.AllocateArray<ulong>(lanes * Slots, pinned: true);
         private readonly (Engine? Cpu, uint Nr, string? Reason)[] _waiting = new (Engine?, uint, string?)[lanes];
         private readonly Dictionary<(int Nr, string Reason), Stats> _owner = new();
         private (FiberTask? Task, Stats? Stats) _dispatch;

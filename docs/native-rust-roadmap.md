@@ -164,9 +164,12 @@ dispatch generation, physical lane, pinned CPU context, address-space
 generation, budget and stop signal. Return consumed work and a typed exit
 for yield, service, wait, fault, stop or failure. Preserve the advanced PC
 for a consumed SVC and the retry PC for a fault. Check ABI sizes on wasm32
-and Native. Use opaque handles and explicit lifetimes. Move the current
-[stack-allocated Browser slice](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs)
-to owned storage before allowing any dispatch to outlive its caller.
+and Native. Use opaque handles and explicit lifetimes. The [Browser
+pool](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs) owns pinned
+arrays for primary slices, candidates and the lease plan. Each submission
+clears all slots, including inactive lanes. Profile counters stay pinned
+for the scheduler lifetime. A stable address alone cannot extend a task,
+file table or memory grant beyond its owner's lifetime.
 
 **Ownership and stop.** Keep the global queue single-writer during batch
 23. Grant workers a bounded ordered subset. Validate task identity, lease
