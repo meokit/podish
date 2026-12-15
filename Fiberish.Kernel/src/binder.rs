@@ -59,9 +59,11 @@
 //! advances the cursor only after the command handler succeeds. It performs no
 //! guest address validation, transaction validation, object work or FFI.
 //!
-//! Later stages cover transaction handling, queues and priority (B36b), arena
-//! and FD transfer (B36c), the managed switch and checkpoint restore (B36d),
-//! and guest ioctl entry.
+//! `binder/device/call.rs` implements controlled synchronous transaction and
+//! reply routing over the same device mutex. Later stages cover one-way
+//! ordering, priority donation and waiting primitives (B36b), arena and FD
+//! transfer (B36c), the managed switch and checkpoint restore (B36d), and guest
+//! ioctl entry.
 
 mod command;
 mod device;
@@ -72,10 +74,10 @@ pub use device::object::{
     OwnerNotification, FLAT_BINDER_FLAG_SECURITY_CONTEXT, MAX_REFERENCES,
 };
 pub use device::{
-    BinderDevice, BinderError, BinderResult, ConnectionHandle, ConnectionInfo, ContextManagerInfo,
-    DeathEvent, DeathEventKind, DeathTarget, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt,
-    ManagerId, ProcessIdentity, ThreadHandle, ThreadIdentity, ThreadInfo,
-    FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    BinderDevice, BinderError, BinderResult, CallEvent, CallId, ConnectionHandle, ConnectionInfo,
+    ContextManagerInfo, DeathEvent, DeathEventKind, DeathTarget, DeathWatchId, DeviceId,
+    DeviceMetadata, ManagerExt, ManagerId, ProcessIdentity, ThreadHandle, ThreadIdentity,
+    ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -95,3 +97,9 @@ mod apply_acceptance;
 
 #[cfg(test)]
 mod death_command_acceptance;
+
+#[cfg(test)]
+mod call_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod call_exit_acceptance;

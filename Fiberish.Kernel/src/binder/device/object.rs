@@ -543,6 +543,27 @@ impl Objects {
         Ok(())
     }
 
+    /// Minimal strong-handle target resolution for synchronous transactions:
+    /// returns the node owner connection and whether its owner already closed,
+    /// or `None` when the handle is missing or has no strong/transfer-strong
+    /// reference.
+    pub(super) fn resolve_strong_target(
+        &self,
+        holder: ConnectionHandle,
+        handle: u32,
+    ) -> Option<(ConnectionHandle, bool)> {
+        if handle == 0 {
+            return None;
+        }
+        let connection = self.connections.get(&holder.generation())?;
+        let slot = connection.handles.get(&handle)?;
+        if !slot.reference.has_strong() {
+            return None;
+        }
+        let node = self.nodes.get(&slot.node)?;
+        Some((slot.node.owner, node.owner_closed))
+    }
+
     pub(super) fn handle_death_target(
         &self,
         holder: ConnectionHandle,

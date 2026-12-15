@@ -8,17 +8,19 @@
 //! one `Mutex<State>`; the lock is never held across a callback, wait, other
 //! subsystem lock or destruction of a detached connection's thread map.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use self::object::NodeNotificationKind;
 use super::command::BinderCommand;
 
+mod call;
 mod death;
 pub(super) mod object;
 mod reference;
 
+pub use self::call::{CallEvent, CallId};
 pub use self::death::{DeathEvent, DeathEventKind, DeathTarget, DeathWatchId};
 
 /// `FLAT_BINDER_FLAG_ACCEPTS_FDS` from `BinderDeviceInode.Objects.cs`.
@@ -34,6 +36,8 @@ pub enum BinderError {
     /// `-EPERM`: closed/stale/foreign connection, owner mismatch, or sticky
     /// manager UID mismatch.
     PermissionDenied = -1,
+    /// `-EAGAIN`: issuing thread's call event queue is full; no state changed.
+    Again = -11,
     /// `-EBUSY`: context manager already installed, or a TID slot occupied by
     /// another live lifetime epoch.
     Busy = -16,
@@ -191,6 +195,8 @@ pub struct ThreadInfo {
     pub membership_generation: u64,
     pub looper: bool,
     pub registered: bool,
+    pub frame_depth: usize,
+    pub waiting_for_reply: bool,
 }
 
 /// Context manager generation, never reused after close/restart.
@@ -244,6 +250,8 @@ struct ThreadRecord {
     epoch: u64,
     membership: u64,
     looper: LooperState,
+    events: VecDeque<call::QueuedEvent>,
+    frames: Vec<call::TransactionFrame>,
 }
 
 impl ThreadRecord {
@@ -255,6 +263,7 @@ impl ThreadRecord {
 struct ConnectionRecord {
     owner: ProcessIdentity,
     threads: HashMap<i32, ThreadRecord>,
+    incoming: VecDeque<call::QueuedEvent>,
     max_registered_loopers: u32,
     registered_loopers: u32,
 }
@@ -275,12 +284,12 @@ impl ConnectionRecord {
     }
 
     /// Removes one membership and releases its registered-looper slot if held.
-    fn remove_member(&mut self, tid: i32) {
-        if let Some(member) = self.threads.remove(&tid) {
-            if member.looper == LooperState::Registered {
-                self.registered_loopers -= 1;
-            }
+    fn remove_member(&mut self, tid: i32) -> Option<ThreadRecord> {
+        let member = self.threads.remove(&tid)?;
+        if member.looper == LooperState::Registered {
+            self.registered_loopers -= 1;
         }
+        Some(member)
     }
 }
 
@@ -296,6 +305,7 @@ struct State {
     manager: Option<ContextManagerInfo>,
     death: death::DeathState,
     objects: object::Objects,
+    calls: call::CallState,
 }
 
 impl State {
@@ -385,6 +395,7 @@ impl BinderDevice {
             ConnectionRecord {
                 owner,
                 threads: HashMap::new(),
+                incoming: VecDeque::new(),
                 max_registered_loopers: 0,
                 registered_loopers: 0,
             },
@@ -433,7 +444,7 @@ impl BinderDevice {
                 return Err(BinderError::PermissionDenied);
             }
             state.objects.close_connection(connection)?;
-            let record = state
+            let mut record = state
                 .connections
                 .remove(&connection.generation)
                 .ok_or(BinderError::PermissionDenied)?;
@@ -450,6 +461,7 @@ impl BinderDevice {
             }
             state.on_owner_closed(connection);
             state.on_connection_closed(connection);
+            state.cleanup_connection_calls(&mut record);
             record
         };
         // `_detached` (including its thread map) drops after the state lock.
@@ -599,6 +611,8 @@ impl BinderDevice {
                         epoch: thread.epoch,
                         membership,
                         looper: LooperState::None,
+                        events: VecDeque::new(),
+                        frames: Vec::new(),
                     },
                 );
                 membership
@@ -631,6 +645,8 @@ impl BinderDevice {
             membership_generation: member.membership,
             looper: member.looper != LooperState::None,
             registered: member.looper == LooperState::Registered,
+            frame_depth: member.frames.len(),
+            waiting_for_reply: member.frames.last().is_some_and(|frame| frame.outgoing()),
         })
     }
 
@@ -739,8 +755,12 @@ impl BinderDevice {
     /// cannot be distinguished from the next eligible delivered watch or
     /// handle-0 clear once the prior one has finished.
     ///
-    /// `Transaction`, `Reply` and `FreeBuffer` return `EOPNOTSUPP` without
-    /// changing state.
+    /// Synchronous `Transaction` and `Reply` support only plain zero-length
+    /// bodies with zero flags and no scatter/gather (`buffers_size == None`);
+    /// guest addresses are ignored for zero sizes. They share the existing
+    /// device lock for call frames, exact call IDs, queue capacity and routing;
+    /// `FreeBuffer`, nonzero flags/sizes and scatter/gather return
+    /// `EOPNOTSUPP` without changing state.
     pub fn apply_command(&self, thread: ThreadHandle, command: BinderCommand) -> BinderResult<()> {
         match command {
             BinderCommand::EnterLooper => return self.enter_looper(thread),
@@ -801,9 +821,11 @@ impl BinderDevice {
             BinderCommand::EnterLooper
             | BinderCommand::RegisterLooper
             | BinderCommand::ExitLooper => unreachable!("looper commands handled before locking"),
-            BinderCommand::Transaction(_)
-            | BinderCommand::Reply(_)
-            | BinderCommand::FreeBuffer(_) => Err(BinderError::Unsupported),
+            BinderCommand::Transaction(transaction) => {
+                state.apply_transaction_command(self.id, thread, transaction)
+            }
+            BinderCommand::Reply(transaction) => state.apply_reply_command(thread, transaction),
+            BinderCommand::FreeBuffer(_) => Err(BinderError::Unsupported),
         }
     }
 
@@ -823,18 +845,21 @@ impl BinderDevice {
             return Err(BinderError::PermissionDenied);
         }
         let mut state = self.state.lock().unwrap();
-        let record = state.connection_mut(connection.generation)?;
-        if thread.owner != record.owner {
-            return Err(BinderError::PermissionDenied);
-        }
-        match record.threads.get(&thread.tid).map(|member| member.epoch) {
-            Some(epoch) if epoch == thread.epoch => {
-                record.remove_member(thread.tid);
-                Ok(())
+        let removed = {
+            let record = state.connection_mut(connection.generation)?;
+            if thread.owner != record.owner {
+                return Err(BinderError::PermissionDenied);
             }
-            Some(_) => Err(BinderError::Invalid),
-            None => Ok(()),
+            match record.threads.get(&thread.tid).map(|member| member.epoch) {
+                Some(epoch) if epoch == thread.epoch => record.remove_member(thread.tid),
+                Some(_) => return Err(BinderError::Invalid),
+                None => None,
+            }
+        };
+        if let Some(member) = removed {
+            state.cleanup_thread_member(member);
         }
+        Ok(())
     }
 
     /// Exact handle-based removal for asynchronous task retirement. Removes
@@ -847,9 +872,14 @@ impl BinderDevice {
             return Err(BinderError::PermissionDenied);
         }
         let mut state = self.state.lock().unwrap();
-        let record = state.connection_mut(thread.connection.generation)?;
-        record.exact_member(thread)?;
-        record.remove_member(thread.tid);
+        let member = {
+            let record = state.connection_mut(thread.connection.generation)?;
+            record.exact_member(thread)?;
+            record.remove_member(thread.tid)
+        };
+        if let Some(member) = member {
+            state.cleanup_thread_member(member);
+        }
         Ok(())
     }
 }
@@ -1576,6 +1606,7 @@ mod tests {
 
         let mut errno_values = [
             BinderError::PermissionDenied,
+            BinderError::Again,
             BinderError::Busy,
             BinderError::Invalid,
             BinderError::Overflow,
@@ -1583,7 +1614,7 @@ mod tests {
         ]
         .map(BinderError::errno);
         errno_values.sort_unstable();
-        assert_eq!(errno_values, [-95, -75, -22, -16, -1]);
+        assert_eq!(errno_values, [-95, -75, -22, -16, -11, -1]);
     }
 
     fn looper_flags(device: &BinderDevice, thread: ThreadHandle) -> (bool, bool) {
