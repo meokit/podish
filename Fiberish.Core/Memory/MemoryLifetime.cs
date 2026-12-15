@@ -19,13 +19,15 @@ internal sealed class MemoryLifetime : IDisposable
     [ThreadStatic] private static ulong s_refreshedSpace;
     [ThreadStatic] private static ulong s_refreshedSequence;
 
+    private const int RetireRejected = 0;
+    private const int RetireQueuedReady = 2;
+
     private readonly Handle _handle = new();
     private readonly ConcurrentDictionary<ulong, BackingPageHandle> _pending = new();
     private readonly ConcurrentQueue<BackingPageHandle> _rejected = new();
     private long _nextToken;
     private int _pendingCount;
     private int _rejectedCount;
-    private int _activeGuards;
     private long _totalRetired;
     private int _disposed;
     private int _draining;
@@ -36,7 +38,8 @@ internal sealed class MemoryLifetime : IDisposable
     internal int DeferredReleaseCount => Volatile.Read(ref _pendingCount) + Volatile.Read(ref _rejectedCount);
     internal long TotalDeferredReleaseCount => Interlocked.Read(ref _totalRetired);
     internal int ReadyDeferredReleaseCount => checked((int)_handle.ReadyCount());
-    internal ulong ActiveGuardCount => (ulong)Math.Max(0, Volatile.Read(ref _activeGuards));
+    internal ulong ActiveGuardCount =>
+        Volatile.Read(ref _disposed) != 0 ? 0 : _handle.ActiveGuards();
     internal long ReleasedDeferredReleaseCount => (long)_handle.Released();
     internal long RetiredDeferredReleaseCount => (long)_handle.Retired();
     internal int AddressSpaceAckCount => checked((int)_handle.SpaceCount());
@@ -134,17 +137,10 @@ internal sealed class MemoryLifetime : IDisposable
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(MemoryLifetime));
-        var guard = _handle.Enter();
-        if (guard != 0) Interlocked.Increment(ref _activeGuards);
-        return guard;
+        return _handle.Enter();
     }
 
-    internal bool LeaveGuard(ulong guard)
-    {
-        if (!_handle.Leave(guard)) return false;
-        Interlocked.Decrement(ref _activeGuards);
-        return true;
-    }
+    internal bool LeaveGuard(ulong guard) => _handle.Leave(guard);
 
     internal void PublishInvalidation(ulong space, ulong sequence)
     {
@@ -187,8 +183,7 @@ internal sealed class MemoryLifetime : IDisposable
         // same thread); without a guard the allocation-free immediate path is
         // still available when readers are absent and the sequence is already
         // acknowledged.
-        var activeGuards = Volatile.Read(ref _activeGuards);
-        if (activeGuards == 0 && _handle.TryImmediate(space, sequence) != 0)
+        if (_handle.TryImmediate(space, sequence) != 0)
         {
             Interlocked.Increment(ref _totalRetired);
             BackingPageHandle.Release(ref local);
@@ -204,7 +199,7 @@ internal sealed class MemoryLifetime : IDisposable
             manager.RefreshInvalidationAcknowledgment();
             s_refreshedSpace = space;
             s_refreshedSequence = sequence;
-            if (Volatile.Read(ref _activeGuards) == 0 && _handle.TryImmediate(space, sequence) != 0)
+            if (_handle.TryImmediate(space, sequence) != 0)
             {
                 Interlocked.Increment(ref _totalRetired);
                 BackingPageHandle.Release(ref local);
@@ -212,37 +207,35 @@ internal sealed class MemoryLifetime : IDisposable
             }
         }
 
-        var token = unchecked((ulong)Interlocked.Increment(ref _nextToken));
-        if (token == 0) token = unchecked((ulong)Interlocked.Increment(ref _nextToken));
-        if (!_pending.TryAdd(token, local))
+        ulong token;
+        while (true)
         {
-            BackingPageHandle.Release(ref local);
-            return;
+            token = unchecked((ulong)Interlocked.Increment(ref _nextToken));
+            if (token != 0 && _pending.TryAdd(token, local)) break;
         }
         Interlocked.Increment(ref _pendingCount);
-        if (!_handle.Retire(token, space, sequence))
+        var status = _handle.RetireStatus(token, space, sequence);
+        if (status == RetireRejected)
         {
             if (_pending.TryRemove(token, out var rejectedHandle))
             {
                 Interlocked.Decrement(ref _pendingCount);
                 // A rejected retirement must never recycle backing that an
-                // active reader can still reach. Keep it in the conservative
-                // fallback queue until all guards leave.
-                if (Volatile.Read(ref _activeGuards) > 0)
-                {
-                    _rejected.Enqueue(rejectedHandle);
-                    Interlocked.Increment(ref _rejectedCount);
-                }
-                else
-                {
-                    BackingPageHandle.Release(ref rejectedHandle);
-                }
+                // active reader can still reach. Enqueue before the final
+                // Rust active check so the last guard leaving cannot miss
+                // this handle.
+                _rejected.Enqueue(rejectedHandle);
+                Interlocked.Increment(ref _rejectedCount);
+                if (_handle.ActiveGuards() == 0)
+                    DrainReady();
             }
             return;
         }
 
         Interlocked.Increment(ref _totalRetired);
-        if (Volatile.Read(ref _activeGuards) == 0)
+        // Status 2 only hints that the entry may be ready; DrainReady and
+        // TryTake revalidate the guard epoch and latest publication.
+        if (status == RetireQueuedReady)
             DrainReady();
     }
 
@@ -328,10 +321,12 @@ internal sealed class MemoryLifetime : IDisposable
             }
         }
 
-        if (Volatile.Read(ref _activeGuards) == 0)
+        var rejectedSnapshot = Volatile.Read(ref _rejectedCount);
+        if (rejectedSnapshot > 0 && _handle.ActiveGuards() == 0)
         {
-            while (_rejected.TryDequeue(out var handle))
+            for (var remaining = rejectedSnapshot; remaining > 0; --remaining)
             {
+                if (!_rejected.TryDequeue(out var handle)) break;
                 Interlocked.Decrement(ref _rejectedCount);
                 BackingPageHandle.Release(ref handle);
                 ++released;
@@ -417,8 +412,8 @@ internal sealed class MemoryLifetime : IDisposable
         internal Handle() : base(true) => SetHandle(fk_mm_lifetime_new());
         internal ulong Enter() => fk_mm_lifetime_enter(this);
         internal bool Leave(ulong guard) => fk_mm_lifetime_leave(this, guard) != 0;
-        internal bool Retire(ulong token, ulong space, ulong sequence) =>
-            fk_mm_lifetime_retire(this, token, space, sequence) != 0;
+        internal int RetireStatus(ulong token, ulong space, ulong sequence) =>
+            fk_mm_lifetime_retire_status(this, token, space, sequence);
         internal int TryImmediate(ulong space, ulong sequence) =>
             fk_mm_lifetime_try_immediate(this, space, sequence);
         internal int TryCloseLifetime() => fk_mm_lifetime_close(this);
@@ -443,7 +438,7 @@ internal sealed class MemoryLifetime : IDisposable
         [DllImport(NativeKernel.Library)] private static extern ulong fk_mm_lifetime_enter(Handle lifetime);
         [DllImport(NativeKernel.Library)] private static extern int fk_mm_lifetime_leave(Handle lifetime, ulong guard);
         [DllImport(NativeKernel.Library)]
-        private static extern int fk_mm_lifetime_retire(Handle lifetime, ulong token, ulong space, ulong sequence);
+        private static extern int fk_mm_lifetime_retire_status(Handle lifetime, ulong token, ulong space, ulong sequence);
         [DllImport(NativeKernel.Library)]
         private static extern int fk_mm_lifetime_try_immediate(Handle lifetime, ulong space, ulong sequence);
         [DllImport(NativeKernel.Library)] private static extern int fk_mm_lifetime_close(Handle lifetime);

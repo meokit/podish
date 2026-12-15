@@ -355,6 +355,16 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 缩小生产保护范围前，需要让 Rust 工作线程和页面回收使用同一份生命周期状态，覆盖候选任务、所有者的后续访问和失败清理。一个回收条目只记录一个地址空间。跨地址空间共享页面还需要核对全部映射和引用的存活期。
 
+### B32r–t 由 Rust 判断页面回收时机
+
+[托管包装器](../Fiberish.Core/Memory/MemoryLifetime.cs)直接向 Rust 查询活跃读者数量。立即释放必须通过 `fk_mm_lifetime_try_immediate`。延迟释放时，包装器先为页面保留非零票据。若编号已占用，就换一个编号重试，保留原票据和两份页面。
+
+[`fk_mm_lifetime_retire_status`](../Fiberish.Kernel/src/mm_lifetime.rs)在同一把锁下登记票据并判断当时的回收条件。返回 0 表示拒绝，1 表示入队后仍需等待，2 表示可以尝试领取。收到 2 后仍要通过 `fk_mm_lifetime_try_take` 领取。若入队后又发布代码缓存失效，领取时会重新检查最新序号。原接口 `fk_mm_lifetime_retire` 仍按 0 或 1 返回是否成功入队。
+
+[跨语言测试](../Fiberish.Tests/Memory/MemoryLifetimeInteropTests.cs)直接在同一个 Rust 生命周期对象上登记读者，验证托管侧能看到读者、拒绝提前销毁，同时另一上下文能回收自己的页面。直接退出的读者由调用方显式触发清理。测试还让更晚进入的读者继续执行，并强制票据编号回绕，核对每页只释放一次。
+
+生产并行调度仍保留整轮保护。迁移到逐任务保护时，还要确保最后一个读者退出后由所有者触发清理。
+
 ### B33a 宿主请求的启动与完成
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。

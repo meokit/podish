@@ -99,6 +99,30 @@ impl Default for MemoryLifetime {
 }
 
 impl MemoryLifetime {
+    fn retire_status(&self, token: u64, space: u64, required_sequence: u64) -> i32 {
+        if token == 0 {
+            return 0;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.closing || !state.pending_tokens.insert(token) {
+            return 0;
+        }
+        let entry = Retirement {
+            token,
+            safe_epoch: state.next_guard,
+            space,
+            required_sequence,
+        };
+        let ready_at_insert = state.ready(&entry);
+        state.pending.push_back(entry);
+        state.retired += 1;
+        if ready_at_insert {
+            2
+        } else {
+            1
+        }
+    }
+
     fn enter_guard(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         if state.closing {
@@ -193,23 +217,27 @@ pub unsafe extern "C" fn fk_mm_lifetime_retire(
     space: u64,
     required_sequence: u64,
 ) -> i32 {
-    if token == 0 {
-        return 0;
-    }
-    let mut state = unsafe { &*lifetime }.state.lock().unwrap();
-    if state.closing || state.pending_tokens.contains(&token) {
-        return 0;
-    }
-    let safe_epoch = state.next_guard;
-    state.pending_tokens.insert(token);
-    state.pending.push_back(Retirement {
-        token,
-        safe_epoch,
-        space,
-        required_sequence,
-    });
-    state.retired += 1;
-    1
+    let status = unsafe { &*lifetime }.retire_status(token, space, required_sequence);
+    i32::from(status != 0)
+}
+
+/// Queue one backing resource for release and report whether it is immediately
+/// eligible. Returns 0 when rejected (zero token, duplicate token, or a closed
+/// lifetime), 1 when queued but blocked at insert by an active guard or an
+/// unmet acknowledgement, and 2 when queued and immediately eligible at insert.
+/// Status 2 is only a hint to call `fk_mm_lifetime_try_take`: the entry is
+/// always enqueued with the same accounting and `try_take` revalidates the
+/// guard epoch and the latest publication before releasing anything.
+/// # Safety
+/// The pointer must be live for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_mm_lifetime_retire_status(
+    lifetime: *const MemoryLifetime,
+    token: u64,
+    space: u64,
+    required_sequence: u64,
+) -> i32 {
+    unsafe { &*lifetime }.retire_status(token, space, required_sequence)
 }
 
 /// Try to release a backing resource without allocating a deferred entry.
@@ -800,6 +828,162 @@ mod tests {
             assert_eq!(fk_mm_lifetime_pending(&mm), 1);
             assert_eq!(fk_mm_lifetime_ready(&mm), 1);
             assert_eq!(take(&mm), vec![3]);
+        }
+    }
+
+    #[test]
+    fn retire_status_rejections_do_not_mutate_and_legacy_result_stays_binary() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 0, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_retire(&mm, 0, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 0);
+            assert_eq!(fk_mm_lifetime_retired(&mm), 0);
+
+            let guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 12, 0, 0), 1);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 12, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_retire(&mm, 12, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_retired(&mm), 1);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_released(&mm), 0);
+            drop(guard);
+            assert_eq!(take(&mm), vec![12]);
+            assert_eq!(fk_mm_lifetime_released(&mm), 1);
+
+            // Legacy retirement still returns only 0/1 for the same states.
+            assert_eq!(fk_mm_lifetime_retire(&mm, 13, 0, 0), 1);
+            assert_eq!(take(&mm), vec![13]);
+            assert_eq!(fk_mm_lifetime_retired(&mm), 2);
+            assert_eq!(fk_mm_lifetime_released(&mm), 2);
+            assert_eq!(fk_mm_lifetime_close(&mm), 1);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 14, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_retire(&mm, 15, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 0);
+            assert_eq!(fk_mm_lifetime_retired(&mm), 2);
+            assert_eq!(fk_mm_lifetime_released(&mm), 2);
+        }
+    }
+
+    #[test]
+    fn retire_status_guard_epochs_use_safe_and_ffi_guards() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            let safe_guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 10, 0, 0), 1);
+            let ffi_guard = fk_mm_lifetime_enter(&mm);
+            assert_ne!(ffi_guard, 0);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 11, 0, 0), 1);
+            drop(safe_guard);
+            // The younger FFI guard does not block the older retirement, but
+            // the retirement queued after it still waits for that epoch.
+            assert_eq!(take(&mm), vec![10]);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert!(take(&mm).is_empty());
+            assert_eq!(fk_mm_lifetime_leave(&mm, ffi_guard), 1);
+            assert_eq!(take(&mm), vec![11]);
+
+            let ffi_only = fk_mm_lifetime_enter(&mm);
+            assert_ne!(ffi_only, 0);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 12, 0, 0), 1);
+            assert!(take(&mm).is_empty());
+            assert_eq!(fk_mm_lifetime_leave(&mm, ffi_only), 1);
+            assert_eq!(take(&mm), vec![12]);
+
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 13, 0, 0), 2);
+            let younger = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            assert_eq!(take(&mm), vec![13]);
+            drop(younger);
+        }
+    }
+
+    #[test]
+    fn retire_status_revalidates_acknowledgements_and_later_publications() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            // Acknowledge before the guard leaves.
+            let guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 30, 5, 9), 1);
+            fk_mm_lifetime_ack(&mm, 5, 9);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            assert!(take(&mm).is_empty());
+            drop(guard);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            assert_eq!(take(&mm), vec![30]);
+
+            // Release the guard before the acknowledgement arrives.
+            let guard = fk_mm_lifetime_enter(&mm);
+            assert_ne!(guard, 0);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 31, 5, 12), 1);
+            assert_eq!(fk_mm_lifetime_leave(&mm, guard), 1);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            assert!(take(&mm).is_empty());
+            fk_mm_lifetime_ack(&mm, 5, 11);
+            assert!(take(&mm).is_empty());
+            fk_mm_lifetime_ack(&mm, 5, 12);
+            assert_eq!(take(&mm), vec![31]);
+
+            // Status 2 is a hint only: the entry is queued and a later
+            // publication raises the requirement before try_take.
+            fk_mm_lifetime_ack(&mm, 7, 2);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 40, 7, 2), 2);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_retired(&mm), 3);
+            assert_eq!(fk_mm_lifetime_released(&mm), 2);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            fk_mm_lifetime_publish(&mm, 7, 6);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            assert!(take(&mm).is_empty());
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_released(&mm), 2);
+            fk_mm_lifetime_ack(&mm, 7, 5);
+            assert!(take(&mm).is_empty());
+            fk_mm_lifetime_ack(&mm, 7, 6);
+            assert_eq!(take(&mm), vec![40]);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 0);
+            assert_eq!(fk_mm_lifetime_released(&mm), 3);
+        }
+    }
+
+    #[test]
+    fn retire_status_is_per_lifetime_and_tlb_log_does_not_acknowledge() {
+        unsafe {
+            let first = MemoryLifetime::default();
+            let second = MemoryLifetime::default();
+            fk_mm_lifetime_ack(&first, 9, 5);
+            assert_eq!(fk_mm_lifetime_retire_status(&first, 77, 9, 5), 2);
+            assert_eq!(fk_mm_lifetime_retire_status(&second, 77, 9, 5), 1);
+            assert_eq!(take(&first), vec![77]);
+            assert!(take(&second).is_empty());
+            assert_eq!(fk_mm_lifetime_pending(&second), 1);
+            assert_eq!(fk_mm_lifetime_ready(&second), 0);
+            assert_eq!(fk_mm_lifetime_released(&first), 1);
+            assert_eq!(fk_mm_lifetime_released(&second), 0);
+            fk_mm_lifetime_ack(&second, 9, 5);
+            assert_eq!(take(&second), vec![77]);
+
+            let mm = MemoryLifetime::default();
+            let log = crate::tlb::TlbLog::new().unwrap();
+            let before = log.cursor();
+            assert_eq!(before.sequence(), 0);
+            assert_eq!(fk_mm_lifetime_retire_status(&mm, 91, 4, 1), 1);
+            assert!(take(&mm).is_empty());
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            let published = log.publish_pages(&[0x2a]).unwrap();
+            assert_eq!(published.sequence(), 1);
+            let mut pages = [0u32; 4];
+            let read = log.read_since(before, &mut pages);
+            assert_eq!(read.change, crate::tlb::TlbChange::Pages(1));
+            assert_eq!(read.through.sequence(), published.sequence());
+            assert_eq!(pages[0], 0x2a);
+            assert!(take(&mm).is_empty());
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            let unchanged = log.read_since(read.through, &mut pages);
+            assert_eq!(unchanged.change, crate::tlb::TlbChange::Unchanged);
+            assert!(take(&mm).is_empty());
+            fk_mm_lifetime_ack(&mm, 4, read.through.sequence());
+            assert_eq!(take(&mm), vec![91]);
         }
     }
 
