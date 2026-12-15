@@ -71,3 +71,6 @@ pub use device::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod watch_acceptance;

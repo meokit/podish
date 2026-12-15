@@ -108,6 +108,8 @@ Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定�
 
 [跨设备与并发关闭测试](../Fiberish.Kernel/src/binder/acceptance.rs)覆盖不同设备使用相同本地句柄编号、两个持有者并发关闭、旧的 `DecRefs` 尚未领取时重新取得引用，以及 manager 重启后迟到的确认和缓冲区释放。适配层须保留句柄所属的连接，不能只凭数值查找对象。
 
+[死亡通知并发测试](../Fiberish.Kernel/src/binder/watch_acceptance.rs)让两个线程分别登记或清除订阅、关闭节点所有者连接。持有引用时，无论登记与关闭谁先完成，都应收到一次 `DeadBinder`。仅剩订阅时，若先清除，只收到 `ClearDeathDone`。若先关闭，须先领取并确认 `DeadBinder`，再收到 `ClearDeathDone`。测试还让新连接复用相同句柄编号和 cookie，在新通知已领取时用旧订阅尝试清除和确认，验证新通知仍可正常确认。
+
 运行 Binder 模型和并发测试可使用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::`。
 
 ## 实施顺序和退出条件
