@@ -277,6 +277,20 @@ Fiberish.Netstack/target/release/tlb_api_test
 
 [RuntimeTlbLog](../libfibercpu/src/mem/tlb_bridge.h) 实例独占一个日志句柄，禁止复制或移动。构造时表缺失或创建失败的实例一直无效，后续安装不会补建句柄。调用方需先结束所有并发读写，再销毁实例。发布操作不推进本地读取游标。把实例放入 `MmuCore` 并替换原有环形日志仍待完成。
 
+### B32j 并发安装与日志生命周期验收
+
+[独立进程测试](../tests/native/tlb_bridge_test.cpp)让两条线程同时尝试安装回调地址不同的表，要求恰有一方成功。随后清空调用方的表存储，验证安装副本仍能调用真实 Rust 日志。测试还检查不兼容的 8 字节短表头、缺少回调、重复安装和创建失败。创建失败时不得调用销毁函数，两个有效日志各销毁一次。最后一个日志销毁后也不能替换函数表。
+
+每次复测都要启动新进程，以便从尚未安装的状态开始。macOS 上可沿用 B32g 的 Rust 动态库，从仓库根目录编译桥接源文件和测试。
+
+```sh
+c++ -std=c++23 -pthread -O2 -DNDEBUG -Ilibfibercpu/src \
+    tests/native/tlb_bridge_test.cpp libfibercpu/src/mem/tlb_bridge.cpp \
+    "$PWD/Fiberish.Netstack/target/release/libfiberish_netstack.dylib" \
+    -o Fiberish.Netstack/target/release/tlb_bridge_test
+Fiberish.Netstack/target/release/tlb_bridge_test
+```
+
 ### B33a 宿主请求的启动与完成
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。
