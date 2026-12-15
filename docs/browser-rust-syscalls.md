@@ -102,12 +102,12 @@ done
 
 ## SilkFS 外置文件异步读取
 
-第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。内联数据、SQLite 元数据、打开文件、写入和刷盘仍可能同步占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
+第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。第 17 批把外置文件的打开、写回等操作也接入队列。内联数据和 SQLite 元数据仍可能同步占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
 
 1. [SilkInode](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs) 按文件页提交最多 4096 字节的请求。普通读在恢复时重查 inode 版本和驻留页，保留并发写入的数据。缺页由现有的 VMA 完成路径重验。
 2. 第 16b 批让 Browser 和 Native 共用每卷一个的 [Rust 请求队列](../Fiberish.Kernel/src/io_queue.rs)。每卷最多容纳 32 个请求，最多 16 个在执行。Rust 请求缓冲区共用 64 KiB 额度，包含尚未领取的结果。同一文件的读可以并行派发，修改操作要等该文件的前序请求完成。队列满时，[调度器桥接层](../Fiberish.Core/Core/HostIoQueue.cs)挂起申请者。后端暂时没有空位时，按原票据和位置等待重试。
 3. [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs) 按顺序处理同一卷的操作，避免后续写入或关闭越过等待中的读取。每个异步请求使用独立的共享缓冲区。完成后通过与 HTTP 共用的 `IRQ_HTTP_RPC` 通知调度器，调度器按 ID 检查结果。Worker 在发布完成状态前记录时刻，调度器轮询时分别累计排队、后端服务和唤醒耗时。轮询只借用 Rust 缓冲区，验证返回长度后才复制到调用方。
-4. 信号中断返回 `-ERESTARTSYS`，单次请求含排队至多等待 30 秒，超时返回 `-EIO`。任务退出时释放读票据并取消对应邮箱。已投递的邮箱继续占用 Worker 名额，直到 Worker 确认取消。迟到的回复无法改写下一个请求的缓冲区。
+4. 读取被信号中断时返回 `-ERESTARTSYS`，单次请求含排队至多等待 30 秒，超时返回 `-EIO`。任务退出时释放读票据并取消对应邮箱。已投递的邮箱继续占用 Worker 名额，直到 Worker 确认取消。迟到的回复无法改写下一个请求的缓冲区。
 
 [Chrome 回归](../tests/browser/opfs_read.py)在同源卷上启动两次。第一次写入 20 KiB 文件并执行 fsync，第二次先读入最后一页，再通过测试服务器提供的 Worker 脚本暂停其他页的首个冷读至少 500 毫秒。放行前，另一个任务必须读到同文件的驻留页、唤醒 futex 等待线程、通过隔离的浏览器隧道与测试页完成 UDP 往返，并写入 tmpfs。恢复后检查跨页的 5120 字节和共享偏移，mmap 用例在首次访问前关闭读取者的 fd。
 
@@ -211,7 +211,7 @@ Native 的[复制竞态测试](../Fiberish.Tests/Syscalls/OverlayCopyUpRaceTests
 
 [SilkFS 适配层](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs)串行使用每卷的 SQLite 会话，按 Rust 给出的链接数在同一事务内变更目录项和计数。删除最后一个名字会保留零链接记录。最后一个运行时引用释放后先删除外置文件，再删除记录。如果页面提前关闭，下一次挂载按零链接记录继续回收。旧版本已经丢失记录的孤立文件不在此清理范围。此机制不扫描整个 OPFS 目录。
 
-[Rust 存储层](../Fiberish.Kernel/src/silk_db/store.rs)执行 SQL 和 WAL 事务。C# 继续负责对象保活、VFS 接入、外置文件句柄及读写。Browser 的异步冷读见[外置文件异步读取](#silkfs-外置文件异步读取)。写入、元数据操作和刷盘仍可能阻塞调度线程，vCPU Worker 暂不能独立提交这些操作。
+[Rust 存储层](../Fiberish.Kernel/src/silk_db/store.rs)执行 SQL 和 WAL 事务。C# 继续负责对象保活、VFS 接入、外置文件句柄及读写。Browser 的[冷读](#silkfs-外置文件异步读取)和[写回](#silkfs-外置文件异步写回)共用一条有界队列。元数据操作仍可能阻塞调度线程，vCPU Worker 暂不能独立提交这些请求。
 
 [恢复测试](../tests/browser/opfs_durability.py)在同一浏览器源上启动四次 [Linux guest](../tests/browser/opfs_durability_guest.c)。`--seed-wwwroot` 仅用于第一次启动，验证旧卷兼容性。省略时四次均使用当前版本。第二次在 `fsync` 返回后保持一个已删除文件打开，直接关闭页面。第三次检查 OPFS 实际文件列表和 16 MiB 配额边界，第四次验证缩小再扩展后的零填充。此测试覆盖页面和 Worker 中断，未模拟设备断电。
 
@@ -237,6 +237,25 @@ Native 另有 [SQLite 事务中止与硬链接恢复](../Fiberish.Tests/VFS/Silk
 本批仍同步调用 Rust。后续会把整个事务交给存储执行器，等待期间只挂起发起请求的任务。当前 Browser SQLite 使用 `SQLITE_THREADSAFE=0`，同一份 SQLite 实例的初始化、事务和关闭都要在同一个执行线程完成。
 
 [兼容性样本](../tests/storage/silkfs/generate.py)覆盖 v2 拒绝、v3 升级和 v4 事务中止。测试直接解压已提交的数据库样本。运行 `dotnet test Fiberish.SilkFS.Tests -c Release` 验证存储接口。上面的四次启动测试可交换新旧发布目录，验证相同 v4 卷在两版驱动之间重开。此处只验证格式兼容性。性能对照仍使用 `main`。
+
+## SilkFS 外置文件异步写回
+
+第 17 批将普通文件的打开、写回、截断、刷盘、显式关闭和删除接入 [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs)。调度线程仍负责发起请求。等待期间其他任务可以运行，同一卷的 Worker 仍顺序执行操作。SQLite、挂载恢复、关机清理和部分内核内部同步路径仍可能阻塞调度线程。
+
+- [打开文件](../Fiberish.Core/Syscalls/SyscallHandlers.PendingOpen.cs)时先预留 fd 并固定文件及挂载，成功后才发布。关闭时先摘除对应 fd，后续回调只操作原文件。已提交的修改在调用者退出后仍保留顺序约束。
+- [写入](../Fiberish.Core/VFS/SilkInode.Async.cs)遇到内联转外置或部分覆盖未驻留页时可以挂起。恢复后重新解析用户缓冲区和文件位置。增长前预留配额，失败时归还。新外置文件刷盘成功后才切换 SQLite 记录。
+- `fsync` 和 `fdatasync` 先收集共享映射的脏页，每次复制至多 16 个连续页。短写只续传剩余字节。写回完成时核对页面内容，[Rust](../Fiberish.Kernel/src/silk_sync.rs)允许再次变脏的页多写一轮。若仍有脏页则返回 `EIO` 并推迟发布元数据。删除最后一个名字后仍按引用计数决定实际删除时机。
+
+[三次启动测试](../tests/browser/opfs_mutation.py)先创建文件，再注入一次真实短写并暂停后续刷盘至少 500 毫秒。此时父进程必须能在 tmpfs 上完成读写，子进程的 `fsync` 必须仍在等待。放行后检查共享偏移、缩小再扩展、刷盘和关闭顺序。第三次启动检查零填充、删除顺序和 OPFS 实际文件数。
+
+```sh
+for n in 1 2 4; do
+  python3 -B tests/browser/opfs_mutation.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME"
+done
+python3 -B tests/browser/opfs_mutation.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME"
+```
+
+第 17 批在 Chrome 中验证了 AArch64 的 1、2、4 个 vCPU 和 i386 单核。四组配置都通过了三次启动测试和上面的卷恢复测试。延迟注入用于验证其他任务能继续运行，未测量吞吐量。
 
 ## Chrome 对照
 
@@ -267,7 +286,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 17 批，将 OPFS 打开、写入、截断、删除和刷盘接到共享队列。用 500 ms 刷盘延迟核对其他任务的进度和写入顺序。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 18 批，为 Native SilkFS 和 Hostfs 接入有界的独立 I/O 线程，验证独立文件并行、短传输和 fd 复用。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

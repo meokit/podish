@@ -35,9 +35,19 @@ Without one, service time includes wakeup latency.
 
 The queue supports write, truncate, open, remove, flush and close requests.
 [Delayed transport tests](../Fiberish.Tests/Core/HostIoQueueTests.cs) cover
-their ordering and cancellation. Both production transports currently
-dispatch reads only. Hostfs, writeback and database calls can still occupy
-the scheduler thread.
+their ordering and cancellation. The [Browser transport](../Podish.Browser/BrowserOpfsSilkPayloadStore.cs)
+dispatches these requests to the OPFS payload worker. [SilkFS](../Fiberish.Core/VFS/SilkInode.Async.cs)
+reserves the inode for a multi-step edit and releases the metadata session
+before waiting. Writeback snapshots up to 16 consecutive pages per transfer.
+It retries the unwritten suffix after a short write and checks for page changes
+before clearing dirty state. The [Rust flush policy](../Fiberish.Kernel/src/silk_sync.rs)
+allows one more pass for a racing writer. Persistent dirty pages cause EIO
+and defer metadata publication until a later successful flush.
+
+Native currently queues reads only. Native Hostfs, writeback, SQLite calls
+and synchronous lifecycle paths can still occupy the scheduler thread.
+See [the OPFS guest test](browser-rust-syscalls.md#silkfs-外置文件异步写回)
+for the exact Browser coverage.
 
 The [LayerFS index](../Fiberish.Kernel/src/layer_index.rs) assigns stable
 slots to normalized paths and indexes raw child names in insertion order.

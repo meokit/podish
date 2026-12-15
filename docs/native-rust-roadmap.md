@@ -27,15 +27,16 @@ completion, VFS drivers and address-space changes.
 | 6 | Cross-round non-final close, same-round FD reuse and reads within the first four resident memfd pages | Only a live original description can authorize closing a published copy. Guest output must fit one pre-granted stack page |
 | 7 | [Per-syscall service profile](browser-rust-syscalls.md#按系统调用定位停轮) counts direct calls, classifies deferred calls and measures owner work | Joined round time includes reconciliation. Driver counts cover file read/write and ioctl dispatch |
 | 8 | Shared Rust file-read completion policy, Browser VMA generations, stale fault and memfd invalidation regressions | Worker grants still end at the join. Async I/O, mappings, invalidation and final close stay on the owner |
-| 9 | [Queued OPFS cold reads](browser-rust-syscalls.md#silkfs-外置文件异步读取) for external SilkFS payloads, including file-backed faults, with Rust tickets and scheduler wakeups | The scheduler owner submits reads and publishes pages. SQLite metadata, opens, writes and flushes still run synchronously from its perspective |
+| 9 | [Queued OPFS cold reads](browser-rust-syscalls.md#silkfs-外置文件异步读取) for external SilkFS payloads, including file-backed faults, with Rust tickets and scheduler wakeups | The scheduler owner submits reads and publishes pages. Batch 17 extends this path to payload mutations. SQLite calls remain synchronous |
 | 10 | [Shared VFS](browser-rust-syscalls.md#共享路径解析与挂载) on wasm32 covers raw path bytes, symlink traversal, namei policy, directory records, dentry cache, inode references, aliases, superblocks and mounts | The Browser scheduler owner runs the walk, invokes drivers, checks permissions and publishes managed objects. Worker lanes still join for pathname operations |
 | 11 | [Shared tmpfs and memfd](browser-rust-syscalls.md#tmpfs-与-memfd) use a Rust inode length, growth reservation, seal set, mount budget and sparse page transfers. Both targets share the Rust page index, shrink and writeback plans | The owner coordinates append, acquires pages and publishes dirty and mapping effects. Direct Worker access retains the existing bounded memfd read grants |
 | 12 | [Shared file offsets](browser-rust-syscalls.md#共享文件偏移和向量读写) and Rust I/O completion for scalar and vector transfers. AArch64 Workers also handle bounded resident memfd read through dup aliases | The owner handles vectors, writes, lseek, missing grants, busy offsets, faults and driver effects |
 | 13 | [LayerFS](browser-rust-syscalls.md#layerfs-镜像读取) shares Rust path and child indexes across both targets. Browser uses a Rust window cache and coalesces identical async range misses | The scheduler owner polls HTTP streams, manages task subscriptions and publishes results. Image parsing, OCI merging and synchronous boot reads stay in the host adapter |
 | 14 | [OverlayFS](browser-rust-syscalls.md#overlayfs-复制与重命名) shares Rust copy-up staging, whiteout state, marker decoding, rename validation and publication decisions | The owner still calls the upper driver, merges directory entries, rebinds open files and migrates mappings. Async lower reads release the namespace gate |
-| 15 | [SilkFS](browser-rust-syscalls.md#silkfs-元数据和持久化) shares Rust mount validation, orphan recovery plans, raw name indexes, link accounting, quota, payload selection and flush ordering | C# still holds the per-volume session gate and calls the payload driver. OPFS writes and flushes can block the scheduler owner |
+| 15 | [SilkFS](browser-rust-syscalls.md#silkfs-元数据和持久化) shares Rust mount validation, orphan recovery plans, raw name indexes, link accounting, quota, payload selection and flush ordering | C# still holds the per-volume session gate and calls the payload driver. Batch 17 queues guest payload writeback |
 | 16a | [Rust SQLite store](browser-rust-syscalls.md#silkfs-和-rusqlite) owns connections, schema checks, migration, cached statements and complete metadata transactions | Metadata calls are synchronous. The managed adapter sends typed operations and decodes owned results. The emulator worker owns the OPFS metadata handles |
-| 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Mutation ordering is tested with a delayed transport. Production writes and flushes are still synchronous |
+| 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Native uses the .NET thread pool for these reads |
+| 17 | [Queued OPFS mutations](browser-rust-syscalls.md#silkfs-外置文件异步写回) cover guest opens, writes, truncation, flush, explicit close and unlink. Rust orders barriers and retries redirtied pages | The scheduler submits requests and publishes state. SQLite, volume recovery and teardown can still block it |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -78,19 +79,23 @@ completion separate from task scheduling so backends can share the contract.
 Measure direct hits, deferred calls and owner time with service profiling.
 Use only a separate build of `main` for performance comparisons.
 
-Batch 17 connects OPFS mutations to the [shared queue](../Fiberish.Kernel/src/io_queue.rs).
-Keep cache hits local. Give each request owned bytes or retained pages and
-an explicit file identity. Order dependent operations on each file and reserve
-a barrier for flush and final close. A canceled waiter must never cause a
-second write or replay a committed transaction. Release kernel locks before
-waiting. Track queue delay, execution time and scheduler wakeup latency separately.
+The [three-boot OPFS guest](../tests/browser/opfs_mutation.py) forces a
+short write and holds the first subsequent flush for at least 500 ms.
+The parent process completes tmpfs I/O before release. Reopen, shrink, extension and
+removal verify the durable contents and the number of external files. This
+test establishes scheduler progress. The single Browser payload worker still
+processes requests in order, so a stalled operation can delay another OPFS file.
 
-Use a 500 ms delay to verify progress of CPU tasks, futex wakeups, tmpfs,
-resident reads, networking and independent file operations. Browser keeps
-the payload worker. Native currently limits background reads per volume on the .NET thread pool.
-Batch 18 introduces dedicated workers. The existing OPFS
-SQLite build is single-threaded, so a dedicated Browser executor must own
-all calls to that SQLite instance, including initialization and close.
+Batch 18 moves Native SilkFS and Hostfs I/O to dedicated workers behind the
+[shared queue](../Fiberish.Kernel/src/io_queue.rs). Keep cache hits local,
+retain an open file identity across descriptor reuse and copy or pin the
+request bytes. Exercise parallel work on independent files while one worker
+is stalled. Keep an issued mutation ordered through completion even if its
+waiter exits. Measure queue delay, service time and scheduler wakeup separately.
+
+Batch 19 moves SQLite transactions off the scheduler. The OPFS SQLite build
+is single-threaded, so a dedicated Browser executor must own all calls to
+that SQLite instance, including initialization and close.
 Keep testing [SilkFS recovery](browser-rust-syscalls.md#silkfs-元数据和持久化)
 against a volume populated by the previous release.
 
