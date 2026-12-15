@@ -89,6 +89,33 @@ public sealed class HostIoQueueTests : IDisposable
         Assert.Equal(expected, _transport.Started.Select(request => (HostIoOperation)request.Op));
 
     [Fact]
+    public async Task CheckpointWaitsForEveryReaderIncludingAnInterruptedLane()
+    {
+        var first = NewTask();
+        var second = NewTask();
+        first.AssertCheckpointRunnable();
+        second.AssertCheckpointRunnable();
+        var a = _queue.ReadAsync(first, 7, 0, new byte[4096]);
+        var b = _queue.ReadAsync(second, 7, 4096, new byte[4096]);
+        AssertOrder(HostIoOperation.Read, HostIoOperation.Read);
+        Assert.Throws<CheckpointNotQuiescentException>(first.AssertCheckpointRunnable);
+        Assert.Throws<CheckpointNotQuiescentException>(second.AssertCheckpointRunnable);
+
+        Assert.True(first.TrySetActiveWaitReason(WakeReason.Signal));
+        DrainEvents(_kernel);
+        Assert.True(a.IsCompleted);
+        Assert.Equal(-(int)Errno.ERESTARTSYS, await a);
+        Assert.Equal(_transport.Started[0].Id, Assert.Single(_transport.Cancelled));
+        first.AssertCheckpointRunnable();
+        Assert.Throws<CheckpointNotQuiescentException>(second.AssertCheckpointRunnable);
+
+        Reply(1, 4096);
+        Assert.True(b.IsCompleted);
+        Assert.Equal(4096, await b);
+        second.AssertCheckpointRunnable();
+    }
+
+    [Fact]
     public async Task DelayedFlushHoldsCloseWhileAnotherFileFinishes()
     {
         var flush = _queue.ExecuteAsync(NewTask(), HostIoOperation.Flush, 7, 0, default, default);
