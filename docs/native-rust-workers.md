@@ -258,6 +258,12 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 当前验证使用 Rust 内部的标量请求。生产 ioctl、文件读取和异步缺页尚未切换到这条路径。
 
+### B33c 任务迁移和身份复用时的回复交付
+
+[Native 并发测试](../Fiberish.Kernel/src/exit/dispatch/service_races.rs)让 lane 0 的回调在提交请求后等待。另一线程提前回复，lane 1 先检查未收到通知，再解除空闲登记并尝试派发，确认此时无法执行该任务。lane 1 重新登记后，只有等原回调归还执行权才收到通知。迁移后的任务使用新执行票据领取一次结果，旧票据无法领取结果或提交请求。
+
+另一用例关闭同时有排队请求和在途请求的线程组，再复用 TGID、TID 和引擎。新任务挂起后，旧请求的迟到回复只能结算原票据。新请求的回复才会唤醒符合亲和性限制的 lane。可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib exit::dispatch::service_races::` 复现。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
