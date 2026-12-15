@@ -4,6 +4,7 @@
 
 #undef NDEBUG
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -187,6 +188,13 @@ static_assert(sizeof(ProbeLeaseRoute) == 16);
 static_assert(sizeof(BrowserLeasePlan) == 72, "BrowserLeasePlan wasm32 ABI");
 static_assert(offsetof(BrowserLeasePlan, slot) == 40);
 static_assert(offsetof(BrowserLeasePlan, next_work) == 56);
+static_assert(sizeof(BrowserKernel) == 216, "BrowserKernel wasm32 ABI");
+static_assert(sizeof(BrowserSmpSlice) == 264, "BrowserSmpSlice wasm32 ABI");
+static_assert(offsetof(BrowserSmpSlice, kernel) == 32);
+static_assert(offsetof(BrowserSmpSlice, continuation_limit) == 248);
+static_assert(offsetof(BrowserSmpSlice, executed_lane) == 252);
+static_assert(offsetof(BrowserSmpSlice, executed_work) == 256);
+static_assert(offsetof(BrowserSmpSlice, round_max_us) == 260);
 
 extern "C" {
 void* fk_browser_pool_create(uint32_t lanes, const void* hooks, uint32_t* threads, int32_t* status);
@@ -205,6 +213,66 @@ static unsigned ProbeThreadId() {
     return static_cast<unsigned>(reinterpret_cast<uintptr_t>(pthread_self()));
 }
 
+constexpr uint32_t ProbeBrowserAbiVersion = 2;
+static BrowserSmpPool* ProbeCreateBrowserPool(int lanes) {
+    return AArch64_CreateBrowserPoolChecked(lanes, ProbeBrowserAbiVersion,
+                                            static_cast<uint32_t>(sizeof(BrowserSmpSlice)),
+                                            static_cast<uint32_t>(sizeof(BrowserKernel)));
+}
+
+struct ProbeIndependentGate {
+    static constexpr uint32_t MaxLanes = 4;
+    std::atomic<uint32_t> execute[MaxLanes];
+    std::atomic<unsigned> thread[MaxLanes][2];
+    // Each lane reads only its own target slot. Rust writes executed_lane/work
+    // before launching the job and after consuming the previous completion.
+    std::atomic<BrowserSmpSlice*> slot_targets[MaxLanes];
+    std::atomic<uint32_t> held_entered;
+    std::atomic<uint32_t> held_returned;
+    std::atomic<uint32_t> target_second_entered;
+    std::atomic<uint32_t> release;
+    std::atomic<uint32_t> mismatch_returned;
+    std::atomic<uint32_t> timed_out;
+    std::atomic<uint32_t> violation;
+    std::atomic<uint32_t> second_saw_held_blocked;
+    std::atomic<uint32_t> held_after_second;
+    uint32_t lanes = 0;
+    uint32_t held_lane = 0;
+    uint32_t target_lane = 1;
+    int32_t mismatch_tid = 0;
+    bool mismatch_pinned_cpu = false;
+    bool sparse = false;
+
+    void reset(uint32_t lane_count, uint32_t held, uint32_t target) {
+        lanes = lane_count;
+        held_lane = held;
+        target_lane = target;
+        mismatch_tid = 0;
+        mismatch_pinned_cpu = false;
+        sparse = false;
+        for (uint32_t i = 0; i < MaxLanes; ++i) {
+            execute[i].store(0, std::memory_order_relaxed);
+            thread[i][0].store(0, std::memory_order_relaxed);
+            thread[i][1].store(0, std::memory_order_relaxed);
+            slot_targets[i].store(nullptr, std::memory_order_relaxed);
+        }
+        held_entered.store(0, std::memory_order_relaxed);
+        held_returned.store(0, std::memory_order_relaxed);
+        target_second_entered.store(0, std::memory_order_relaxed);
+        release.store(0, std::memory_order_relaxed);
+        mismatch_returned.store(0, std::memory_order_relaxed);
+        timed_out.store(0, std::memory_order_relaxed);
+        violation.store(0, std::memory_order_relaxed);
+        second_saw_held_blocked.store(0, std::memory_order_relaxed);
+        held_after_second.store(0, std::memory_order_relaxed);
+    }
+
+    void bind_targets(BrowserSmpSlice* targets, uint32_t lane_count) {
+        for (uint32_t i = 0; i < MaxLanes; ++i)
+            slot_targets[i].store(i < lane_count ? &targets[i] : nullptr, std::memory_order_release);
+    }
+};
+
 struct ProbePoolHookState {
     int bind[4]{};
     int pump[4]{};
@@ -218,6 +286,7 @@ struct ProbePoolHookState {
     unsigned bind_thread[4]{};
     unsigned execute_thread[4]{};
     unsigned close_thread[4]{};
+    ProbeIndependentGate* independent = nullptr;
 };
 
 struct ProbePoolHooks {
@@ -228,10 +297,9 @@ struct ProbePoolHooks {
     void (*retire)(void*, uint32_t);
     int (*pending)(void*, uint32_t);
     int (*execute_v2)(void*, uint32_t, size_t, BrowserStepResult*);
-    int (*followup)(void*, uint32_t, uint32_t, uint32_t, BrowserStepResult*);
     int (*stop_requested)(void*, uint32_t);
 };
-static_assert(sizeof(ProbePoolHooks) == 9 * sizeof(void*), "probe hook table layout");
+static_assert(sizeof(ProbePoolHooks) == 8 * sizeof(void*), "probe hook table layout");
 
 extern "C" int ProbePoolBindHook(void* context, uint32_t lane) {
     auto* state = static_cast<ProbePoolHookState*>(context);
@@ -267,17 +335,141 @@ extern "C" int ProbePoolPendingHook(void* context, uint32_t lane) {
         return 0;
     return state->pending[lane];
 }
+static size_t ProbeEncodedPrimaryPayload(uint32_t lane) {
+    // Production encodes primary kind 0, target index lane, and pinned CPU.
+    // All probe targets have enabled=0, so the coordinator pins lane to lane.
+    return (static_cast<size_t>(lane) << 2) | (static_cast<size_t>(lane) << 6);
+}
+
+static int ProbeIndependentExecute(ProbePoolHookState* state, uint32_t lane, size_t payload, BrowserStepResult* out) {
+    auto& gate = *state->independent;
+    if (lane >= ProbeIndependentGate::MaxLanes || lane >= gate.lanes) {
+        gate.violation.fetch_or(1u, std::memory_order_relaxed);
+        return 0;
+    }
+    if (payload != ProbeEncodedPrimaryPayload(lane))
+        gate.violation.fetch_or(32u, std::memory_order_relaxed);
+    const uint32_t count = gate.execute[lane].fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (count <= 2)
+        gate.thread[lane][count - 1].store(ProbeThreadId(), std::memory_order_release);
+    auto* target = gate.slot_targets[lane].load(std::memory_order_acquire);
+    if (!target) {
+        gate.violation.fetch_or(64u, std::memory_order_relaxed);
+    } else if (count == 1) {
+        if (target->executed_lane != 0 || target->executed_work != 0)
+            gate.violation.fetch_or(64u, std::memory_order_relaxed);
+    } else if (count == 2) {
+        if (target->executed_lane != lane + 1 || target->executed_work != 1)
+            gate.violation.fetch_or(128u, std::memory_order_relaxed);
+    }
+    bool ok = true;
+    int32_t mismatch_tid = 0;
+    uint32_t pinned = lane;
+    if (gate.sparse) {
+        if (lane != gate.target_lane) {
+            gate.violation.fetch_or(16u, std::memory_order_relaxed);
+            ok = false;
+        } else if (count > 2) {
+            gate.violation.fetch_or(8u, std::memory_order_relaxed);
+            ok = false;
+        }
+    } else if (lane == gate.held_lane) {
+        if (count != 1) {
+            gate.violation.fetch_or(2u, std::memory_order_relaxed);
+            ok = false;
+        } else {
+            gate.held_entered.store(1, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (;;) {
+                if (gate.release.load(std::memory_order_acquire) != 0)
+                    break;
+                if (gate.mismatch_returned.load(std::memory_order_acquire) != 0)
+                    break;
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    gate.timed_out.store(1, std::memory_order_release);
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            gate.held_returned.store(1, std::memory_order_release);
+            if (gate.target_second_entered.load(std::memory_order_acquire) != 0)
+                gate.held_after_second.store(1, std::memory_order_release);
+        }
+    } else if (lane == gate.target_lane) {
+        const bool mismatch = gate.mismatch_tid != 0 || gate.mismatch_pinned_cpu;
+        if (count == 1) {
+            if (!mismatch) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (gate.held_entered.load(std::memory_order_acquire) == 0) {
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        gate.timed_out.store(1, std::memory_order_release);
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+            if (mismatch) {
+                if (gate.mismatch_tid != 0)
+                    mismatch_tid = gate.mismatch_tid;
+                if (gate.mismatch_pinned_cpu)
+                    pinned = (lane + 1) % gate.lanes;
+                gate.mismatch_returned.store(1, std::memory_order_release);
+            }
+        } else if (count == 2) {
+            if (gate.held_entered.load(std::memory_order_acquire) == 0 ||
+                gate.held_returned.load(std::memory_order_acquire) != 0) {
+                gate.violation.fetch_or(4u, std::memory_order_relaxed);
+            } else {
+                gate.second_saw_held_blocked.store(1, std::memory_order_release);
+            }
+            gate.target_second_entered.store(1, std::memory_order_release);
+            gate.release.store(1, std::memory_order_release);
+        } else {
+            gate.violation.fetch_or(8u, std::memory_order_relaxed);
+            ok = false;
+        }
+    } else if (count != 1) {
+        gate.violation.fetch_or(16u, std::memory_order_relaxed);
+        ok = false;
+    }
+    const int32_t target_tid = target ? target->kernel.tid : 100 + static_cast<int32_t>(lane);
+    const int32_t result_tid = mismatch_tid != 0 ? mismatch_tid : target_tid;
+    if (!ok) {
+        if (out) {
+            out->accepted = 0u;
+            out->exit = 6u;
+            out->consumed_work = 0u;
+            out->interrupt_vector = -1;
+            out->tid = result_tid;
+            out->pinned_cpu = lane;
+        }
+        return 0;
+    }
+    if (out) {
+        out->accepted = 1u;
+        out->exit = 0u;
+        out->consumed_work = 1u;
+        out->stop_requested = 0u;
+        out->interrupt_vector = -1;
+        out->tid = result_tid;
+        out->pinned_cpu = pinned;
+    }
+    return 1;
+}
+
 extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t payload, BrowserStepResult* out) {
-    (void)payload;
     if (out)
         *out = {};
     auto* state = static_cast<ProbePoolHookState*>(context);
-    int ok = 0;
     if (state && lane < 4) {
         ++state->execute[lane];
         state->execute_thread[lane] = ProbeThreadId();
-        ok = state->fail_lane >= 0 && lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
     }
+    if (state && state->independent)
+        return ProbeIndependentExecute(state, lane, payload, out);
+    int ok = 0;
+    if (state && lane < 4)
+        ok = state->fail_lane >= 0 && lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
     if (out) {
         out->accepted = ok ? 1u : 0u;
         out->exit = ok ? 0u : 6u;
@@ -287,16 +479,6 @@ extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t paylo
         out->pinned_cpu = lane;
     }
     return ok;
-}
-extern "C" int ProbePoolFollowupHook(void* context, uint32_t lane, uint32_t slot, uint32_t pinned_cpu,
-                                     BrowserStepResult* out) {
-    (void)context;
-    (void)lane;
-    (void)slot;
-    (void)pinned_cpu;
-    if (out)
-        *out = {};
-    return 0;
 }
 extern "C" int ProbePoolStopRequestedHook(void* context, uint32_t lane) {
     (void)context;
@@ -312,7 +494,6 @@ ProbePoolHooks ProbePoolHooksFor(ProbePoolHookState* state) {
                           ProbePoolRetireHook,
                           ProbePoolPendingHook,
                           ProbePoolExecuteV2Hook,
-                          ProbePoolFollowupHook,
                           ProbePoolStopRequestedHook};
 }
 #endif
@@ -337,7 +518,7 @@ void TestLinkedWorkerBlocks() {
     constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
     auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
     assert(run);
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     BrowserSmpSlice slices[2]{{X86_CreateForRun(run)}, {X86_CreateForRun(run)}};
     assert(pool && stop);
@@ -402,7 +583,7 @@ void TestWorkerClock(const char (&options)[N], unsigned capacity) {
     auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
     assert(run);
     auto* engine = X86_CreateForRun(run);
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     assert(engine && pool && stop);
     AArch64_Reset(engine);
@@ -465,7 +646,7 @@ void TestWorkerLoop() {
     auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
     assert(run);
     auto* engine = X86_CreateForRun(run);
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     assert(engine && pool && stop);
     AArch64_Reset(engine);
@@ -531,7 +712,7 @@ void TestPairAliases() {
     constexpr char options[] = "JitMode=region\0JitHotThreshold=2\0";
     auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
     assert(run);
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     auto* reader = X86_CreateForRun(run);
     auto* writer = X86_CreateForRun(run);
@@ -616,7 +797,7 @@ void TestWorkerSyscalls() {
         0xd4000001, // svc #0
         0xd4000001, // svc #0
     };
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     assert(pool && stop);
     BrowserSmpSlice slices[2]{};
@@ -667,7 +848,7 @@ void TestWorkerWrites() {
     };
     alignas(4096) std::array<uint64_t, 1024> data{};
     auto* engine = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     assert(engine && pool && stop);
     AArch64_Reset(engine);
@@ -751,7 +932,7 @@ void TestWorkerFutex() {
     alignas(4096) std::array<uint32_t, 1024> code{0xd4000001}; // svc #0
     alignas(4096) std::array<uint32_t, 1024> data{0, 7};
     auto* table = fk_futex_new();
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     assert(table && pool && stop);
     BrowserSmpSlice slices[2]{};
@@ -838,7 +1019,7 @@ void TestWorkerExits() {
     };
     alignas(4096) std::array<uint64_t, 512> data{10, 20};
     auto* engine = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     auto* stop = AArch64_CreateRoundStop();
     assert(engine && pool && stop);
     AArch64_Reset(engine);
@@ -880,11 +1061,25 @@ void TestWorkerExits() {
 void TestBrowserPoolRustAbi() {
     int32_t status = -1;
     uint32_t threads[4]{};
+    // Raw lifecycle rows supply real target descriptors: distinct dummy states,
+    // disabled kernels, tids matching ProbePoolExecuteV2Hook, and no followup.
+    auto init_targets = [](BrowserSmpSlice* targets, uint32_t lanes) {
+        for (uint32_t i = 0; i < 4; ++i)
+            targets[i] = {};
+        for (uint32_t i = 0; i < lanes; ++i) {
+            targets[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x6000} * (i + 1));
+            targets[i].kernel.tid = 100 + static_cast<int32_t>(i);
+            targets[i].continuation_limit = 0;
+            targets[i].round_max_us = 0;
+        }
+    };
     assert(fk_browser_pool_create(0, nullptr, threads, &status) == nullptr && status == 0);
     assert(fk_browser_pool_create(1, nullptr, threads, &status) == nullptr && status == 0);
     assert(fk_browser_pool_create(5, nullptr, threads, &status) == nullptr && status == 0);
     assert(fk_browser_pool_create(2, nullptr, threads, &status) == nullptr && status == 0);
-    assert(fk_browser_pool_run(nullptr, 3, 2, 0, nullptr, 1) == 0);
+    BrowserSmpSlice null_targets[4]{};
+    init_targets(null_targets, 2);
+    assert(fk_browser_pool_run(nullptr, 3, 2, reinterpret_cast<size_t>(null_targets), nullptr, 1) == 0);
     assert(fk_browser_pool_destroy(nullptr) == 0);
     assert(fk_browser_pool_failed_lane(nullptr) == -1);
     assert(fk_browser_pool_lanes(nullptr) == 0);
@@ -905,21 +1100,31 @@ void TestBrowserPoolRustAbi() {
         assert(state.bind_thread[0] == threads[0] && state.bind_thread[1] == threads[1]);
         assert(ProbeLivePthreadCountJs() == 2);
         assert(fk_browser_pool_lanes(pool) == 2);
-        // Invalid round arguments are rejected before touching the lanes.
-        assert(fk_browser_pool_run(pool, 0, 0, 0, nullptr, 1) == 0);
-        assert(fk_browser_pool_run(pool, 0x4, 2, 0, nullptr, 1) == 0);
-        assert(fk_browser_pool_run(pool, 3, 3, 0, nullptr, 1) == 0);
-        // All-hole rounds leave both lanes idle; full rounds own one thread each.
-        assert(fk_browser_pool_run(pool, 0, 2, 0, nullptr, 1) == 1);
+        BrowserSmpSlice targets[4]{};
+        init_targets(targets, 2);
+        // Zero payload is rejected on otherwise valid target input with no dispatch.
+        assert(fk_browser_pool_run(pool, 3, 2, 0, nullptr, 1) == 0);
         assert(state.execute[0] == 0 && state.execute[1] == 0);
-        assert(fk_browser_pool_run(pool, 3, 2, 0, nullptr, 1) == 1);
+        assert(targets[0].executed_lane == 0 && targets[1].executed_lane == 0);
+        // Invalid count/mask rejections still receive valid slice arrays.
+        assert(fk_browser_pool_run(pool, 0, 0, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(fk_browser_pool_run(pool, 0x4, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(fk_browser_pool_run(pool, 3, 3, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
+        assert(state.execute[0] == 0 && state.execute[1] == 0);
+        // All-hole rounds leave both lanes idle; full rounds own one thread each.
+        assert(fk_browser_pool_run(pool, 0, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 1);
+        assert(state.execute[0] == 0 && state.execute[1] == 0);
+        assert(fk_browser_pool_run(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 1);
         assert(state.execute[0] == 1 && state.execute[1] == 1);
         assert(state.execute_thread[0] == threads[0] && state.execute_thread[1] == threads[1]);
+        assert(targets[0].executed_lane == 1 && targets[0].executed_work == 1);
+        assert(targets[1].executed_lane == 2 && targets[1].executed_work == 1);
         // Inject a real lane failure on either lane and verify visibility and
         // cleanup, including lane zero's channel and owning thread.
         const int fail_lane = iteration % 2;
+        init_targets(targets, 2);
         state.fail_lane = fail_lane;
-        assert(fk_browser_pool_run(pool, 3, 2, 0, nullptr, 1) == 0);
+        assert(fk_browser_pool_run(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, 1) == 0);
         assert(fk_browser_pool_failed_lane(pool) == fail_lane);
         assert(fk_browser_pool_destroy(pool) == 1);
         assert(state.retire[0] == 1 && state.retire[1] == 1);
@@ -969,7 +1174,9 @@ void TestBrowserPoolRustAbi() {
         assert(partial.retire[0] == 1 && partial.retire[1] == 1);
         assert(partial.retire[2] == 0 && partial.retire[3] == 0);
         assert(ProbeLivePthreadCountJs() == 2);
-        assert(fk_browser_pool_run(existing, 3, 2, 0, nullptr, 1) == 1);
+        BrowserSmpSlice existing_targets[4]{};
+        init_targets(existing_targets, 2);
+        assert(fk_browser_pool_run(existing, 3, 2, reinterpret_cast<size_t>(existing_targets), nullptr, 1) == 1);
         assert(existing_state.execute[0] == 1 && existing_state.execute[1] == 1);
         assert(fk_browser_pool_destroy(existing) == 1);
         assert(ProbeLivePthreadCountJs() == 0);
@@ -996,9 +1203,12 @@ void TestBrowserPoolRustAbi() {
         status = -1;
         assert(fk_browser_pool_create(2, &hooks, extra, &status) == nullptr && status == 0);
         assert(ProbeLivePthreadCountJs() == 4);
-        assert(fk_browser_pool_run(full, 0xf, 4, 0, nullptr, 1) == 1);
+        BrowserSmpSlice full_targets[4]{};
+        init_targets(full_targets, 4);
+        assert(fk_browser_pool_run(full, 0xf, 4, reinterpret_cast<size_t>(full_targets), nullptr, 1) == 1);
         for (uint32_t lane = 0; lane < 4; ++lane) {
             assert(state.execute[lane] == 1 && state.execute_thread[lane] == full_threads[lane]);
+            assert(full_targets[lane].executed_lane == lane + 1 && full_targets[lane].executed_work == 1);
         }
         assert(fk_browser_pool_destroy(full) == 1);
         assert(state.close[0] == 1 && state.close[1] == 1 && state.close[2] == 1 && state.close[3] == 1);
@@ -1017,9 +1227,9 @@ void TestBrowserPoolRustAbi() {
 void TestBrowserPoolProductionLifecycle() {
     assert(FiberCpu_SliceEntryV1(FIBER_CPU_SLICE_ABI_VERSION, static_cast<uint32_t>(sizeof(FiberCpuSliceRequestV1)),
                                  static_cast<uint32_t>(sizeof(FiberCpuSliceResultV1))) == &FiberCpu_RunSliceV1);
-    assert(AArch64_CreateBrowserPool(0) == nullptr);
-    assert(AArch64_CreateBrowserPool(1) == nullptr);
-    assert(AArch64_CreateBrowserPool(5) == nullptr);
+    assert(ProbeCreateBrowserPool(0) == nullptr);
+    assert(ProbeCreateBrowserPool(1) == nullptr);
+    assert(ProbeCreateBrowserPool(5) == nullptr);
     alignas(4096) std::array<uint32_t, 1024> code{0x91000400, 0x17ffffff}; // add x0, x0, #1; b
     char error[256]{};
     constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
@@ -1028,7 +1238,7 @@ void TestBrowserPoolProductionLifecycle() {
     assert(run && stop);
     for (int iteration = 0; iteration < 3; ++iteration) {
         const int lane_count = 2 + (iteration % 3);
-        auto* pool = AArch64_CreateBrowserPool(lane_count);
+        auto* pool = ProbeCreateBrowserPool(lane_count);
         assert(pool);
         assert(ProbeLivePthreadCountJs() == lane_count);
         auto* first = X86_CreateForRun(run);
@@ -1061,7 +1271,7 @@ void TestBrowserPoolProductionLifecycle() {
             // The full pool owns all four prewarmed workers, including lane
             // zero; a second create must fail its pthread spawn, roll back,
             // and leave this pool operational.
-            assert(AArch64_CreateBrowserPool(2) == nullptr);
+            assert(ProbeCreateBrowserPool(2) == nullptr);
             assert(ProbeLivePthreadCountJs() == 4);
             for (auto* engine : {first, second}) {
                 AArch64_RegWrite(engine, 0, 0);
@@ -1101,7 +1311,7 @@ void TestBrowserLeases() {
     auto* primary1 = make_engine(Code, loop.data());
     assert(AArch64_MemMapHostPage(primary1, ServiceCode, service.data(), 5));
     auto* candidate0 = make_engine(Code, loop.data());
-    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* pool = ProbeCreateBrowserPool(2);
     assert(pool);
     void* leases = fk_leases_new();
     assert(leases);
@@ -1217,6 +1427,256 @@ void TestBrowserLeases() {
     X86_DestroyRun(run);
     std::printf("[b23e] browser ready lease switch ok\n");
 }
+
+void TestBrowserIndependentLaneJobs() {
+    // No lease plan is supplied and the obsolete followup hook is gone: the target
+    // lane's second execute_v2 can only be the coordinator's fresh tracked job after
+    // the first completion is consumed.
+    const int live_before = ProbeLivePthreadCountJs();
+    assert(live_before == 0);
+    assert(AArch64_CreateBrowserPoolChecked(2, ProbeBrowserAbiVersion, 248,
+                                            static_cast<uint32_t>(sizeof(BrowserKernel))) == nullptr);
+    assert(ProbeLivePthreadCountJs() == live_before);
+    assert(AArch64_CreateBrowserPoolChecked(2, ProbeBrowserAbiVersion - 1,
+                                            static_cast<uint32_t>(sizeof(BrowserSmpSlice)),
+                                            static_cast<uint32_t>(sizeof(BrowserKernel))) == nullptr);
+    assert(ProbeLivePthreadCountJs() == live_before);
+    assert(AArch64_CreateBrowserPoolChecked(2, ProbeBrowserAbiVersion, static_cast<uint32_t>(sizeof(BrowserSmpSlice)),
+                                            static_cast<uint32_t>(sizeof(BrowserKernel) - 8)) == nullptr);
+    assert(ProbeLivePthreadCountJs() == live_before);
+    ProbeIndependentGate gate{};
+    uint64_t next_generation = 1;
+    auto take_generation = [&]() -> uint64_t {
+        const uint64_t generation = next_generation++;
+        assert(generation != 0);
+        return generation;
+    };
+    auto setup_targets = [](BrowserSmpSlice* targets, uint32_t lanes, uint32_t target) {
+        for (uint32_t i = 0; i < 4; ++i)
+            targets[i] = {};
+        for (uint32_t i = 0; i < lanes; ++i) {
+            targets[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x1000} * (i + 1));
+            targets[i].kernel.tid = 100 + static_cast<int32_t>(i);
+            targets[i].continuation_limit = i == target ? 1u : 0u;
+            targets[i].round_max_us = 0;
+        }
+    };
+    uint32_t pairs = 0;
+    for (uint32_t lanes = 2; lanes <= 4; ++lanes) {
+        ProbePoolHookState state{};
+        state.owner_thread = ProbeThreadId();
+        state.independent = &gate;
+        auto hooks = ProbePoolHooksFor(&state);
+        uint32_t threads[4]{};
+        int32_t status = -1;
+        void* pool = fk_browser_pool_create(lanes, &hooks, threads, &status);
+        assert(pool && status == 1);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(lanes));
+        const uint32_t active_mask = (1u << lanes) - 1u;
+        for (uint32_t held = 0; held < lanes; ++held) {
+            for (uint32_t target = 0; target < lanes; ++target) {
+                if (target == held)
+                    continue;
+                gate.reset(lanes, held, target);
+                BrowserSmpSlice targets[4]{};
+                setup_targets(targets, lanes, target);
+                gate.bind_targets(targets, lanes);
+                int before_execute[4]{};
+                for (uint32_t i = 0; i < lanes; ++i)
+                    before_execute[i] = state.execute[i];
+                const int ok = fk_browser_pool_run(pool, active_mask, lanes, reinterpret_cast<size_t>(targets), nullptr,
+                                                   take_generation());
+                const uint32_t timeout = gate.timed_out.load(std::memory_order_acquire);
+                const uint32_t violation = gate.violation.load(std::memory_order_acquire);
+                const uint32_t held_entered = gate.held_entered.load(std::memory_order_acquire);
+                const uint32_t held_returned = gate.held_returned.load(std::memory_order_acquire);
+                const uint32_t target_second = gate.target_second_entered.load(std::memory_order_acquire);
+                const uint32_t saw_blocked = gate.second_saw_held_blocked.load(std::memory_order_acquire);
+                const uint32_t after_second = gate.held_after_second.load(std::memory_order_acquire);
+                if (ok != 1 || timeout != 0 || violation != 0 || held_entered != 1 || held_returned != 1 ||
+                    target_second != 1 || saw_blocked != 1 || after_second != 1) {
+                    std::printf("[b28] pair-failure lanes=%u held=%u target=%u ok=%d timeout=%u violation=0x%x "
+                                "held_entered=%u held_returned=%u second=%u saw_blocked=%u "
+                                "after_second=%u execute=%u,%u,%u,%u\n",
+                                lanes, held, target, ok, timeout, violation, held_entered, held_returned, target_second,
+                                saw_blocked, after_second, gate.execute[0].load(std::memory_order_acquire),
+                                gate.execute[1].load(std::memory_order_acquire),
+                                gate.execute[2].load(std::memory_order_acquire),
+                                gate.execute[3].load(std::memory_order_acquire));
+                }
+                assert(ok == 1);
+                assert(timeout == 0);
+                assert(violation == 0);
+                assert(held_entered == 1);
+                assert(held_returned == 1);
+                assert(target_second == 1);
+                assert(saw_blocked == 1);
+                assert(after_second == 1);
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const uint32_t expected = i == target ? 2u : 1u;
+                    assert(gate.execute[i].load(std::memory_order_acquire) == expected);
+                    assert(state.execute[i] == before_execute[i] + static_cast<int>(expected));
+                    assert(state.execute_thread[i] == threads[i]);
+                    assert(gate.thread[i][0].load(std::memory_order_acquire) == threads[i]);
+                    if (i == target)
+                        assert(gate.thread[i][1].load(std::memory_order_acquire) == threads[i]);
+                    assert(targets[i].executed_lane == i + 1);
+                    assert(targets[i].executed_work == expected);
+                }
+                ++pairs;
+            }
+        }
+        uint32_t final_execute[4]{};
+        for (uint32_t i = 0; i < lanes; ++i)
+            final_execute[i] = gate.execute[i].load(std::memory_order_acquire);
+        assert(fk_browser_pool_destroy(pool) == 1);
+        for (uint32_t i = 0; i < lanes; ++i) {
+            assert(gate.execute[i].load(std::memory_order_acquire) == final_execute[i]);
+            assert(state.close[i] == 1 && state.retire[i] == 1);
+            assert(state.close_thread[i] == threads[i]);
+        }
+        assert(ProbeLivePthreadCountJs() == 0);
+    }
+    assert(pairs == 20);
+    std::printf("[b28] browser held-lane pairs=20 ok\n");
+    {
+        constexpr uint32_t hosted_lanes = 3;
+        constexpr uint32_t active_lane = 1;
+        ProbePoolHookState state{};
+        state.owner_thread = ProbeThreadId();
+        state.independent = &gate;
+        auto hooks = ProbePoolHooksFor(&state);
+        uint32_t threads[4]{};
+        int32_t status = -1;
+        void* pool = fk_browser_pool_create(hosted_lanes, &hooks, threads, &status);
+        assert(pool && status == 1);
+        assert(ProbeLivePthreadCountJs() == static_cast<int>(hosted_lanes));
+        gate.reset(hosted_lanes, 0xffffffffu, active_lane);
+        gate.sparse = true;
+        BrowserSmpSlice targets[4]{};
+        for (uint32_t i = 0; i < hosted_lanes; ++i) {
+            if (i == active_lane) {
+                targets[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x4000} * (i + 1));
+                targets[i].kernel.tid = 400 + static_cast<int32_t>(i);
+                targets[i].continuation_limit = 1;
+                targets[i].round_max_us = 0;
+            } else {
+                targets[i].state = reinterpret_cast<EmuState*>(uintptr_t{0x5000} * (i + 1));
+                targets[i].kernel.tid = 500 + static_cast<int32_t>(i);
+                targets[i].kernel.cpu = 17 + i;
+                targets[i].continuation_limit = 7;
+                targets[i].executed_lane = 55 + i;
+                targets[i].executed_work = 66 + i;
+                targets[i].round_max_us = 123 + i;
+                targets[i].service = 9;
+            }
+        }
+        gate.bind_targets(targets, hosted_lanes);
+        const int ok = fk_browser_pool_run(pool, 1u << active_lane, hosted_lanes, reinterpret_cast<size_t>(targets),
+                                           nullptr, take_generation());
+        const uint32_t timeout = gate.timed_out.load(std::memory_order_acquire);
+        const uint32_t violation = gate.violation.load(std::memory_order_acquire);
+        const uint32_t active_execute = gate.execute[active_lane].load(std::memory_order_acquire);
+        const uint32_t active_lane_out = targets[active_lane].executed_lane;
+        const uint32_t active_work = targets[active_lane].executed_work;
+        if (ok != 1 || timeout != 0 || violation != 0 || active_execute != 2 || active_lane_out != active_lane + 1 ||
+            active_work != 2) {
+            std::printf("[b28] sparse-failure hosted=%u active=%u ok=%d timeout=%u violation=0x%x "
+                        "active_execute=%u lane_out=%u work=%u\n",
+                        hosted_lanes, active_lane, ok, timeout, violation, active_execute, active_lane_out,
+                        active_work);
+        }
+        assert(ok == 1);
+        assert(timeout == 0);
+        assert(violation == 0);
+        assert(gate.held_entered.load(std::memory_order_acquire) == 0);
+        assert(gate.held_returned.load(std::memory_order_acquire) == 0);
+        assert(gate.target_second_entered.load(std::memory_order_acquire) == 0);
+        assert(gate.second_saw_held_blocked.load(std::memory_order_acquire) == 0);
+        assert(gate.held_after_second.load(std::memory_order_acquire) == 0);
+        assert(gate.execute[active_lane].load(std::memory_order_acquire) == 2);
+        assert(state.execute[active_lane] == 2);
+        assert(state.execute_thread[active_lane] == threads[active_lane]);
+        assert(gate.thread[active_lane][0].load(std::memory_order_acquire) == threads[active_lane]);
+        assert(gate.thread[active_lane][1].load(std::memory_order_acquire) == threads[active_lane]);
+        assert(targets[active_lane].executed_lane == active_lane + 1);
+        assert(targets[active_lane].executed_work == 2);
+        assert(targets[active_lane].continuation_limit == 1);
+        assert(targets[active_lane].round_max_us == 0);
+        for (uint32_t i = 0; i < hosted_lanes; ++i) {
+            if (i == active_lane)
+                continue;
+            assert(gate.execute[i].load(std::memory_order_acquire) == 0);
+            assert(state.execute[i] == 0);
+            assert(state.execute_thread[i] == 0);
+            assert(gate.thread[i][0].load(std::memory_order_acquire) == 0);
+            assert(gate.thread[i][1].load(std::memory_order_acquire) == 0);
+            assert(targets[i].state == reinterpret_cast<EmuState*>(uintptr_t{0x5000} * (i + 1)));
+            assert(targets[i].kernel.tid == 500 + static_cast<int32_t>(i));
+            assert(targets[i].kernel.cpu == 17 + i);
+            assert(targets[i].continuation_limit == 7);
+            assert(targets[i].executed_lane == 55 + i);
+            assert(targets[i].executed_work == 66 + i);
+            assert(targets[i].round_max_us == 123 + i);
+            assert(targets[i].service == 9);
+        }
+        assert(fk_browser_pool_destroy(pool) == 1);
+        for (uint32_t i = 0; i < hosted_lanes; ++i) {
+            assert(state.bind[i] == 1 && state.bind_thread[i] == threads[i]);
+            assert(state.close[i] == 1 && state.retire[i] == 1);
+            assert(state.close_thread[i] == threads[i]);
+        }
+        assert(ProbeLivePthreadCountJs() == 0);
+    }
+    auto run_mismatch = [&](bool wrong_pinned) {
+        ProbePoolHookState state{};
+        state.owner_thread = ProbeThreadId();
+        state.independent = &gate;
+        auto hooks = ProbePoolHooksFor(&state);
+        uint32_t threads[4]{};
+        int32_t status = -1;
+        void* pool = fk_browser_pool_create(2, &hooks, threads, &status);
+        assert(pool && status == 1);
+        assert(ProbeLivePthreadCountJs() == 2);
+        gate.reset(2, 1, 0);
+        if (wrong_pinned)
+            gate.mismatch_pinned_cpu = true;
+        else
+            gate.mismatch_tid = 999;
+        BrowserSmpSlice targets[4]{};
+        setup_targets(targets, 2, 0);
+        gate.bind_targets(targets, 2);
+        const int ok = fk_browser_pool_run(pool, 3, 2, reinterpret_cast<size_t>(targets), nullptr, take_generation());
+        const uint32_t timeout = gate.timed_out.load(std::memory_order_acquire);
+        const uint32_t violation = gate.violation.load(std::memory_order_acquire);
+        const uint32_t mismatch_returned = gate.mismatch_returned.load(std::memory_order_acquire);
+        if (ok != 0 || timeout != 0 || violation != 0 || mismatch_returned != 1) {
+            std::printf("[b28] mismatch-failure wrong_pinned=%d ok=%d timeout=%u violation=0x%x "
+                        "mismatch_returned=%u execute=%u,%u\n",
+                        wrong_pinned ? 1 : 0, ok, timeout, violation, mismatch_returned,
+                        gate.execute[0].load(std::memory_order_acquire),
+                        gate.execute[1].load(std::memory_order_acquire));
+        }
+        assert(ok == 0);
+        assert(timeout == 0);
+        assert(violation == 0);
+        assert(mismatch_returned == 1);
+        assert(gate.execute[0].load(std::memory_order_acquire) == 1);
+        assert(gate.execute[1].load(std::memory_order_acquire) <= 1);
+        const uint32_t held_execute = gate.execute[1].load(std::memory_order_acquire);
+        assert(fk_browser_pool_destroy(pool) == 1);
+        assert(gate.execute[0].load(std::memory_order_acquire) == 1);
+        assert(gate.execute[1].load(std::memory_order_acquire) == held_execute);
+        assert(state.close[0] == 1 && state.close[1] == 1);
+        assert(state.retire[0] == 1 && state.retire[1] == 1);
+        assert(ProbeLivePthreadCountJs() == 0);
+    };
+    run_mismatch(false);
+    run_mismatch(true);
+    std::printf("[b28] browser independent lane jobs ok lanes=2,3,4 pairs=20 lane0=1\n");
+    std::printf("[b28] browser sparse mask ok hosted=3 active=1\n");
+    std::printf("[b28] browser independent mismatch ok tid=1 pinned=1 no_redispatch=1\n");
+}
 #endif
 
 void Measure(bool memory) {
@@ -1251,7 +1711,7 @@ void Measure(bool memory) {
 #ifdef __EMSCRIPTEN__
     BrowserSmpSlice slices[Lanes]{};
     unsigned installs[Lanes]{};
-    auto* pool = AArch64_CreateBrowserPool(Lanes);
+    auto* pool = ProbeCreateBrowserPool(Lanes);
     assert(pool);
     for (int i = 0; i < Lanes; ++i)
         slices[i].state = engines[i];
@@ -1415,6 +1875,7 @@ int main() {
     TestBrowserPoolRustAbi();
     TestBrowserPoolProductionLifecycle();
     TestBrowserLeases();
+    TestBrowserIndependentLaneJobs();
     const int rust_probe = fiber_smp_probe_run();
     std::printf("Rust thread probe returned %d\n", rust_probe);
     assert(rust_probe == 0);

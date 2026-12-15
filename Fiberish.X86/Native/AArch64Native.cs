@@ -33,6 +33,9 @@ internal static unsafe partial class AArch64Native
 
 #if FIBER_AARCH64_SMP
 #if PODISH_BROWSER_SYNC
+    internal const uint BrowserAbiVersion = 2;
+    internal const uint BrowserBudgetContinuationLimit = 4;
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct BrowserSlice
     {
@@ -44,6 +47,12 @@ internal static unsafe partial class AArch64Native
         public uint JitEvictions;
         public uint JitLocalReuses;
         internal BrowserKernel Kernel;
+        // B28 fresh tracked job policy and outputs. Keep in sync with
+        // BrowserSmpSlice in libfibercpu/src/bindings.h (264 bytes on wasm32).
+        internal uint ContinuationLimit;
+        internal uint ExecutedLane;
+        internal uint ExecutedWork;
+        internal uint RoundMaxUs;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = AbiSize)]
@@ -153,7 +162,7 @@ internal static unsafe partial class AArch64Native
         var plan = default(BrowserLeasePlan);
         var start = (byte*)&plan;
         if (System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserLeasePlan>() != BrowserLeasePlan.AbiSize ||
-            System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserSlice>() != 32 + BrowserKernel.AbiSize ||
+            System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserSlice>() != 32 + BrowserKernel.AbiSize + 16 ||
             System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserKernel>() != BrowserKernel.AbiSize ||
             sizeof(nint) != 4 ||
             (byte*)&plan.Candidates - start != 0 ||
@@ -168,10 +177,23 @@ internal static unsafe partial class AArch64Native
             (byte*)&plan.NextWork0 - start != 56 ||
             (byte*)&plan.NextWork3 - start != 68)
             throw new InvalidOperationException("Unexpected Browser lease plan ABI layout.");
+        var slice = default(BrowserSlice);
+        var sliceStart = (byte*)&slice;
+        if ((byte*)&slice.Kernel - sliceStart != 32 ||
+            (byte*)&slice.ContinuationLimit - sliceStart != 248 ||
+            (byte*)&slice.ExecutedLane - sliceStart != 252 ||
+            (byte*)&slice.ExecutedWork - sliceStart != 256 ||
+            (byte*)&slice.RoundMaxUs - sliceStart != 260)
+            throw new InvalidOperationException("Unexpected Browser slice ABI layout.");
     }
 
-    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CreateBrowserPool")]
-    internal static partial nint CreateBrowserPool(int lanes);
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CreateBrowserPoolChecked")]
+    private static partial nint CreateBrowserPoolChecked(int lanes, uint version, uint sliceBytes, uint kernelBytes);
+
+    internal static nint CreateBrowserPool(int lanes) =>
+        CreateBrowserPoolChecked(lanes, BrowserAbiVersion,
+            (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserSlice>(),
+            (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<BrowserKernel>());
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_DestroyBrowserPool")]
     internal static partial void DestroyBrowserPool(nint pool);

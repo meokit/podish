@@ -33,7 +33,7 @@ public partial class KernelScheduler
 
         public GuestSlice[] Slices { get; }
         public (FiberTask Task, bool Stepping)[] Staged { get; }
-        public bool FitsHostCpuCount => false; // Do not extend a browser slice past its dispatch budget.
+        public bool FitsHostCpuCount => false; // Bounded pure-BUDGET continuation runs as fresh Rust tracked jobs.
 
         public GuestVirtualCpus(KernelScheduler scheduler, int count)
         {
@@ -59,7 +59,12 @@ public partial class KernelScheduler
                 // Ptrace must observe each instruction through the normal owner step.
                 work[i] = task == null || slice.Stepping || task.Ptrace != null
                     ? new() { Service = 2 }
-                    : new() { State = task.CPU.State, Kernel = task.CPU.PrepareBrowserKernel(task) };
+                    : new()
+                    {
+                        State = task.CPU.State,
+                        Kernel = task.CPU.PrepareBrowserKernel(task),
+                        ContinuationLimit = AArch64Native.BrowserBudgetContinuationLimit
+                    };
             }
             var candidates = stackalloc AArch64Native.BrowserSlice[AArch64Native.BrowserLeasePlan.MaxLanes];
             var leasePlan = default(AArch64Native.BrowserLeasePlan);
@@ -109,7 +114,7 @@ public partial class KernelScheduler
                     finally
                     {
                         if (planActive)
-                            _browserLeases.End(_scheduler, Slices, count, candidates, &leasePlan, roundSucceeded);
+                            _browserLeases.End(_scheduler, Slices, count, work, candidates, &leasePlan, roundSucceeded);
                     }
                 }
                 if (profile != null)

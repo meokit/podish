@@ -27,6 +27,52 @@ pub struct Leases {
     state: Mutex<State>,
 }
 
+impl Leases {
+    /// Claim one route for `cpu` whose slot is accepted by `accept`.
+    /// Rejected routes stay unclaimed and are skipped for this call; the
+    /// highest ranked remaining accepted route wins. Used by the Browser
+    /// coordinator to skip aliases/stale candidates without consuming a lease.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn claim_filtered(
+        &self,
+        generation: u64,
+        cpu: u32,
+        mut accept: impl FnMut(i32) -> bool,
+    ) -> Option<i32> {
+        if cpu >= 64 || generation == 0 {
+            return None;
+        }
+        let mask = 1u64 << cpu;
+        let mut state = self.state.lock().unwrap();
+        if !state.open || state.generation != generation || state.active & mask == 0 {
+            return None;
+        }
+        let mut rejected = [0u64; MAX_ROUTES.div_ceil(64)];
+        loop {
+            let mut best: Option<usize> = None;
+            for (index, entry) in state.entries.iter().enumerate() {
+                if entry.claimed || entry.route.allowed & mask == 0 {
+                    continue;
+                }
+                if rejected[index / 64] & (1u64 << (index % 64)) != 0 {
+                    continue;
+                }
+                if best.is_none_or(|best| entry.route.rank > state.entries[best].route.rank) {
+                    best = Some(index);
+                }
+            }
+            let index = best?;
+            let slot = state.entries[index].route.slot;
+            if accept(slot) {
+                state.entries[index].claimed = true;
+                state.claimed += 1;
+                return Some(slot);
+            }
+            rejected[index / 64] |= 1u64 << (index % 64);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fk_leases_new() -> *mut Leases {
     Box::into_raw(Box::new(Leases {
@@ -204,6 +250,31 @@ mod tests {
         );
         assert_eq!(*slots.lock().unwrap(), [1, 2, 3]);
         assert_eq!(fk_leases_end(&leases, generation), 3);
+    }
+
+    #[test]
+    fn filtered_claim_skips_without_consuming_and_respects_rank() {
+        let leases = new();
+        let routes = [
+            Route {
+                allowed: 1,
+                slot: 0,
+                rank: 10,
+            },
+            Route {
+                allowed: 1,
+                slot: 1,
+                rank: 4,
+            },
+        ];
+        let generation = unsafe { fk_leases_begin(&leases, routes.as_ptr(), 2, 1) };
+        assert!(generation != 0);
+        let first = leases.claim_filtered(generation, 0, |slot| slot != 0);
+        assert_eq!(first, Some(1));
+        let second = leases.claim_filtered(generation, 0, |_| true);
+        assert_eq!(second, Some(0));
+        assert_eq!(leases.claim_filtered(generation, 0, |_| true), None);
+        assert_eq!(fk_leases_end(&leases, generation), 2);
     }
 
     #[test]

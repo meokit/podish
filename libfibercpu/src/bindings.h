@@ -166,13 +166,30 @@ typedef struct BrowserSmpSlice {
     uint32_t jit_evictions;
     uint32_t jit_local_reuses;
     BrowserKernel kernel;
+    // B28 fresh tracked job policy and outputs. Keep in sync with
+    // Fiberish.Cpu.Native.AArch64Native.BrowserSlice.
+    uint32_t continuation_limit;  // input: max fresh pure-BUDGET slices (clamped to 4)
+    uint32_t executed_lane;       // output: physical lane + 1, 0 when not executed
+    uint32_t executed_work;       // output: cumulative consumed work for this target
+    uint32_t round_max_us;        // C++ round sets 2x wall-horizon source; 0 disables
 } BrowserSmpSlice;
 #ifdef __cplusplus
+static_assert(sizeof(BrowserKernel) == 216);
 static_assert(offsetof(BrowserSmpSlice, kernel) == 32);
+#if defined(__wasm32__)
+static_assert(sizeof(BrowserSmpSlice) == 264);
+static_assert(offsetof(BrowserSmpSlice, continuation_limit) == 248);
+static_assert(offsetof(BrowserSmpSlice, executed_lane) == 252);
+static_assert(offsetof(BrowserSmpSlice, executed_work) == 256);
+static_assert(offsetof(BrowserSmpSlice, round_max_us) == 260);
+#endif
 #endif
 typedef struct BrowserSmpPool BrowserSmpPool;
 typedef struct BrowserLeasePlan BrowserLeasePlan;
-BrowserSmpPool* AArch64_CreateBrowserPool(int lanes);
+// Callers pass their runtime ABI version and sizeof(BrowserSmpSlice) /
+// sizeof(BrowserKernel). A mismatch rejects before any lane starts.
+BrowserSmpPool* AArch64_CreateBrowserPoolChecked(int lanes, uint32_t version, uint32_t slice_bytes,
+                                                 uint32_t kernel_bytes);
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool);
 int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget, uint32_t max_us,
                             AArch64_RoundStop* stop, BrowserLeasePlan* plan);

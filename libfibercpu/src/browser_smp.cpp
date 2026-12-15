@@ -112,7 +112,9 @@ bool BrowserLane::Execute(BrowserSmpSlice* target, uint64_t task, uint64_t dispa
     FiberCpuSliceResultV1 result{};
     const bool request_valid = task != 0 && dispatch_generation != 0 && address_space != 0;
     const int ok = request_valid ? FiberCpu_RunSliceV1(&request, &result) : 0;
-    target->elapsed_us = static_cast<uint32_t>((emscripten_get_now() - start) * 1000);
+    const auto elapsed = static_cast<uint32_t>((emscripten_get_now() - start) * 1000);
+    constexpr uint32_t kMaxElapsed = ~uint32_t{0};
+    target->elapsed_us = elapsed > kMaxElapsed - target->elapsed_us ? kMaxElapsed : target->elapsed_us + elapsed;
     const bool accepted = ok == 1 && result.size == sizeof(FiberCpuSliceResultV1) &&
                           result.version == FIBER_CPU_SLICE_ABI_VERSION && result.exit <= FIBER_CPU_SLICE_EXIT_STOP &&
                           result.task == request.task && result.dispatch_generation == request.dispatch_generation &&
@@ -339,9 +341,9 @@ struct BrowserPoolHooks {
     void (*retire)(void* context, uint32_t lane);
     int (*pending)(void* context, uint32_t lane);
     int (*execute_v2)(void* context, uint32_t lane, size_t payload, BrowserStepResult* out);
-    int (*followup)(void* context, uint32_t lane, uint32_t slot, uint32_t pinned_cpu, BrowserStepResult* out);
     int (*stop_requested)(void* context, uint32_t lane);
 };
+static_assert(sizeof(BrowserPoolHooks) == 8 * sizeof(void*));
 
 extern "C" BrowserPoolHandle* fk_browser_pool_create(uint32_t lanes, const BrowserPoolHooks* hooks, uint32_t* threads,
                                                      int32_t* status);
@@ -359,6 +361,7 @@ struct BrowserSmpPool {
     unsigned pending[MaxLanes]{};
     int lane_count = 0;
     BrowserPoolHandle* rust = nullptr;
+    BrowserSmpSlice* round_slices = nullptr;
     std::atomic<BrowserLeasePlan*> lease_plan{nullptr};
     std::atomic<uint64_t> dispatch_generation{0};
 };
@@ -395,35 +398,75 @@ int BrowserHookPump(void* context, uint32_t lane, uint32_t resume_id) {
     return 1;
 }
 
+namespace {
+constexpr uint32_t kBrowserJobKindMask = 3u;
+constexpr uint32_t kBrowserJobPrimary = 0u;
+constexpr uint32_t kBrowserJobLease = 1u;
+
+uint32_t DecodeJobIndex(size_t payload) { return static_cast<uint32_t>((payload >> 2) & 0xfu); }
+uint32_t DecodeJobPinnedCpu(size_t payload) { return static_cast<uint32_t>((payload >> 6) & 0x3fu); }
+uint64_t NextDispatchGeneration(BrowserSmpPool* pool) {
+    uint64_t current = pool->dispatch_generation.load(std::memory_order_relaxed);
+    for (;;) {
+        uint64_t next = current + 1;
+        if (next == 0) next = 1;
+        if (pool->dispatch_generation.compare_exchange_weak(current, next, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire))
+            return next;
+    }
+}
+}  // namespace
+
 int BrowserHookExecuteV2(void* context, uint32_t lane, size_t payload, BrowserStepResult* out) {
     if (out) *out = {};
-    (void)payload;
     auto* pool = static_cast<BrowserSmpPool*>(context);
     if (!pool || lane >= static_cast<uint32_t>(pool->lane_count) || !out) return 0;
     auto& browser_lane = pool->lanes[lane];
-    if (!browser_lane.slice || !browser_lane.slice->state) return 0;
-    auto* slice = browser_lane.slice;
-    const uint32_t pinned_cpu = slice->kernel.enabled != 0 ? slice->kernel.cpu : static_cast<uint32_t>(lane);
-    const uint64_t task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slice->state));
-    const uint64_t generation = pool->dispatch_generation.load(std::memory_order_acquire);
-    return browser_lane.Execute(slice, task, generation, pinned_cpu, out) ? 1 : 0;
-}
-
-int BrowserHookFollowup(void* context, uint32_t lane, uint32_t slot, uint32_t pinned_cpu, BrowserStepResult* out) {
-    if (out) *out = {};
-    auto* pool = static_cast<BrowserSmpPool*>(context);
-    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count) || !out) return 0;
-    auto* plan = pool->lease_plan.load(std::memory_order_acquire);
-    if (!plan) return 0;
-    auto& browser_lane = pool->lanes[lane];
-    if (!browser_lane.slice) return 0;
-    if (slot >= plan->candidate_count) return 0;
-    auto* candidate = &plan->candidates[slot];
-    if (!candidate->state) return 0;
-    candidate->kernel.cpu = pinned_cpu;
-    const uint64_t task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(candidate->state));
-    const uint64_t generation = pool->dispatch_generation.load(std::memory_order_acquire);
-    return browser_lane.Execute(candidate, task, generation, pinned_cpu, out) ? 1 : 0;
+    const uint32_t kind = static_cast<uint32_t>(payload) & kBrowserJobKindMask;
+    const uint32_t index = DecodeJobIndex(payload);
+    const uint32_t encoded_pinned = DecodeJobPinnedCpu(payload);
+    BrowserSmpSlice* target = nullptr;
+    uint32_t pinned_cpu = 0;
+    if (kind == kBrowserJobPrimary) {
+        if (!pool->round_slices || index != lane || index >= static_cast<uint32_t>(pool->lane_count)) return 0;
+        target = &pool->round_slices[index];
+        if (!target->state) return 0;
+        const uint32_t computed = target->kernel.enabled != 0 ? target->kernel.cpu : lane;
+        if (computed >= 64 || encoded_pinned != computed) return 0;
+        if (target->kernel.enabled != 0 && target->kernel.allowed_cpus != 0 &&
+            (target->kernel.allowed_cpus & (uint64_t{1} << computed)) == 0)
+            return 0;
+        pinned_cpu = computed;
+    } else if (kind == kBrowserJobLease) {
+        auto* plan = pool->lease_plan.load(std::memory_order_acquire);
+        if (!plan || !plan->candidates || index >= plan->candidate_count) return 0;
+        target = &plan->candidates[index];
+        if (!target->state || target->kernel.tid <= 0 || target->kernel.enabled != 0 || target->service != 0) return 0;
+        if (target->executed_lane != 0 && target->executed_lane != lane + 1) return 0;
+        if (encoded_pinned >= 64 ||
+            (target->kernel.allowed_cpus != 0 && (target->kernel.allowed_cpus & (uint64_t{1} << encoded_pinned)) == 0))
+            return 0;
+        for (uint32_t other_slot = 0; other_slot < plan->candidate_count; ++other_slot) {
+            if (other_slot == index) continue;
+            const auto& candidate = plan->candidates[other_slot];
+            if (!candidate.state) continue;
+            if (candidate.state == target->state || candidate.kernel.tid == target->kernel.tid) return 0;
+        }
+        if (pool->round_slices) {
+            for (uint32_t other = 0; other < static_cast<uint32_t>(pool->lane_count); ++other) {
+                const auto& primary = pool->round_slices[other];
+                if (!primary.state) continue;
+                if (primary.state == target->state || primary.kernel.tid == target->kernel.tid) return 0;
+            }
+        }
+        pinned_cpu = encoded_pinned;
+        target->kernel.cpu = pinned_cpu;
+    } else {
+        return 0;
+    }
+    const uint64_t task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target->state));
+    const uint64_t generation = NextDispatchGeneration(pool);
+    return browser_lane.Execute(target, task, generation, pinned_cpu, out) ? 1 : 0;
 }
 
 int BrowserHookStopRequested(void* context, uint32_t lane) {
@@ -449,7 +492,10 @@ void BrowserHookRetire(void* context, uint32_t lane) {
 }
 }  // namespace
 
-BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
+namespace {
+constexpr uint32_t kBrowserAbiVersion = 2;
+
+BrowserSmpPool* CreateBrowserPool(int lanes) {
     if (lanes < 2 || lanes > MaxLanes || fiberish::browser_lane) return nullptr;
     static_assert(sizeof(pthread_t) == sizeof(uint32_t), "wasm32 pthread_t must fit u32");
     auto* pool = new (std::nothrow) BrowserSmpPool;
@@ -476,7 +522,6 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
                            BrowserHookRetire,
                            BrowserHookPending,
                            BrowserHookExecuteV2,
-                           BrowserHookFollowup,
                            BrowserHookStopRequested};
     pthread_t threads[MaxLanes]{};
     int32_t status = 0;
@@ -492,6 +537,15 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
     }
     ConnectModuleChannels(pool->pending, threads, lanes);
     return pool;
+}
+}  // namespace
+
+BrowserSmpPool* AArch64_CreateBrowserPoolChecked(int lanes, uint32_t version, uint32_t slice_bytes,
+                                                 uint32_t kernel_bytes) {
+    if (version != kBrowserAbiVersion || slice_bytes != sizeof(BrowserSmpSlice) ||
+        kernel_bytes != sizeof(BrowserKernel))
+        return nullptr;
+    return CreateBrowserPool(lanes);
 }
 
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
@@ -546,7 +600,8 @@ static bool ValidateBrowserLeasePlan(BrowserSmpPool* pool, BrowserSmpSlice* slic
     for (uint32_t slot = 0; slot < plan->candidate_count; ++slot) {
         const auto& candidate = plan->candidates[slot];
         auto* state = candidate.state;
-        if (!state || candidate.kernel.enabled != 0 || !BrowserStateEligible(state) || candidate.kernel.tid <= 0)
+        if (!state || candidate.kernel.enabled != 0 || !BrowserStateEligible(state) || candidate.kernel.tid <= 0 ||
+            candidate.executed_lane != 0 || candidate.executed_work != 0)
             return false;
         for (int i = 0; i < count; ++i) {
             if (state == slices[i].state || candidate.kernel.tid == slices[i].kernel.tid) return false;
@@ -586,7 +641,8 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
         kernel.dups = kernel.closes = kernel.preads = 0;
         kernel.cross_closes = kernel.page_reads = 0;
         kernel.created = kernel.woken = 0;
-        slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel};
+        const uint32_t continuation_limit = slices[i].continuation_limit;
+        slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel, continuation_limit, 0, 0, max_us};
         AArch64_PrepareParallelCodeCache(state, pool->lane_count, 0);
         active |= 1u << i;
     }
@@ -601,16 +657,19 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
     uint64_t dispatch_generation = pool->dispatch_generation.load(std::memory_order_relaxed) + 1;
     if (dispatch_generation == 0) dispatch_generation = 1;
     pool->dispatch_generation.store(dispatch_generation, std::memory_order_release);
+    pool->round_slices = slices;
     pool->lease_plan.store(plan, std::memory_order_release);
     if (plan) {
         for (int i = 0; i < MaxLanes; ++i) {
             plan->first_work[i] = 0;
             plan->next_work[i] = 0;
         }
+        for (uint32_t slot = 0; slot < plan->candidate_count; ++slot) plan->candidates[slot].round_max_us = max_us;
     }
     const int ok = fk_browser_pool_run(pool->rust, active, static_cast<uint32_t>(count),
                                        reinterpret_cast<size_t>(slices), plan, dispatch_generation);
     pool->lease_plan.store(nullptr, std::memory_order_release);
+    pool->round_slices = nullptr;
     // Publish promotions only after the final unguarded access has retired.
     // A new generation invalidates warm translations, even on dormant tasks.
     for (int i = 0; i < count; ++i) {

@@ -27,6 +27,22 @@ const DUP: u32 = 23;
 const FCNTL: u32 = 25;
 const CLOSE: u32 = 57;
 
+pub(crate) fn accumulate_work(current: u32, delta: u32) -> u32 {
+    current.saturating_add(delta)
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::accumulate_work;
+
+    #[test]
+    fn work_accounting_accumulates_and_saturates() {
+        assert_eq!(accumulate_work(0, 3), 3);
+        assert_eq!(accumulate_work(3, 4), 7);
+        assert_eq!(accumulate_work(u32::MAX - 1, 4), u32::MAX);
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct BrowserKernel {

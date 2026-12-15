@@ -210,7 +210,8 @@ public partial class KernelScheduler
                     candidates[offered] = new AArch64Native.BrowserSlice
                     {
                         State = task.CPU.State,
-                        Kernel = kernel
+                        Kernel = kernel,
+                        ContinuationLimit = AArch64Native.BrowserBudgetContinuationLimit
                     };
                     _roots[offered] = task;
                     routes[offered] = new Route(eligible, offered, task.DispatchRank);
@@ -280,6 +281,8 @@ public partial class KernelScheduler
                 if (_roots[slot] is null || candidates[slot].State == 0 ||
                     candidates[slot].Service != 0 || candidates[slot].Kernel.Enabled != 0 ||
                     candidates[slot].Kernel.Tid <= 0 ||
+                    candidates[slot].ExecutedLane != 0 || candidates[slot].ExecutedWork != 0 ||
+                    candidates[slot].ContinuationLimit != AArch64Native.BrowserBudgetContinuationLimit ||
                     candidates[slot].Kernel.WritablePage != 0 ||
                     candidates[slot].Kernel.FutexTable != 0 ||
                     candidates[slot].Kernel.FdTable != 0 ||
@@ -299,7 +302,8 @@ public partial class KernelScheduler
         }
 
         internal void End(KernelScheduler owner, GuestSlice[] slices, int count,
-            AArch64Native.BrowserSlice* candidates, AArch64Native.BrowserLeasePlan* plan, bool roundSucceeded)
+            AArch64Native.BrowserSlice* work, AArch64Native.BrowserSlice* candidates,
+            AArch64Native.BrowserLeasePlan* plan, bool roundSucceeded)
         {
             if (!_active) return;
             _active = false;
@@ -326,33 +330,30 @@ public partial class KernelScheduler
             }
 
             var candidateCount = _count;
-            Span<bool> claimedSlots = stackalloc bool[candidateCount];
-            var used = 0;
             try
             {
-                for (var lane = 0; lane < count; ++lane)
-                {
-                    var slot = plan->GetSlot(lane);
-                    if (slot == -1) continue;
-                    if (slot < 0 || slot >= candidateCount || claimedSlots[slot])
-                        throw new InvalidOperationException("Invalid Browser ready lease claim.");
-                    claimedSlots[slot] = true;
-                    ++used;
-                }
-                if (used != claimed)
-                    throw new InvalidOperationException("Ready claims differ from completed slices.");
-
-                Span<int> positions = stackalloc int[used];
+                Span<int> positions = stackalloc int[candidateCount];
                 var positionCount = 0;
                 for (var slot = 0; slot < candidateCount; ++slot)
-                    if (claimedSlots[slot]) positions[positionCount++] = slot;
-                positions.Sort();
-                if (positionCount != 0) owner.TakeSelectedReadyTasks(positions);
-
-                for (var lane = 0; lane < count; ++lane)
                 {
-                    var slot = plan->GetSlot(lane);
-                    if (slot < 0) continue;
+                    var lanePlusOne = candidates[slot].ExecutedLane;
+                    if (lanePlusOne == 0) continue;
+                    if (lanePlusOne > (uint)count)
+                        throw new InvalidOperationException("Invalid Browser ready lease lane.");
+                    positions[positionCount++] = slot;
+                }
+                if (positionCount != claimed)
+                    throw new InvalidOperationException("Ready claims differ from completed slices.");
+                var selected = positions[..positionCount];
+                selected.Sort();
+                if (positionCount != 0) owner.TakeSelectedReadyTasks(selected);
+
+                uint tracedLanes = 0;
+                for (var slot = 0; slot < candidateCount; ++slot)
+                {
+                    var lanePlusOne = candidates[slot].ExecutedLane;
+                    if (lanePlusOne == 0) continue;
+                    var lane = (int)lanePlusOne - 1;
                     var task = _roots[slot];
                     if (task is null) continue;
                     var result = candidates[slot];
@@ -383,9 +384,14 @@ public partial class KernelScheduler
                         throw new InvalidOperationException("Too many Browser ready lease completions.");
                     _completions[_completionCount++] =
                         new BrowserLeaseCompletion(task, lane, cpuTimeNs, result, failure);
-                    if (primary != null && !ReferenceEquals(primary, task) && result.Service >= 0)
+                    var firstWork = work != null && lane < count ? work[lane].ExecutedWork : 0;
+                    if (primary != null && !ReferenceEquals(primary, task) && result.Service >= 0 &&
+                        (tracedLanes & (1u << lane)) == 0)
+                    {
+                        tracedLanes |= 1u << lane;
                         RecordVcpuSwitch(_currentSubmission, lane, primary.TID, task.TID,
-                            plan->GetFirstWork(lane), plan->GetNextWork(lane));
+                            firstWork, result.ExecutedWork);
+                    }
                 }
 
                 for (var slot = 0; slot < candidateCount; ++slot)
