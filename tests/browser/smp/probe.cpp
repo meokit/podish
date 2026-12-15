@@ -170,6 +170,75 @@ extern "C" void SmpProbeInstallBlockListener(unsigned token, unsigned* words) {
     ProbeInstallBlockListenerJs(token, words);
 }
 // clang-format on
+
+extern "C" {
+void* fk_browser_pool_create(uint32_t lanes, const void* hooks, uint32_t* threads, int32_t* status);
+int32_t fk_browser_pool_destroy(void* handle);
+int32_t fk_browser_pool_run(void* handle, uint32_t active_mask, uint32_t count, size_t payload);
+int32_t fk_browser_pool_failed_lane(void* handle);
+uint32_t fk_browser_pool_lanes(void* handle);
+}
+
+struct ProbePoolHookState {
+    int bind[4]{};
+    int pump[4]{};
+    int execute[4]{};
+    int close[4]{};
+    int retire[4]{};
+    int pending[4]{};
+    int fail_lane = -1;
+};
+
+struct ProbePoolHooks {
+    void* context;
+    int (*bind)(void*, uint32_t);
+    int (*pump)(void*, uint32_t, uint32_t);
+    int (*execute)(void*, uint32_t, size_t);
+    void (*close)(void*, uint32_t);
+    void (*retire)(void*, uint32_t);
+    int (*pending)(void*, uint32_t);
+};
+static_assert(sizeof(ProbePoolHooks) == 7 * sizeof(void*), "probe hook table layout");
+
+extern "C" int ProbePoolBindHook(void* context, uint32_t lane) {
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (!state || lane >= 4)
+        return 0;
+    ++state->bind[lane];
+    return 1;
+}
+extern "C" int ProbePoolPumpHook(void* context, uint32_t lane, uint32_t resume_id) {
+    (void)resume_id;
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (!state || lane >= 4)
+        return -1;
+    ++state->pump[lane];
+    return 0;
+}
+extern "C" int ProbePoolExecuteHook(void* context, uint32_t lane, size_t payload) {
+    (void)payload;
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (!state || lane >= 4)
+        return 0;
+    ++state->execute[lane];
+    return lane == static_cast<uint32_t>(state->fail_lane) ? 0 : 1;
+}
+extern "C" void ProbePoolCloseHook(void* context, uint32_t lane) {
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (state && lane < 4)
+        ++state->close[lane];
+}
+extern "C" void ProbePoolRetireHook(void* context, uint32_t lane) {
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (state && lane < 4)
+        ++state->retire[lane];
+}
+extern "C" int ProbePoolPendingHook(void* context, uint32_t lane) {
+    auto* state = static_cast<ProbePoolHookState*>(context);
+    if (!state || lane >= 4)
+        return 0;
+    return state->pending[lane];
+}
 #endif
 
 namespace {
@@ -731,6 +800,113 @@ void TestWorkerExits() {
     AArch64_DestroyBrowserPool(pool);
     AArch64_DestroyRoundStop(stop);
 }
+
+void TestBrowserPoolRustAbi() {
+    int32_t status = -1;
+    uint32_t threads[4]{};
+    assert(fk_browser_pool_create(0, nullptr, threads, &status) == nullptr && status == 0);
+    assert(fk_browser_pool_create(1, nullptr, threads, &status) == nullptr && status == 0);
+    assert(fk_browser_pool_create(5, nullptr, threads, &status) == nullptr && status == 0);
+    assert(fk_browser_pool_create(2, nullptr, threads, &status) == nullptr && status == 0);
+    assert(fk_browser_pool_run(nullptr, 3, 2, 0) == 0);
+    assert(fk_browser_pool_destroy(nullptr) == 0);
+    assert(fk_browser_pool_failed_lane(nullptr) == -1);
+    assert(fk_browser_pool_lanes(nullptr) == 0);
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        ProbePoolHookState state{};
+        ProbePoolHooks hooks{&state,
+                             ProbePoolBindHook,
+                             ProbePoolPumpHook,
+                             ProbePoolExecuteHook,
+                             ProbePoolCloseHook,
+                             ProbePoolRetireHook,
+                             ProbePoolPendingHook};
+        status = -1;
+        assert(fk_browser_pool_create(5, &hooks, threads, &status) == nullptr && status == 0);
+        assert(fk_browser_pool_create(2, &hooks, nullptr, &status) == nullptr && status == 0);
+        void* pool = fk_browser_pool_create(2, &hooks, threads, &status);
+        assert(pool && status == 1 && threads[0] == 0 && threads[1] != 0);
+        assert(fk_browser_pool_lanes(pool) == 2);
+        // Invalid round arguments are rejected before touching the lanes.
+        assert(fk_browser_pool_run(pool, 0, 0, 0) == 0);
+        assert(fk_browser_pool_run(pool, 0x4, 2, 0) == 0);
+        assert(fk_browser_pool_run(pool, 3, 3, 0) == 0);
+        // All-hole and full active rounds both run through the Rust pool.
+        assert(fk_browser_pool_run(pool, 0, 2, 0) == 1);
+        assert(fk_browser_pool_run(pool, 3, 2, 0) == 1);
+        assert(state.execute[0] == 1 && state.execute[1] == 1);
+        // Inject a real lane failure and verify visibility and cleanup.
+        state.fail_lane = 1;
+        assert(fk_browser_pool_run(pool, 3, 2, 0) == 0);
+        assert(fk_browser_pool_failed_lane(pool) == 1);
+        assert(fk_browser_pool_destroy(pool) == 1);
+        assert(state.retire[0] == 1 && state.retire[1] == 1);
+        assert(state.close[1] == 1);
+    }
+}
+
+void TestBrowserPoolProductionLifecycle() {
+    assert(FiberCpu_SliceEntryV1(FIBER_CPU_SLICE_ABI_VERSION, static_cast<uint32_t>(sizeof(FiberCpuSliceRequestV1)),
+                                 static_cast<uint32_t>(sizeof(FiberCpuSliceResultV1))) == &FiberCpu_RunSliceV1);
+    assert(AArch64_CreateBrowserPool(0) == nullptr);
+    assert(AArch64_CreateBrowserPool(1) == nullptr);
+    assert(AArch64_CreateBrowserPool(5) == nullptr);
+    alignas(4096) std::array<uint32_t, 1024> code{0x91000400, 0x17ffffff}; // add x0, x0, #1; b
+    char error[256]{};
+    constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
+    auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+    auto* stop = AArch64_CreateRoundStop();
+    assert(run && stop);
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        const int lane_count = 2 + (iteration % 3);
+        auto* pool = AArch64_CreateBrowserPool(lane_count);
+        assert(pool);
+        auto* first = X86_CreateForRun(run);
+        auto* second = X86_CreateForRun(run);
+        assert(first && second);
+        AArch64_Reset(first);
+        AArch64_Reset(second);
+        assert(AArch64_MemMapHostPage(first, Code, code.data(), 5));
+        auto* mmu = X86_EngineGetMmu(first);
+        assert(X86_EngineAttachMmu(second, mmu));
+        X86_MmuRelease(mmu);
+        BrowserSmpSlice slices[2]{{first}, {second}};
+        BrowserSmpSlice duplicate[2]{{first}, {first}};
+        BrowserSmpSlice holes[2]{};
+        assert(AArch64_RunBrowserRound(nullptr, slices, 2, 8, 0, stop) == 0);
+        assert(AArch64_RunBrowserRound(pool, nullptr, 2, 8, 0, stop) == 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 0, 8, 0, stop) == 0);
+        assert(AArch64_RunBrowserRound(pool, slices, lane_count + 1, 8, 0, stop) == 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 0, 0, stop) == 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, nullptr) == 0);
+        assert(AArch64_RunBrowserRound(pool, duplicate, 2, 8, 0, stop) == 0);
+        for (auto* engine : {first, second}) {
+            AArch64_RegWrite(engine, 0, 0);
+            AArch64_RegWrite(engine, 32, Code);
+        }
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, stop) == 1);
+        assert(AArch64_RunBrowserRound(pool, holes, 2, 8, 0, stop) == 1);
+        if (lane_count == 4) {
+            // The full pool owns all three prewarmed peers; a second create
+            // must fail its real peer spawn, roll back, and leave this pool
+            // operational.
+            assert(AArch64_CreateBrowserPool(2) == nullptr);
+            for (auto* engine : {first, second}) {
+                AArch64_RegWrite(engine, 0, 0);
+                AArch64_RegWrite(engine, 32, Code);
+            }
+            AArch64_BeginBudgetRound(stop, 0);
+            assert(AArch64_RunBrowserRound(pool, slices, 2, 8, 0, stop) == 1);
+        }
+        AArch64_DestroyBrowserPool(pool);
+        X86_Destroy(first);
+        X86_Destroy(second);
+    }
+    AArch64_DestroyRoundStop(stop);
+    X86_DestroyRun(run);
+    std::printf("[b23d] browser pool production lifecycle ok\n");
+}
 #endif
 
 void Measure(bool memory) {
@@ -925,6 +1101,8 @@ int main() {
 #ifdef TEST_ANDROID_BOOT_CACHE
     TestLinkedWorkerBlocks();
 #endif
+    TestBrowserPoolRustAbi();
+    TestBrowserPoolProductionLifecycle();
     const int rust_probe = fiber_smp_probe_run();
     std::printf("Rust thread probe returned %d\n", rust_probe);
     assert(rust_probe == 0);

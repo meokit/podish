@@ -3,6 +3,8 @@
 //! The resumable worker loop is shared with Browser. Native adds local futex
 //! dispatch and named Rust threads; the legacy C ABI stays available until the
 //! execution boundary and pool cutover replace managed callbacks.
+#[cfg(target_arch = "wasm32")]
+mod browser;
 #[cfg(not(target_arch = "wasm32"))]
 mod dispatch;
 mod pool;

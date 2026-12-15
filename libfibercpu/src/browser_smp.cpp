@@ -4,6 +4,7 @@
 #include <emscripten/atomic.h>
 #include <emscripten/emscripten.h>
 #include <pthread.h>
+#include <cstddef>
 #include <memory>
 #include <new>
 #include "aarch64/block.h"
@@ -78,7 +79,24 @@ void BrowserLane::Execute() {
     browser_lane = this;
     const auto start = emscripten_get_now();
     deadline = start + max_us * 0.001;
-    const int ok = AArch64_RunCooperativeSlice(slice->state, budget, 0, index, lanes, 0, stop);
+    // Browser cooperative slices use strict CPU v1 flags: shared-memory
+    // cooperative mode with no Native services, mixed-owner, stepping or
+    // local-futex-resume capabilities.
+    constexpr uint32_t kBrowserSliceFlags = 0;
+    FiberCpuSliceRequestV1 request{};
+    request.size = static_cast<uint32_t>(sizeof(FiberCpuSliceRequestV1));
+    request.version = FIBER_CPU_SLICE_ABI_VERSION;
+    request.kind = FIBER_CPU_SLICE_AARCH64_COOPERATIVE;
+    request.flags = kBrowserSliceFlags;
+    request.cpu = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slice->state));
+    request.stop = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stop));
+    request.budget = budget;
+    request.lane = static_cast<uint32_t>(index);
+    request.lane_count = static_cast<uint32_t>(lanes);
+    request.cache_lane = static_cast<uint32_t>(index);
+    request.pinned_cpu = static_cast<uint32_t>(index);
+    FiberCpuSliceResultV1 result{};
+    const int ok = FiberCpu_RunSliceV1(&request, &result);
     slice->elapsed_us = static_cast<uint32_t>((emscripten_get_now() - start) * 1000);
     if (!ok) BrowserDefer(-1);
     browser_lane = nullptr;
@@ -105,25 +123,6 @@ void BrowserLane::Retire() {
 
 namespace {
 constexpr int MaxLanes = 4;
-
-// A signal is consumed once. The sequence cannot wrap past a sleeping
-// consumer since each producer waits for the opposite handoff.
-struct alignas(64) Gate {
-    uint32_t sequence = 0;
-
-    void Signal() {
-        __atomic_add_fetch(&sequence, 1, __ATOMIC_RELEASE);
-        emscripten_atomic_notify(&sequence, 1);
-    }
-    void Wait(uint32_t previous) {
-        // Most workers reach a hot loop barrier together. Avoid parking for
-        // short handoffs but always sleep on longer waits and idle pools.
-        for (unsigned spin = 0; spin < 16384; ++spin)
-            if (__atomic_load_n(&sequence, __ATOMIC_ACQUIRE) != previous) return;
-        while (__atomic_load_n(&sequence, __ATOMIC_ACQUIRE) == previous)
-            emscripten_atomic_wait_u32(&sequence, previous, 100'000'000);
-    }
-};
 
 // Only standalone SMP modules travel over this per-pool channel. Instances,
 // tables and the decoded block cache stay private to each execution lane.
@@ -271,7 +270,10 @@ EM_JS(int, PumpModules, (unsigned* pending, unsigned count, ResumeCallback cb, v
     var resume = table.get(cb);
     runtimeKeepalivePush();
     bus.remaining = count;
+    var fired = false;
     bus.resume = function() {
+        if (fired) return;
+        fired = true;
         clearTimeout(timer);
         bus.resume = null;
         runtimeKeepalivePop();
@@ -290,90 +292,134 @@ EM_JS(void, CloseModuleChannel, (unsigned* pending), {
 });
 // clang-format on
 
-struct Worker {
-    fiberish::BrowserLane lane;
-    pthread_t thread{};
-    Gate ready, start, done;
-    uint32_t submitted = 0, received = 0;
-
-    static void Resume(void* opaque) {
-        auto& worker = *static_cast<Worker*>(opaque);
-        auto& lane = worker.lane;
-        for (;;) {
-            worker.start.Wait(worker.received++);
-            if (!lane.slice) {
-#if FIBERCPU_BROWSER_BOOT_PROFILE
-                fiberish::FlushCacheTrace();
-#endif
-                CloseModuleChannel(lane.pending);
-                return;
-            }
-            // A blocking pthread normally never pumps JS messages. Yield
-            // only for peer traffic, at a boundary with no guest state live.
-            const auto count = __atomic_load_n(&lane.pending[lane.index], __ATOMIC_ACQUIRE);
-            if (count && PumpModules(lane.pending, count, ExecutePending, opaque)) return;
-            lane.Execute();
-            worker.done.Signal();
-        }
-    }
-
-    static void ExecutePending(void* opaque) {
-        auto& worker = *static_cast<Worker*>(opaque);
-        worker.lane.Execute();
-        worker.done.Signal();
-        Resume(opaque);
-    }
-
-    static void* Run(void* opaque) {
-        auto& worker = *static_cast<Worker*>(opaque);
-        auto& lane = worker.lane;
-        OpenModuleChannel(lane.pending, lane.index, lane.lanes, lane.local_module_cache);
-        worker.ready.Signal();
-        Resume(opaque);
-        return nullptr;
-    }
-};
 }  // namespace
+
+struct BrowserPoolHandle;
+
+struct BrowserPoolHooks {
+    void* context;
+    int (*bind)(void* context, uint32_t lane);
+    int (*pump)(void* context, uint32_t lane, uint32_t resume_id);
+    int (*execute)(void* context, uint32_t lane, size_t payload);
+    void (*close)(void* context, uint32_t lane);
+    void (*retire)(void* context, uint32_t lane);
+    int (*pending)(void* context, uint32_t lane);
+};
+
+extern "C" BrowserPoolHandle* fk_browser_pool_create(uint32_t lanes, const BrowserPoolHooks* hooks, uint32_t* threads,
+                                                     int32_t* status);
+extern "C" int32_t fk_browser_pool_destroy(BrowserPoolHandle* handle);
+extern "C" int fk_browser_pool_run(BrowserPoolHandle* handle, uint32_t active_mask, uint32_t count, size_t payload);
+extern "C" void fk_browser_pool_resume(uint32_t resume_id);
+extern "C" int fk_browser_pool_failed_lane(BrowserPoolHandle* handle);
+extern "C" uint32_t fk_browser_pool_lanes(BrowserPoolHandle* handle);
 
 struct BrowserSmpPool {
     fiberish::BrowserPairPages pages;
     std::unique_ptr<fiberish::aarch64::detail::BrowserDecodeCache> templates;
-    Worker workers[MaxLanes];
+    fiberish::BrowserLane lanes[MaxLanes];
     unsigned pending[MaxLanes]{};
-    int started = 1;
+    int lane_count = 0;
+    BrowserPoolHandle* rust = nullptr;
 };
+
+namespace {
+void BrowserPumpResume(void* opaque) {
+    fk_browser_pool_resume(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(opaque)));
+}
+
+int BrowserHookBind(void* context, uint32_t lane) {
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
+    const auto& browser_lane = pool->lanes[lane];
+    OpenModuleChannel(pool->pending, browser_lane.index, browser_lane.lanes, browser_lane.local_module_cache);
+    return 1;
+}
+
+int BrowserHookPending(void* context, uint32_t lane) {
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane == 0 || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
+    const auto& browser_lane = pool->lanes[lane];
+    return __atomic_load_n(&pool->pending[browser_lane.index], __ATOMIC_ACQUIRE) != 0;
+}
+
+int BrowserHookPump(void* context, uint32_t lane, uint32_t resume_id) {
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane == 0 || lane >= static_cast<uint32_t>(pool->lane_count)) return -1;
+    const auto& browser_lane = pool->lanes[lane];
+    const auto count = __atomic_load_n(&pool->pending[browser_lane.index], __ATOMIC_ACQUIRE);
+    if (!count) return 0;
+    if (!PumpModules(pool->pending, count, BrowserPumpResume,
+                     reinterpret_cast<void*>(static_cast<uintptr_t>(resume_id))))
+        return 0;
+    return 1;
+}
+
+int BrowserHookExecute(void* context, uint32_t lane, size_t payload) {
+    (void)payload;
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return 0;
+    auto& browser_lane = pool->lanes[lane];
+    if (!browser_lane.slice) return 0;
+    browser_lane.Execute();
+    return 1;
+}
+
+void BrowserHookClose(void* context, uint32_t lane) {
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    fiberish::FlushCacheTrace();
+#endif
+    CloseModuleChannel(pool->pending);
+}
+
+void BrowserHookRetire(void* context, uint32_t lane) {
+    auto* pool = static_cast<BrowserSmpPool*>(context);
+    if (!pool || lane >= static_cast<uint32_t>(pool->lane_count)) return;
+    pool->lanes[lane].Retire();
+}
+}  // namespace
 
 BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
     if (lanes < 2 || lanes > MaxLanes || fiberish::browser_lane) return nullptr;
+    static_assert(sizeof(pthread_t) == sizeof(uint32_t), "wasm32 pthread_t must fit u32");
     auto* pool = new (std::nothrow) BrowserSmpPool;
     if (!pool) return nullptr;
+    pool->lane_count = lanes;
     const bool local_cache = LocalModuleCacheEnabled() != 0;
     if (DecodeCacheEnabled()) pool->templates.reset(new (std::nothrow) fiberish::aarch64::detail::BrowserDecodeCache);
     for (int i = 0; i < lanes; ++i) {
-        auto& worker = pool->workers[i];
-        worker.lane.pages = &pool->pages;
-        worker.lane.templates = pool->templates.get();
-        worker.lane.index = i;
-        worker.lane.lanes = lanes;
-        worker.lane.pending = pool->pending;
-        worker.lane.local_module_cache = local_cache;
+        auto& lane = pool->lanes[i];
+        lane.pages = &pool->pages;
+        lane.templates = pool->templates.get();
+        lane.index = i;
+        lane.lanes = lanes;
+        lane.pending = pool->pending;
+        lane.local_module_cache = local_cache;
 #if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
-        worker.lane.linked_cache = WorkerBlockCacheEnabled();
+        lane.linked_cache = WorkerBlockCacheEnabled();
 #endif
-        if (!i) {
-            OpenModuleChannel(pool->pending, 0, lanes, local_cache);
-            continue;
-        }
-        if (pthread_create(&worker.thread, nullptr, Worker::Run, &worker)) {
-            AArch64_DestroyBrowserPool(pool);
-            return nullptr;
-        }
-        ++pool->started;
     }
+    BrowserPoolHooks hooks{pool,
+                           BrowserHookBind,
+                           BrowserHookPump,
+                           BrowserHookExecute,
+                           BrowserHookClose,
+                           BrowserHookRetire,
+                           BrowserHookPending};
     pthread_t threads[MaxLanes]{};
-    for (int i = 1; i < lanes; ++i) {
-        pool->workers[i].ready.Wait(0);
-        threads[i] = pool->workers[i].thread;
+    int32_t status = 0;
+    pool->rust =
+        fk_browser_pool_create(static_cast<uint32_t>(lanes), &hooks, reinterpret_cast<uint32_t*>(threads), &status);
+    if (!pool->rust) {
+        if (status != 2) {
+            CloseModuleChannel(pool->pending);
+            delete pool;
+        } else {
+            EM_ASM({ console.error('[browser-smp] pool startup left an unjoined peer; context retained'); });
+        }
+        return nullptr;
     }
     ConnectModuleChannels(pool->pending, threads, lanes);
     return pool;
@@ -381,25 +427,25 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
 
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
     if (!pool) return;
-    for (int i = 1; i < pool->started; ++i) {
-        auto& worker = pool->workers[i];
-        worker.lane.slice = nullptr;
-        worker.start.Signal();
-        pthread_join(worker.thread, nullptr);
+    if (pool->rust) {
+        if (fk_browser_pool_destroy(pool->rust) != 1) {
+            EM_ASM({ console.error('[browser-smp] pool destroy left an unjoined peer; context retained'); });
+            return;
+        }
+        pool->rust = nullptr;
     }
-    for (int i = 0; i < pool->started; ++i) pool->workers[i].lane.Retire();
 #if FIBERCPU_BROWSER_BOOT_PROFILE
     fiberish::FlushCacheTrace();
 #endif
 #if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
-    for (int i = 0; i < pool->started; ++i) {
-        const auto& lane = pool->workers[i].lane;
+    for (int i = 0; i < pool->lane_count; ++i) {
+        const auto& lane = pool->lanes[i];
         ReportLinkedCache(i, lane.linked_lookups, lane.linked_installs);
     }
 #endif
     if (pool->templates) {
-        for (int i = 0; i < pool->started; ++i) {
-            const auto& lane = pool->workers[i].lane;
+        for (int i = 0; i < pool->lane_count; ++i) {
+            const auto& lane = pool->lanes[i];
             ReportTemplates(i, lane.template_lookups, lane.template_local, lane.template_peer);
         }
     }
@@ -409,7 +455,10 @@ void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
 
 int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget, uint32_t max_us,
                             AArch64_RoundStop* stop) {
-    if (!pool || !slices || !stop || !budget || count < 1 || count > pool->started || fiberish::browser_lane) return 0;
+    if (!pool || !pool->rust || !slices || !stop || !budget || count < 1 || count > pool->lane_count ||
+        fiberish::browser_lane)
+        return 0;
+    uint32_t active = 0;
     for (int i = 0; i < count; ++i) {
         auto* state = slices[i].state;
         if (!state) continue;
@@ -431,34 +480,30 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
         kernel.cross_closes = kernel.page_reads = 0;
         kernel.created = kernel.woken = 0;
         slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel};
-        AArch64_PrepareParallelCodeCache(state, pool->started, 0);
+        AArch64_PrepareParallelCodeCache(state, pool->lane_count, 0);
+        active |= 1u << i;
     }
     for (int i = 0; i < count; ++i) {
         if (!slices[i].state) continue;
-        auto& worker = pool->workers[i];
-        worker.lane.slice = &slices[i];
-        worker.lane.stop = stop;
-        worker.lane.budget = budget;
-        worker.lane.max_us = max_us;
-        if (i) worker.start.Signal();
+        auto& lane = pool->lanes[i];
+        lane.slice = &slices[i];
+        lane.stop = stop;
+        lane.budget = budget;
+        lane.max_us = max_us;
     }
-    if (slices[0].state) pool->workers[0].lane.Execute();
-    for (int i = 1; i < count; ++i) {
-        if (!slices[i].state) continue;
-        auto& worker = pool->workers[i];
-        worker.done.Wait(worker.submitted++);
-    }
+    const int ok =
+        fk_browser_pool_run(pool->rust, active, static_cast<uint32_t>(count), reinterpret_cast<size_t>(slices));
     // Publish promotions only after the final unguarded access has retired.
     // A new generation invalidates warm translations, even on dormant tasks.
     for (int i = 0; i < count; ++i) {
-        pool->workers[i].lane.slice = nullptr;
-        auto& host = pool->workers[i].lane.promote;
+        pool->lanes[i].slice = nullptr;
+        auto& host = pool->lanes[i].promote;
         if (!host) continue;
         static std::atomic<uint64_t> generation{0};
         pool->pages.marked[reinterpret_cast<uintptr_t>(host) >> fiberish::BrowserPairPages::Shift] = 1;
         pool->pages.generation = generation.fetch_add(1, std::memory_order_relaxed) + 1;
         host = nullptr;
     }
-    return 1;
+    return ok;
 }
 #endif
