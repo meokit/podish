@@ -64,7 +64,10 @@
 //! reply routing over the same device mutex. `binder/device/call_wait.rs` adds
 //! one-shot readiness waits (`arm_call_wait`/`CallWait`) and looper spawn
 //! requests (`take_call_delivery`/`CallDelivery`) for the same call queues,
-//! keeping waker callbacks outside the device lock. `binder/device/oneway.rs`
+//! keeping waker callbacks outside the device lock. `binder/device/call_poll.rs`
+//! adds non-consuming poll checks (`poll_calls`) and independent one-shot
+//! readiness subscriptions (`arm_call_poll`/`CallPollWait`) for member or
+//! connection call queues. `binder/device/oneway.rs`
 //! implements the typed safe one-way API (`bind_arena`, `send_one_way`,
 //! `read_buffer`, `free_buffer`, `CallEvent::OneWay`): per-connection logical
 //! arena, bounded payload snapshots, per-target in-flight/deferred ordering,
@@ -84,10 +87,11 @@ pub use device::object::{
     OwnerNotification, FLAT_BINDER_FLAG_SECURITY_CONTEXT, MAX_REFERENCES,
 };
 pub use device::{
-    BinderDevice, BinderError, BinderResult, BufferId, CallDelivery, CallEvent, CallId, CallWait,
-    ConnectionHandle, ConnectionInfo, ContextManagerInfo, DeathEvent, DeathEventKind, DeathTarget,
-    DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId, OneWayTarget, ProcessIdentity,
-    ThreadHandle, ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    BinderDevice, BinderError, BinderResult, BufferId, CallDelivery, CallEvent, CallId,
+    CallPollTarget, CallPollWait, CallWait, ConnectionHandle, ConnectionInfo, ContextManagerInfo,
+    DeathEvent, DeathEventKind, DeathTarget, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt,
+    ManagerId, OneWayTarget, ProcessIdentity, ThreadHandle, ThreadIdentity, ThreadInfo,
+    FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -125,3 +129,9 @@ mod oneway_races;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod oneway_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod poll_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod poll_acceptance;

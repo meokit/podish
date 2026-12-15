@@ -18,6 +18,7 @@ use self::object::NodeNotificationKind;
 use super::command::BinderCommand;
 
 mod call;
+mod call_poll;
 mod call_wait;
 mod death;
 pub(super) mod object;
@@ -25,6 +26,7 @@ mod oneway;
 mod reference;
 
 pub use self::call::{CallEvent, CallId};
+pub use self::call_poll::{CallPollTarget, CallPollWait};
 pub use self::call_wait::{CallDelivery, CallWait};
 pub use self::death::{DeathEvent, DeathEventKind, DeathTarget, DeathWatchId};
 pub use self::oneway::{BufferId, OneWayTarget};
@@ -280,6 +282,12 @@ fn call_readable_member(connection: &ConnectionRecord, member: &ThreadRecord) ->
     call_readable_parts(member, connection.incoming.is_empty())
 }
 
+fn connection_readable(threads: &HashMap<i32, ThreadRecord>, incoming_empty: bool) -> bool {
+    threads
+        .values()
+        .any(|member| call_readable_parts(member, incoming_empty))
+}
+
 struct ConnectionRecord {
     owner: ProcessIdentity,
     threads: HashMap<i32, ThreadRecord>,
@@ -288,6 +296,7 @@ struct ConnectionRecord {
     registered_loopers: u32,
     looper_requested: bool,
     eligible_waiters: HashSet<ThreadHandle>,
+    call_polls: call_poll::Polls,
     arena: Option<oneway::ArenaState>,
     one_way_targets: HashMap<oneway::OneWayTarget, oneway::OneWayOrder>,
 }
@@ -323,6 +332,7 @@ struct State {
     next_thread_membership: u64,
     next_manager_generation: u64,
     next_wait_generation: u64,
+    next_poll_generation: u64,
     next_buffer_generation: u64,
     connections: HashMap<u64, ConnectionRecord>,
     /// Sticky `_managerUid`: set by the first successful installation and
@@ -439,6 +449,7 @@ impl BinderDevice {
                 registered_loopers: 0,
                 looper_requested: false,
                 eligible_waiters: HashSet::new(),
+                call_polls: call_poll::Polls::default(),
                 arena: None,
                 one_way_targets: HashMap::new(),
             },

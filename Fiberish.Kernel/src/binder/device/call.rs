@@ -159,6 +159,7 @@ impl State {
         let ConnectionRecord {
             threads,
             eligible_waiters,
+            call_polls,
             ..
         } = connection;
         let Some(member) = threads
@@ -172,6 +173,7 @@ impl State {
             eligible_waiters.remove(&thread);
             wakes.push(wait.into_waker());
         }
+        call_polls.wake_member_readable(thread, wakes);
         true
     }
 

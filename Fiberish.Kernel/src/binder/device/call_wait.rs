@@ -94,18 +94,23 @@ impl WakeBatch {
 
 impl ConnectionRecord {
     pub(super) fn take_member_wait(&mut self, thread: ThreadHandle, wakes: &mut WakeBatch) {
-        let Some(member) = self
-            .threads
+        let ConnectionRecord {
+            threads,
+            eligible_waiters,
+            call_polls,
+            ..
+        } = self;
+        let Some(member) = threads
             .get_mut(&thread.tid)
             .filter(|member| member.matches(thread))
         else {
             return;
         };
-        let Some(wait) = member.wait.take() else {
-            return;
-        };
-        self.eligible_waiters.remove(&thread);
-        wakes.push(wait.into_waker());
+        if let Some(wait) = member.wait.take() {
+            eligible_waiters.remove(&thread);
+            wakes.push(wait.into_waker());
+        }
+        call_polls.take_member(thread, wakes);
     }
 
     pub(super) fn take_all_waits(&mut self, wakes: &mut WakeBatch) {
@@ -115,40 +120,52 @@ impl ConnectionRecord {
                 wakes.push(wait.into_waker());
             }
         }
+        self.call_polls.take_all(wakes);
     }
 
     pub(super) fn wake_process_waiters(&mut self, wakes: &mut WakeBatch) {
-        if self.eligible_waiters.is_empty() {
-            return;
+        if !self.eligible_waiters.is_empty() {
+            let ConnectionRecord {
+                threads,
+                eligible_waiters,
+                ..
+            } = self;
+            for waiter in eligible_waiters.drain() {
+                let Some(member) = threads
+                    .get_mut(&waiter.tid)
+                    .filter(|member| member.matches(waiter))
+                else {
+                    continue;
+                };
+                if !process_eligible(member) {
+                    continue;
+                }
+                if let Some(wait) = member.wait.take() {
+                    wakes.push(wait.into_waker());
+                }
+            }
         }
-        let ConnectionRecord {
-            threads,
-            eligible_waiters,
-            ..
-        } = self;
-        for waiter in eligible_waiters.drain() {
-            let Some(member) = threads
-                .get_mut(&waiter.tid)
-                .filter(|member| member.matches(waiter))
-            else {
-                continue;
-            };
-            if !process_eligible(member) {
-                continue;
-            }
-            if let Some(wait) = member.wait.take() {
-                wakes.push(wait.into_waker());
-            }
+        if !self.call_polls.is_empty() {
+            let ConnectionRecord {
+                threads,
+                incoming,
+                call_polls,
+                ..
+            } = self;
+            let incoming_empty = incoming.is_empty();
+            call_polls.wake_readable(threads, incoming_empty, wakes);
         }
     }
 
     /// Enter/register can expose already queued incoming work; exit removes
     /// process eligibility while retaining a wait for thread-local events.
+    /// Poll subscriptions are independent of armed task waits.
     pub(super) fn looper_changed(&mut self, thread: ThreadHandle, wakes: &mut WakeBatch) {
         let ConnectionRecord {
             threads,
             incoming,
             eligible_waiters,
+            call_polls,
             ..
         } = self;
         let Some(member) = threads
@@ -157,18 +174,18 @@ impl ConnectionRecord {
         else {
             return;
         };
-        if member.wait.is_none() {
+        if !process_eligible(member) {
             eligible_waiters.remove(&thread);
             return;
         }
-        if process_eligible(member) {
-            if !incoming.is_empty() {
-                let wait = member.wait.take().expect("armed wait present");
-                eligible_waiters.remove(&thread);
+        if !incoming.is_empty() {
+            eligible_waiters.remove(&thread);
+            if let Some(wait) = member.wait.take() {
                 wakes.push(wait.into_waker());
-            } else {
-                eligible_waiters.insert(thread);
             }
+            call_polls.wake_member_readable(thread, wakes);
+        } else if member.wait.is_some() {
+            eligible_waiters.insert(thread);
         } else {
             eligible_waiters.remove(&thread);
         }
