@@ -2,6 +2,8 @@
 
 [Current ownership and reproduction steps](native-rust-kernel.md)
 
+[B29–B38 plan for independent Rust workers, asynchronous host services and Binder](native-rust-workers.md)
+
 The target is a shared Rust scheduler, VFS, filesystem implementations and
 memory manager. During migration C# hosts sessions, drivers and managed
 object lifetimes. JavaScript supplies browser platform APIs. The C++
@@ -14,7 +16,10 @@ dispatches eligible SVCs on the Worker whenever a parallel round runs.
 Rust stores task and process registrations, task status and the ready queue
 on both targets. The managed scheduler still initiates Browser admission,
 selects the tasks for each round and coordinates completion, VFS drivers
-and address-space changes.
+and address-space changes. This describes the B28 implementation. The
+next phase moves all guest scheduling and parallel kernel coordination
+into Rust. C# becomes an asynchronous host service endpoint. Rust also
+owns Binder transactions, object lifetimes, waits and checkpoint state.
 
 ## Browser progress
 
@@ -78,6 +83,15 @@ Track task switches per owner visit, time spent waiting for peers and host
 service latency separately. Compare performance only against a separate
 build of `main`. Keep the existing join while resources still have round-scoped
 lifetimes. Resume filesystem expansion below as the scheduling protocols land.
+
+### After B28
+
+Follow the [independent worker plan](native-rust-workers.md). The first
+end-to-end milestone holds a real host reply while its requesting lane
+executes a different guest, a peer continues, and Rust handles the reply
+without a managed scheduling pass. A second milestone runs Binder IPC
+with the managed service loop deliberately stalled. Require both on Native
+and Browser. Keep the filesystem provider work under FS-29.
 
 ### Shared Rust vCPU runtime
 
@@ -275,7 +289,7 @@ Do not serialize path resolution or cache hits through that worker.
 | 20 | Unify file-backed mmap faults, dirty tracking and writeback | Race faults with truncate, unmap, fork, msync and final close. Preserve writes that race an older flush |
 | 21a | Submit protected, one-page positioned reads from AArch64 vCPUs | Check descriptor reuse, destination protection, signal restart, exit and checkpoint admission |
 | 21b (deferred) | Extend submission to partial and multi-page reads. Give shared offsets a versioned lease before extending read | Measure the owner path, test short transfers and lseek races, and verify a live multi-vCPU checkpoint with pending I/O before widening grants |
-| 29 | Migrate remaining filesystem providers including procfs, devpts and FUSE | Validate guest boot, cancellation, checkpoint and restore across providers |
+| FS-29 | Migrate remaining filesystem providers including procfs, devpts and FUSE | Validate guest boot, cancellation, checkpoint and restore across providers |
 
 Never retain guest pointers across suspension. Revalidate the destination and
 file identity before publishing data. Bound queued and active resources, keep
@@ -341,9 +355,11 @@ migrated state directly. The three columns advance independently. See the owners
 
 ## Ownership audit
 
-- **Scheduling** — Resident workers can claim one additional ordinary
-  AArch64 task per lane from a generation-checked, owner-approved prefix.
-  Global admission, per-slice host callbacks and the cohort join remain.
+- **Scheduling** — At B28, Rust retires individual lane jobs and can
+  resubmit eligible tasks within a managed submission. Managed selection,
+  round-scoped grants and the final rendezvous still limit independence.
+  [B29–B38](native-rust-workers.md) moves selection, service completion,
+  Binder and resource ownership into Rust and removes that dependency.
 - **VFS** — The Native Rust path covers name resolution and mutation
   policy, directory iteration, mount and inode lifetimes, open descriptions,
   task file tables, descriptor reuse, offset serialization, generic transfer
