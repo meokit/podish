@@ -131,7 +131,7 @@ python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp -
 
 ## 实现和边界
 
-- [托管调度器](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs) 复用 Native 的任务选择、地址空间同步和退出处理。一个模拟器 Worker 执行通道 0，另有最多三个常驻 pthread。[启动配置](../Podish.Browser/native/browser-smp.targets) 使用带指纹的原生模块 URL，在运行时初始化时按 URL 的 vCPU 数预热 N−1 个 pthread Worker。Android 默认创建一个额外的 CPU Worker，单核不创建。无效参数回退到产品默认值。
+- [托管调度器](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs) 复用 Native 的任务选择、地址空间同步和退出处理。AArch64 多核模式下，宿主 Worker 负责调度和驱动服务，通道 0 也使用独立的 pthread。[启动配置](../Podish.Browser/native/browser-smp.targets) 使用带指纹的原生模块 URL，按请求的 2 到 4 个 vCPU 预热等量的 Worker，每个线程预留 4 MiB 栈空间。单核和 i386 不创建 vCPU Worker。
 - 单 vCPU 直接执行普通时间片，不轮询并行轮次的停止标志。独占执行的 Wasm JIT 用普通访存，DMB 和 DSB 保留指令计数但不生成屏障。并行路径仍使用原子访存并交给解释器处理屏障。ISB 继续触发重新取指。
 - [执行池](../libfibercpu/src/browser_smp.cpp) 在发布工作及回收结果时用原子序列号交接。短暂自旋后使用 Wasm wait/notify。每通道每轮最多约 600 万条指令，每 16,384 条轮询停止标志和 IRQ 序列，每 32,768 条检查 2 ms 时间目标。单次编译或宿主调度可造成超时。命中 Rust 直接入口的普通返回继续执行本通道。回退、等待及需要交付唤醒时先停轮，只有调度线程能进入托管代码。SVC 已推进 PC，缺页和需要串行化的原子指令保持原 PC，在调度线程重试一次。
 - [Wasm JIT](../libfibercpu/src/jit/arm_direct_jit.cpp) 按地址空间和执行通道隔离块缓存。每个 Worker 首次编译时按 `WasmJitBatchSlots` 在自己的函数表上保留动态槽，同步安装热点块。未指定时每通道 1,024 个槽，[Android 设备策略](../spec/android/device-v1.json) 指定 4,096。显式设置需启用 `WasmJitBatch=1`，范围为 256 到 32,768。此设置不改变 JS 模块 LRU 容量。清除映射、回收缓存和销毁线程池时解除块与槽的关联。并行路径不共享动态表索引，不使用单线程异步批量安装。Linux 使用 region，Android 沿用设备策略的 exact 配置。

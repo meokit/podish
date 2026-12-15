@@ -56,9 +56,9 @@ per-syscall profile to select further parallel operations for real workloads.
 
 Use [one Rust vCPU runtime](#shared-rust-vcpu-runtime) for Native and Browser.
 A vCPU should be able to park its current guest task and run another eligible
-task while unrelated vCPUs continue. Keep lane zero on the current owner
-during the pool migration. Separate host work from guest execution in batch
-25 and measure its CPU cost separately.
+task while unrelated vCPUs continue. The host services asynchronous driver
+requests. Each lane in an SMP pool, including lane zero, has a dedicated
+thread. Measure host CPU cost separately from guest work.
 
 | Batch | Deliverable | Evidence required |
 | --- | --- | --- |
@@ -69,10 +69,10 @@ during the pool migration. Separate host work from guest execution in batch
 | 23d (landed) | Move thread creation, dispatch and teardown into the shared Rust pool on both platforms | The managed thread pool and C++ pthread owner are gone. Chrome probes cover JIT module reuse, startup rollback and teardown |
 | 23e (landed) | Share ready leases and bounded per-CPU dispatch for eligible AArch64 tasks | The switch guest records two worker TIDs with positive work on one lane in one submission on Chrome and NativeAOT at 2, 3 and 4 vCPUs. Each cohort still joins |
 | 24 (landed) | Park and resume Rust syscall operations by task and operation ID | Tests race registration, wake, retirement and TID reuse. Browser guests exercise delayed OPFS, signal restart, exit and live checkpoint restore |
-| 25 | Queue managed driver calls to a host service with owned arguments and asynchronous replies. Separate lane zero from the host service for SMP | Stall one driver and show unrelated lanes still retire instructions. Check cancellation, saturation, CPU cost, pool capacity and shutdown |
-| 26 | Move timer expiry, signal delivery and exit coordination to Rust safe points | Exercise targeted and process signals, restart, timer ordering, thread group exit and TID reuse |
-| 27 | Protect concurrent MM changes with page pins, deferred reclamation and cross-vCPU translation invalidation | Race faults and native execution with unmap, fork, protection, JIT invalidation and page reuse |
-| 28 | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing, urgent stop and multi-vCPU checkpoint and restore under load |
+| 25 (async ioctl and SMP pool landed) | The host service owns queued async driver calls and each SMP lane has a dedicated thread | A guest exits while an ioctl remains pending. Tests exercise cancellation, saturation, partial startup, full four-worker capacity and teardown. Measure host CPU cost separately |
+| 26 (shared wheel landed, signal integration in progress) | Move timer expiry, signal delivery and exit coordination to Rust safe points | Exercise targeted and process signals, restart, timer ordering, thread group exit and TID reuse |
+| 27 (in review) | Protect concurrent MM changes with page pins, deferred reclamation and cross-vCPU translation invalidation | Race faults and native execution with unmap, fork, protection, JIT invalidation and page reuse |
+| 28 (completion queue landed, dispatch in progress) | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing, urgent stop and multi-vCPU checkpoint and restore under load |
 
 Track task switches per owner visit, time spent waiting for peers and host
 service latency separately. Compare performance only against a separate
@@ -121,14 +121,30 @@ affinity, per-thread checksums and charged work for both tasks. An offered
 lease alone does not establish a switch. This probe leaves the separate
 question of independent lane retirement to batch 28.
 
-**Pool size.** For 23a–23e, run the same Rust dispatch step on the owner
-for lane zero and start N−1 peers. Keep [prewarming](../Podish.Browser/native/smp-worker.js)
-and [strict pool capacity](../Podish.Browser/native/browser-smp.targets)
-in sync. For batch 25 SMP, prewarm N peers before detaching lane zero,
-including the four-vCPU case. Report the extra thread, stack and idle cost.
-Preserve the single-vCPU inline path and Browser i386 single-core support.
-Keep OPFS handles, JS event processing and blocking host I/O on their own
-service paths. They must never occupy a parked vCPU waiting for a reply.
+**Pool size.** Native SMP starts N named Rust threads. Browser SMP uses
+[prewarming](../Podish.Browser/native/smp-worker.js) to make N pthreads
+available before synchronous startup. The [strict pool](../Podish.Browser/native/browser-smp.targets)
+reserves a 4 MiB stack per pthread. Moving lane zero off the owner adds
+one Worker and one stack reservation, including at four vCPUs. The single
+vCPU path stays inline. Browser i386 still runs single-core. OPFS handles
+remain on the I/O worker. The standalone Chrome test checks pool occupancy,
+partial startup rollback, lane-zero JIT reuse and idle shutdown.
+
+**Managed drivers.** The [host service](../Fiberish.Core/Core/KernelScheduler.HostService.cs)
+retains file and task references. The [Rust FIFO](../Fiberish.Kernel/src/host_service.rs)
+owns up to 16 tickets including the active request. One driver runs at a
+time. The scheduler starts the call outside the queue lock. A pending
+ValueTask lets other guests run. Synchronous driver work before yielding
+can still occupy the host. Binder keeps its checkpointable wait protocol.
+[Queue tests](../Fiberish.Tests/Core/HostDriverQueueTests.cs) use a real
+guest ioctl and hold its reply until a second guest exits.
+
+**Independent completion.** A [pool ticket](../Fiberish.Kernel/src/resident/pool/completion.rs)
+identifies the pool, lane and submission generation. The next submission
+requires consumption of the previous completion. A quiescence request
+closes admission while the owner drains outstanding tickets. Pool tests
+exercise retirement and resubmission with a held sibling. Production
+acceptance also requires observing this sequence through the CPU adapters.
 
 **Execution boundary.** Implement one versioned slice request and result
 contract with target-specific CPU entry points. Include task identity,

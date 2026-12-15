@@ -504,8 +504,8 @@ JIT modules. A resume must match the pool, lane and suspended step. A failed
 lane closes admission and wakes waiting siblings. Shutdown joins the peers
 before releasing their state.
 
-At the batch 23 boundary, the scheduler selects the primary tasks and
-executes lane zero inline. The [Native adapter](../Fiberish.Kernel/src/resident/cpu.rs)
+The scheduler selects primary tasks. Since batch 25 every lane in an SMP
+pool runs on a dedicated thread. Single-vCPU execution stays inline. The [Native adapter](../Fiberish.Kernel/src/resident/cpu.rs)
 and [Browser adapter](../Fiberish.Kernel/src/resident/browser.rs) drive the
 [CPU slice ABI](../libfibercpu/src/cpu_slice.h) outside the pool lock.
 Native retains event callbacks for supported faults and interrupts.
