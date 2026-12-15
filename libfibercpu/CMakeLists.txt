@@ -1353,3 +1353,20 @@ foreach(_standalone_target IN ITEMS
         smp_probe)
     fibercpu_link_standalone_kernel(${_standalone_target})
 endforeach()
+
+if(NOT EMSCRIPTEN AND FIBERCPU_TEST_AARCH64 AND FIBERCPU_TEST_I386_SMP AND
+   FIBERCPU_GUEST_AARCH64 AND FIBERCPU_GUEST_I386 AND FIBERCPU_AARCH64_SMP AND FIBERCPU_I386_SMP)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    foreach(_tlb_kind IN ITEMS api bridge core_lifetime shootdown)
+        set(_tlb_test "fibercpu_tlb_${_tlb_kind}_test")
+        add_executable(${_tlb_test} "../tests/native/tlb_${_tlb_kind}_test.cpp")
+        target_compile_definitions(${_tlb_test} PRIVATE
+            $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
+        target_include_directories(${_tlb_test} PRIVATE src)
+        target_link_libraries(${_tlb_test} PRIVATE fibercpu Threads::Threads)
+        add_test(NAME "tlb_${_tlb_kind}" COMMAND ${_tlb_test})
+        set_tests_properties("tlb_${_tlb_kind}" PROPERTIES TIMEOUT 60)
+        fibercpu_link_standalone_kernel(${_tlb_test})
+    endforeach()
+endif()

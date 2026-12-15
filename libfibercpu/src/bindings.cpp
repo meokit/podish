@@ -205,6 +205,12 @@ static size_t CollectArmMappedPages(EmuState* state, uint64_t address, uint64_t 
 }
 #endif
 
+static std::unique_ptr<EmuState> CreateValidEmuState() {
+    std::unique_ptr<EmuState> owner(new (std::nothrow) EmuState());
+    if (!owner || !owner->mmu.core_handle()) return nullptr;
+    return owner;
+}
+
 extern "C" {
 
 // ----------------------------------------------------------------------------
@@ -353,6 +359,7 @@ EmuState* X86_Create() { return X86_CreateWithOptions(0); }
 EmuState* X86_CreateForRun(const X86_RunContext* run) {
     if (!run) return nullptr;
     auto* state = X86_Create();
+    if (!state) return nullptr;
     auto& cache = state->mmu.code_cache();
     cache.SetBlockBudgetBytes(run->options->block_cache_bytes);
     cache.run_options = run->options;
@@ -371,7 +378,9 @@ EmuState* X86_CreateWithOptions(uint32_t options) {
 #endif
     }
 
-    EmuState* state = new EmuState();
+    auto owner = CreateValidEmuState();
+    if (!owner) return nullptr;
+    EmuState* state = owner.get();
     // Zero entire context first
     state->ctx = {};
 
@@ -393,13 +402,17 @@ EmuState* X86_CreateWithOptions(uint32_t options) {
 
     state->tsc_start_time = std::chrono::steady_clock::now();
 
-    return state;
+    return owner.release();
 }
 
 EmuState* X86_Clone(EmuState* parent, int share_mem) {
     if (!parent) return nullptr;
+    auto* const parent_core = parent->mmu.core_handle();
+    if (!parent_core) return nullptr;
 
-    EmuState* state = new EmuState();
+    auto owner = CreateValidEmuState();
+    if (!owner) return nullptr;
+    EmuState* state = owner.get();
 
     // 1. Copy Context (Registers, Segments, etc.)
     state->ctx = parent->ctx;
@@ -418,11 +431,16 @@ EmuState* X86_Clone(EmuState* parent, int share_mem) {
     // 2. Memory Handling
     if (share_mem) {
         // Shared Memory (CLONE_VM) -> Threads
-        (void)state->mmu.attach_core(parent->mmu.core_handle(), true);
+        if (!state->mmu.attach_core(parent_core, true)) return nullptr;
     } else {
         // Independent Memory (Fork)
         // The child borrows the same backing pages through its own page table.
-        (void)state->mmu.attach_core(mem::Mmu::CloneCoreMappings(parent->mmu.core_handle()), false);
+        auto* cloned_core = mem::Mmu::CloneCoreMappings(parent_core);
+        if (!cloned_core) return nullptr;
+        if (!state->mmu.attach_core(cloned_core, false)) {
+            mem::Mmu::ReleaseCore(cloned_core);
+            return nullptr;
+        }
     }
 
     // 3. Set Callbacks (Bridge to same handlers, but new 'state' passed)
@@ -465,7 +483,7 @@ EmuState* X86_Clone(EmuState* parent, int share_mem) {
     state->log_callback = parent->log_callback;
     state->log_userdata = parent->log_userdata;
 
-    return state;
+    return owner.release();
 }
 
 int X86_Destroy(EmuState* state) {
@@ -708,13 +726,20 @@ void X86_MemProtect(EmuState* state, uint32_t addr, uint32_t size, uint8_t perms
 
 static X86_MmuHandle* X86_NewMmuHandle(mem::MmuCore* core, bool add_ref) {
     if (!core) return nullptr;
+    auto* handle = new (std::nothrow) X86_MmuHandle();
+    if (!handle) return nullptr;
     if (add_ref) mem::Mmu::RetainCore(core);
-    auto* handle = new X86_MmuHandle();
     handle->core = core;
     return handle;
 }
 
-X86_MmuHandle* X86_MmuCreateEmpty() { return X86_NewMmuHandle(mem::Mmu::CreateEmptyCore(), false); }
+X86_MmuHandle* X86_MmuCreateEmpty() {
+    auto* core = mem::Mmu::CreateEmptyCore();
+    if (!core) return nullptr;
+    auto* handle = X86_NewMmuHandle(core, false);
+    if (!handle) mem::Mmu::ReleaseCore(core);
+    return handle;
+}
 
 X86_MmuHandle* X86_MmuRetain(X86_MmuHandle* mmu) {
     if (!mmu || !mmu->core) return nullptr;
@@ -740,9 +765,15 @@ X86_MmuHandle* X86_EngineGetMmu(EmuState* state) {
 
 X86_MmuHandle* X86_EngineDetachMmu(EmuState* state) {
     if (!state) return nullptr;
+    auto* handle = new (std::nothrow) X86_MmuHandle();
+    if (!handle) return nullptr;
     auto* detached_core = state->mmu.detach_core();
-    if (!detached_core) return nullptr;
-    return X86_NewMmuHandle(detached_core, false);
+    if (!detached_core) {
+        delete handle;
+        return nullptr;
+    }
+    handle->core = detached_core;
+    return handle;
 }
 
 int X86_EngineAttachMmu(EmuState* state, X86_MmuHandle* mmu) {
@@ -782,7 +813,6 @@ void X86_MemWrite(EmuState* state, uint32_t addr, const uint8_t* data, uint32_t 
 #endif
 
     state->mmu.sync_runtime_tlb_shootdowns();
-    [[maybe_unused]] auto runtime_tlb_batch = state->mmu.scoped_runtime_tlb_publish_batch();
     for (uint32_t i = 0; i < size; ++i) {
         // TODO: We need a way to notify the write is failed
         (void)state->mmu.write_no_utlb<uint8_t>(addr + i, data[i]);
@@ -1046,7 +1076,6 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     state->intercept_exec_write_for_smc = false;
 
     state->mmu.sync_runtime_tlb_shootdowns();
-    [[maybe_unused]] auto runtime_tlb_batch = state->mmu.scoped_runtime_tlb_publish_batch();
 
     while (state->status == EmuStatus::Running) {
 #if FIBERCPU_I386_NATIVE_JIT
@@ -1283,8 +1312,15 @@ int X86_CanRunCooperativePair(EmuState* first, EmuState* second, X86_ParallelMem
         return 0;
     const auto* first_core = first->mmu.core_handle();
     const auto* second_core = second->mmu.core_handle();
-    const auto first_seq = first_core->runtime_tlb_shootdown_ring.write_seq;
-    const auto second_seq = second_core->runtime_tlb_shootdown_ring.write_seq;
+    FkTlbCursorV1 first_cursor{};
+    FkTlbCursorV1 second_cursor{};
+    if (!first_core->runtime_tlb_log.cursor(first_cursor) || !second_core->runtime_tlb_log.cursor(second_cursor)) {
+        stamp->compatible = 0;
+        stamp->exclusive_data = 0;
+        return 0;
+    }
+    const auto first_seq = first_cursor.sequence;
+    const auto second_seq = second_cursor.sequence;
     if (first_core == second_core) {
         *stamp = {first_core->identity, first_seq, second_core->identity, second_seq, 1, 0};
         return 1;
@@ -1554,8 +1590,14 @@ int AArch64_CanShareI386Slice(EmuState* arm, EmuState* i386, AArch64_MixedMemory
     const auto* arm_core = arm->mmu.core_handle();
     const auto* i386_core = i386->mmu.core_handle();
     if (!arm_core || !i386_core || arm_core == i386_core) return 0;
-    const auto arm_seq = arm_core->runtime_tlb_shootdown_ring.write_seq;
-    const auto i386_seq = i386_core->runtime_tlb_shootdown_ring.write_seq;
+    FkTlbCursorV1 arm_cursor{};
+    FkTlbCursorV1 i386_cursor{};
+    if (!arm_core->runtime_tlb_log.cursor(arm_cursor) || !i386_core->runtime_tlb_log.cursor(i386_cursor)) {
+        stamp->compatible = 0;
+        return 0;
+    }
+    const auto arm_seq = arm_cursor.sequence;
+    const auto i386_seq = i386_cursor.sequence;
     if (stamp->arm_identity == arm_core->identity && stamp->arm_mapping_sequence == arm_seq &&
         stamp->i386_identity == i386_core->identity && stamp->i386_mapping_sequence == i386_seq)
         return stamp->compatible;
@@ -1793,7 +1835,6 @@ int X86_Step(EmuState* state) {
     state->intercept_exec_write_for_smc = true;
 
     state->mmu.sync_runtime_tlb_shootdowns();
-    [[maybe_unused]] auto runtime_tlb_batch = state->mmu.scoped_runtime_tlb_publish_batch();
 
 #if FIBERCPU_I386_SMP
     state->rep_allowance = rep_allowance;

@@ -235,9 +235,9 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 [独立并发测试](../Fiberish.Kernel/src/tlb/acceptance.rs)让 2 个和 4 个写者分两轮发布，按每批返回的序号重建完整顺序，逐项核对并发读取、中间快照和最后追赶的结果。可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib tlb::` 复现。这组测试只验证日志，尚未覆盖引擎对数据页权限的实际刷新。
 
-### B32e 将数据 TLB 失效日志接入生产路径的方案
+### B32e 数据 TLB 失效日志的生产接入
 
-生产代码目前仍使用 [MmuCore 的 C++ 环形日志](../libfibercpu/src/mem/mmu.h)。切换前保留现有映射写入限制。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。
+[MmuCore](../libfibercpu/src/mem/mmu.h) 通过 V1 函数表使用 Rust 日志。现有映射写入限制继续生效。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。
 
 **链接与初始化。** [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)已提供带版本和大小的 C 函数表，`libfibercpu` 已提供安装入口。各宿主须在首次创建 `MmuCore` 前完成安装。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，回调代码的生命周期须覆盖所有核心。
 
@@ -269,13 +269,13 @@ c++ -std=c++23 -DNDEBUG -O2 -Ilibfibercpu/src tests/native/tlb_api_test.cpp \
 Fiberish.Netstack/target/release/tlb_api_test
 ```
 
-[Chrome 探针](../tests/browser/smp/run.py)每次启动须恰好输出一条 `[b32] tlb api v1 ok`。该标记只证明函数表可用。数据页访问权限仍需在引擎接入后按 B32e 验证。
+[Chrome 探针](../tests/browser/smp/run.py)每次启动须恰好输出一条 `[b32] tlb api v1 ok`。该标记只证明函数表可用。引擎对数据页权限的处理按 B32e 单独验证。
 
 ### B32i 安装函数表与管理日志句柄
 
 [安装入口](../libfibercpu/src/mem/tlb_bridge.cpp) `X86_SetTlbApiV1` 先校验地址和 8 字节表头。版本和大小匹配后，调用方须提供完整、只读且已初始化的表。入口检查六个函数指针，在锁内复制一次并发布。首次安装和按字段相同的重复安装返回 1，替换或无效输入返回 0，已发布的表保持不变。宿主可通过 `X86_TlbApiInstalled` 查询安装状态。CPU 动态库无需直接链接 Rust 入口。
 
-[RuntimeTlbLog](../libfibercpu/src/mem/tlb_bridge.h) 实例独占一个日志句柄，禁止复制或移动。构造时表缺失或创建失败的实例一直无效，后续安装不会补建句柄。调用方需先结束所有并发读写，再销毁实例。发布操作不推进本地读取游标。把实例放入 `MmuCore` 并替换原有环形日志仍待完成。
+[RuntimeTlbLog](../libfibercpu/src/mem/tlb_bridge.h) 实例独占一个日志句柄，禁止复制或移动。构造时表缺失或创建失败的实例一直无效，后续安装不会补建句柄。调用方需先结束所有并发读写，再销毁实例。发布操作不推进本地读取游标。
 
 ### B32j 并发安装与日志生命周期验收
 
@@ -310,6 +310,34 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 ```
 
 配置时可用 `-DFIBERCPU_NETSTACK_LIBRARY=/absolute/path/to/libfiberish_netstack.dylib` 指定已有的 macOS 动态库。交叉编译独立程序时须指定目标平台的库。独立 Emscripten 可执行文件需要具有匹配线程和共享内存配置的 `libfiberish_netstack.a`。Browser 的 `smp_probe` 是静态库，由 [Probe.csproj](../tests/browser/smp/Probe.csproj) 在最终链接时提供 Rust 归档。[探针入口](../tests/browser/smp/probe.cpp)在首个引擎测试前完成安装，每次运行 Chrome 应恰好出现一条 `[b32] tlb installed before engines`。
+
+### B32l、B32m、B32n 核心生命周期和失效交付
+
+创建引擎或空 MMU 时必须取得有效的 Rust 日志。共享地址空间的引擎共用日志，独立克隆获得新日志。分离前先为引擎准备替代核心，失败时保留旧核心、映射和引用。外部 MMU 句柄仍可在引擎销毁后持有原日志，直到最后一次释放。
+
+[生命周期测试](../tests/native/tlb_core_lifetime_test.cpp)在独立进程中先验证未安装函数表时拒绝创建，再包装真实 Rust 回调，逐个拒绝克隆期间的日志创建请求。测试检查 i386 和 AArch64 高地址映射、失败后的重试、分离回滚和最后一个引用的释放。
+
+两个架构共用读取逻辑。身份和序号均未变化时只查询游标。发现变化后读取快照，应用失效再推进游标。读取失败时清空本地 TLB 并保留原游标，兼容性查询失败时拒绝并行执行。若失效记录发布失败，进程会终止，防止其他引擎继续使用旧映射。日志发布成功也无法证明其他引擎已经完成刷新。
+
+### B32o 验证共享地址空间的数据 TLB 失效
+
+[双架构测试](../tests/native/tlb_shootdown_test.cpp)让两个引擎共享一个 MMU 核心。一个引擎修改高地址页面的权限、替换映射或解除映射，另一个执行真实的 i386 或 AArch64 读写指令，核对读值、宿主页内容和故障地址。重新挂接前，测试还在临时核心上用同一虚拟地址访问另一份数据，确保切回时能识别旧翻译。
+
+测试通过函数表调用真实的 Rust 日志。在写入者同步后、发布前插入另一条失效记录，要求写入者随后按序读到两条记录。测试还直接向日志发布页面，验证落后 1024 页时逐页失效，落后 1025 页或跨过全量刷新标记时清空本地 TLB，随后能恢复逐页处理。这里用单线程控制事件顺序，并发修改页表和旧映射回收仍需单独验证。
+
+### B32p 用独立进程复测 TLB
+
+[原生 CTest](../libfibercpu/CMakeLists.txt) 在同时启用两个架构、两种 SMP 和两组测试时注册四项 TLB 测试。每项都拥有独立的函数表安装状态，单架构和 Emscripten 构建不注册这些目标。可从仓库根目录运行以下命令。
+
+```sh
+cmake -G Ninja -S libfibercpu -B build/tlb -DCMAKE_BUILD_TYPE=Release \
+    -DFIBERCPU_GUEST_I386=ON -DFIBERCPU_GUEST_AARCH64=ON \
+    -DFIBERCPU_I386_SMP=ON -DFIBERCPU_AARCH64_SMP=ON \
+    -DFIBERCPU_TEST_I386_SMP=ON -DFIBERCPU_TEST_AARCH64=ON
+cmake --build build/tlb --target fibercpu_tlb_api_test fibercpu_tlb_bridge_test \
+    fibercpu_tlb_core_lifetime_test fibercpu_tlb_shootdown_test
+ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
+```
 
 ### B33a 宿主请求的启动与完成
 

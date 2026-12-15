@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mem/tlb.h"
+#include "mem/tlb_api.h"
 
 namespace fiberish {
 struct EmuState;
@@ -16,8 +17,7 @@ struct ArmMmuRuntime {
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     ArmFlatTlb flat_tlb;
 #endif
-    uintptr_t identity = 0;
-    uint64_t tlb_read_seq = 0;
+    FkTlbCursorV1 tlb_cursor{};
     ArmFaultHandler fault_handler = nullptr;
     void* fault_userdata = nullptr;
     ArmMemHook mem_hook = nullptr;

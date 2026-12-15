@@ -1,13 +1,12 @@
 //! Safe Rust TLB invalidation log shared by Native and Browser.
 //!
-//! Intended to replace the C++ `MmuCore::RuntimeTlbShootdownRing`, which is
-//! still the production path until C++/FFI integration lands. The log keeps a
+//! Each C++ `MmuCore` owns one log through the V1 table. The log keeps a
 //! fixed ring of exact 32-bit per-core tokens (i386 aligned address or AArch64
 //! tag). Each writer publishes a contiguous run of sequences; readers keep a
 //! local cursor and apply all changes through `TlbRead::through` before
 //! adopting it. A publication's returned cursor is that publication's position
-//! only: it never advances any reader cursor and is not a substitute for
-//! consuming changes published by concurrent siblings. A foreign or future
+//! only. Each reader must still consume changes published by concurrent
+//! siblings before advancing its cursor. A foreign or future
 //! cursor, a full flush after the cursor, a lag above [`TLB_CAPACITY`], or an
 //! output buffer too short for every page yields [`TlbChange::FlushAll`] at a
 //! coherent current cursor without touching the output. Publications preserve

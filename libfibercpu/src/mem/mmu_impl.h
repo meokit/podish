@@ -36,7 +36,6 @@ inline bool Mmu::prepare_i386_parallel_code_cache(int lane_count) {
     for (auto& lane : core_->i386_lane_code_caches) lane.cache.reset();
     core_->i386_lane_count = lane_count;
     if (first_parallel_use) {
-        const auto batch = scoped_runtime_tlb_publish_batch();
         // Writes to any executable backing must be replayed by the owner,
         // including code never decoded by the serial cache.
         for (const auto& [backing, aliases] : core_->host_page_aliases)
@@ -83,7 +82,6 @@ inline void Mmu::publish_i386_claim(HostAddr page, bool active) {
     const auto backing = reinterpret_cast<uintptr_t>(page);
     const auto entry = core_->host_page_aliases.find(backing);
     if (entry == core_->host_page_aliases.end() || !core_->page_directory) return;
-    auto batch = scoped_runtime_tlb_publish_batch();
     const auto* dir = current_page_directory();
     // The owner joins the lanes before this change. Each engine consumes the
     // shootdown before either ordinary or compiled execution reuses its TLB.
@@ -91,7 +89,7 @@ inline void Mmu::publish_i386_claim(HostAddr page, bool active) {
         auto& perm = dir->l1_directory[address >> 22]->permissions[(address >> 12) & 0x3ff];
         perm = active ? perm | Property::I386PrivateClaim : perm & ~Property::I386PrivateClaim;
         tlb.flush_page(address);
-        publish_runtime_tlb_flush_deduped(address);
+        publish_runtime_tlb_flush_page(address);
     }
 }
 

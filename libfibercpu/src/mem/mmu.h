@@ -1,8 +1,9 @@
 #pragma once
 #include <ankerl/unordered_dense.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <bitset>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -29,6 +30,7 @@
 #endif
 #include "mem/page_region.h"
 #include "mem/tlb.h"
+#include "mem/tlb_bridge.h"
 #include "mem/types.h"
 #include "runtime_options.h"
 
@@ -867,6 +869,54 @@ struct CodeCacheState {
     }
 };
 
+namespace runtime_tlb_detail {
+
+inline void publish_pages(const fiberish::RuntimeTlbLog& log, std::span<const uint32_t> pages) {
+    if (!log.publish_pages(pages)) std::abort();
+}
+
+inline void publish_all(const fiberish::RuntimeTlbLog& log) {
+    if (!log.publish_all()) std::abort();
+}
+
+template <typename FlushAll, typename FlushPage>
+FIBERCPU_COLD_NOINLINE void read_changes(const fiberish::RuntimeTlbLog& log, FkTlbCursorV1& cursor,
+                                         FlushAll&& flush_all, FlushPage&& flush_page) {
+    std::array<uint32_t, FkTlbCapacityV1> pages{};
+    FkTlbReadV1 read{};
+    if (!log.read_since(cursor, std::span<uint32_t>(pages), read)) {
+        flush_all();
+        return;
+    }
+    if (read.change == FkTlbChangePagesV1) {
+        if (read.count > pages.size()) {
+            flush_all();
+            return;
+        }
+        for (uint32_t index = 0; index < read.count; ++index) flush_page(pages[index]);
+    } else if (read.change == FkTlbChangeFlushAllV1) {
+        flush_all();
+    } else if (read.change != FkTlbChangeUnchangedV1) {
+        flush_all();
+        return;
+    }
+    cursor = read.through;
+}
+
+template <typename FlushAll, typename FlushPage>
+FORCE_INLINE void sync(const fiberish::RuntimeTlbLog& log, FkTlbCursorV1& cursor, FlushAll&& flush_all,
+                       FlushPage&& flush_page) {
+    FkTlbCursorV1 current{};
+    if (!log.cursor(current)) {
+        flush_all();
+        return;
+    }
+    if (cursor.identity == current.identity && cursor.sequence == current.sequence) return;
+    read_changes(log, cursor, flush_all, flush_page);
+}
+
+}  // namespace runtime_tlb_detail
+
 struct MmuCore {
     struct GuestPageSet {
         static constexpr uint32_t InlineCapacity = 2;
@@ -1118,12 +1168,6 @@ struct MmuCore {
 #endif
         GuestPageSet guest_pages;
     };
-    struct RuntimeTlbShootdownRing {
-        static constexpr size_t kCapacity = 1024;
-
-        std::array<uint32_t, kCapacity> guest_pages{};
-        uint64_t write_seq = 0;
-    };
     ankerl::unordered_dense::map<uintptr_t, HostPageAliases> host_page_aliases;
 #if FIBERCPU_I386_PRIVATE_CLAIMS
     // Owner-created sparse table. Zero denotes a permanently shared address.
@@ -1137,7 +1181,7 @@ struct MmuCore {
         return it != i386_private_claims.end() && it->second != 0;
     }
 #endif
-    RuntimeTlbShootdownRing runtime_tlb_shootdown_ring;
+    RuntimeTlbLog runtime_tlb_log;
 #if FIBERCPU_GUEST_AARCH64
     // When page_directory is active, retain only the ARM-only high mappings.
     std::unique_ptr<ArmPageTable> arm_pages;
@@ -1173,9 +1217,7 @@ private:
     };
     mutable std::array<BlockLookupCacheEntry, BlockLookupCacheSize> block_lookup_cache{};
     mutable uint64_t seen_code_cache_generation_ = 0;
-    uint64_t runtime_tlb_read_seq = 0;
-    uint64_t runtime_tlb_publish_begin_seq = 0;
-    uint32_t runtime_tlb_publish_batch_depth = 0;
+    FkTlbCursorV1 runtime_tlb_cursor{};
 
     // Callbacks
     FaultHandler fault_handler = nullptr;
@@ -1237,35 +1279,6 @@ private:
 #endif
 
 public:
-    class RuntimeTlbPublishBatchScope {
-    public:
-        explicit RuntimeTlbPublishBatchScope(Mmu* mmu) : mmu_(mmu) {
-            if (mmu_ != nullptr) mmu_->begin_runtime_tlb_publish_batch();
-        }
-
-        RuntimeTlbPublishBatchScope(const RuntimeTlbPublishBatchScope&) = delete;
-        RuntimeTlbPublishBatchScope& operator=(const RuntimeTlbPublishBatchScope&) = delete;
-
-        RuntimeTlbPublishBatchScope(RuntimeTlbPublishBatchScope&& other) noexcept : mmu_(other.mmu_) {
-            other.mmu_ = nullptr;
-        }
-
-        RuntimeTlbPublishBatchScope& operator=(RuntimeTlbPublishBatchScope&& other) noexcept {
-            if (this == &other) return *this;
-            if (mmu_ != nullptr) mmu_->end_runtime_tlb_publish_batch();
-            mmu_ = other.mmu_;
-            other.mmu_ = nullptr;
-            return *this;
-        }
-
-        ~RuntimeTlbPublishBatchScope() {
-            if (mmu_ != nullptr) mmu_->end_runtime_tlb_publish_batch();
-        }
-
-    private:
-        Mmu* mmu_ = nullptr;
-    };
-
     void remove_host_page_alias(GuestAddr guest_page, HostAddr page, Property perms
 #if FIBERCPU_I386_PRIVATE_CLAIMS
                                 ,
@@ -1353,7 +1366,7 @@ public:
             chunk->permissions[l2_idx] = perms;
             if (!is_write_alias) continue;
             tlb.flush_page(guest_page);
-            publish_runtime_tlb_flush_deduped(guest_page);
+            publish_runtime_tlb_flush_page(guest_page);
         }
     }
 
@@ -1559,7 +1572,12 @@ private:
     }
 
     static MmuCore* create_core(std::unique_ptr<PageDirectory> page_directory, const MmuCore* parent = nullptr) {
-        auto* core = new MmuCore();
+        auto* core = new (std::nothrow) MmuCore();
+        if (!core) return nullptr;
+        if (!core->runtime_tlb_log.valid()) {
+            delete core;
+            return nullptr;
+        }
         core->page_directory = std::move(page_directory);
         core->identity = next_identity();
         core->state_flags = 0;
@@ -1568,6 +1586,12 @@ private:
             core->code_cache.run_options = parent->code_cache.run_options;
         }
         return core;
+    }
+
+    static MmuCore* create_empty_core(const MmuCore* parent = nullptr) {
+        auto directory = std::unique_ptr<PageDirectory>(new (std::nothrow) PageDirectory());
+        if (!directory) return nullptr;
+        return create_core(std::move(directory), parent);
     }
 
     static void retain_core(MmuCore* core) {
@@ -1582,107 +1606,56 @@ private:
         }
     }
 
+    // Requires an empty local TLB before adopting the current core baseline.
+    // The moved-from state has no core and still clears its own stale TLB.
     void reset_runtime_tlb_tracking() {
-        const uint64_t write_seq = core_ ? core_->runtime_tlb_shootdown_ring.write_seq : 0;
-        runtime_tlb_read_seq = write_seq;
-        runtime_tlb_publish_begin_seq = write_seq;
-        runtime_tlb_publish_batch_depth = 0;
-    }
-
-    void begin_runtime_tlb_publish_batch() {
-        if (runtime_tlb_publish_batch_depth++ == 0) {
-            runtime_tlb_publish_begin_seq = core_ ? core_->runtime_tlb_shootdown_ring.write_seq : 0;
+        runtime_tlb_cursor = {};
+        if (!core_) {
+            tlb.flush();
+            return;
         }
+        FkTlbCursorV1 current{};
+        if (core_->runtime_tlb_log.cursor(current)) runtime_tlb_cursor = current;
     }
 
-    void end_runtime_tlb_publish_batch() {
-        if (runtime_tlb_publish_batch_depth == 0) return;
-        runtime_tlb_publish_batch_depth--;
-        if (runtime_tlb_publish_batch_depth == 0) {
-            runtime_tlb_publish_begin_seq = core_ ? core_->runtime_tlb_shootdown_ring.write_seq : 0;
-        }
-    }
-
-    void publish_runtime_tlb_flush_deduped(uint32_t guest_page) {
+    void publish_runtime_tlb_flush_page(uint32_t guest_page) {
         if (!core_) return;
 
         // Apply sibling engines' pending translations before publishing this
-        // one. Otherwise the read cursor below skips them and this engine can
-        // keep using a stale translation for the rest of the current Run.
+        // one. Otherwise this engine can keep using a stale translation for
+        // the rest of the current Run.
         sync_runtime_tlb_shootdowns();
-
-        auto& ring = core_->runtime_tlb_shootdown_ring;
-        const uint64_t write_seq = ring.write_seq;
-        const uint64_t capacity = MmuCore::RuntimeTlbShootdownRing::kCapacity;
-        if (runtime_tlb_publish_batch_depth != 0) {
-            uint64_t window_begin = runtime_tlb_publish_begin_seq;
-            const uint64_t ring_begin = write_seq > capacity ? write_seq - capacity : 0;
-            if (window_begin < ring_begin) window_begin = ring_begin;
-
-            for (uint64_t seq = window_begin; seq < write_seq; ++seq) {
-                if (ring.guest_pages[seq % capacity] == guest_page) return;
-            }
-        }
-
-        ring.guest_pages[write_seq % capacity] = guest_page;
-        ring.write_seq = write_seq + 1;
-        runtime_tlb_read_seq = ring.write_seq;
+        runtime_tlb_detail::publish_pages(core_->runtime_tlb_log, std::span<const uint32_t>(&guest_page, 1));
     }
 
     void publish_runtime_tlb_flush_all() {
         if (!core_) return;
 
-        // See publish_runtime_tlb_flush_deduped: do not skip sibling events.
+        // See publish_runtime_tlb_flush_page: do not skip sibling events.
         sync_runtime_tlb_shootdowns();
-
-        auto& ring = core_->runtime_tlb_shootdown_ring;
-        ring.write_seq += MmuCore::RuntimeTlbShootdownRing::kCapacity + 1;
-        runtime_tlb_read_seq = ring.write_seq;
-        if (runtime_tlb_publish_batch_depth == 0) {
-            runtime_tlb_publish_begin_seq = ring.write_seq;
-        }
+        runtime_tlb_detail::publish_all(core_->runtime_tlb_log);
     }
 
     void publish_runtime_tlb_flush_range_or_all(uint32_t start, uint64_t end_addr) {
         if (!core_ || end_addr <= start) return;
 
-        constexpr size_t capacity = MmuCore::RuntimeTlbShootdownRing::kCapacity;
         const uint64_t span_pages = (end_addr - start) / PAGE_SIZE;
-        if (span_pages > capacity) {
+        if (span_pages > FkTlbCapacityV1) {
             publish_runtime_tlb_flush_all();
             return;
         }
         if (span_pages == 1) {
-            publish_runtime_tlb_flush_deduped(start);
+            publish_runtime_tlb_flush_page(start);
             return;
         }
 
-        // Apply sibling invalidations before advancing the local read cursor.
-        // The range itself is unique. Mark overlaps with any earlier alias
-        // invalidations once instead of rescanning the ring for every page.
+        // Apply sibling invalidations before publishing the range as one batch.
         sync_runtime_tlb_shootdowns();
-        auto& ring = core_->runtime_tlb_shootdown_ring;
-        auto write_seq = ring.write_seq;
-        std::bitset<capacity> already_published;
-        if (runtime_tlb_publish_batch_depth != 0) {
-            const auto ring_begin = write_seq > capacity ? write_seq - capacity : 0;
-            const auto begin = std::max(runtime_tlb_publish_begin_seq, ring_begin);
-            for (auto seq = begin; seq < write_seq; ++seq) {
-                const auto page = ring.guest_pages[seq % capacity];
-                if (page >= start && page < end_addr) already_published[(page - start) / PAGE_SIZE] = true;
-            }
-        }
-
-        // If these entries overwrite a marked event, siblings that have not
-        // consumed it are more than capacity entries behind and flush all.
-        for (size_t index = 0; index < span_pages; ++index) {
-            if (!already_published[index]) {
-                ring.guest_pages[write_seq % capacity] = start + static_cast<uint32_t>(index) * PAGE_SIZE;
-                ++write_seq;
-            }
-        }
-        ring.write_seq = write_seq;
-        runtime_tlb_read_seq = write_seq;
+        std::array<uint32_t, FkTlbCapacityV1> pages;
+        for (size_t index = 0; index < span_pages; ++index)
+            pages[index] = start + static_cast<uint32_t>(index) * PAGE_SIZE;
+        runtime_tlb_detail::publish_pages(core_->runtime_tlb_log,
+                                          std::span<const uint32_t>(pages.data(), static_cast<size_t>(span_pages)));
     }
 
     void bind_core(MmuCore* core, bool add_ref) {
@@ -1703,29 +1676,9 @@ private:
 public:
     void sync_runtime_tlb_shootdowns() {
         if (!core_) return;
-
-        const auto& ring = core_->runtime_tlb_shootdown_ring;
-        const uint64_t write_seq = ring.write_seq;
-        if (runtime_tlb_read_seq == write_seq) return;
-
-        const uint64_t capacity = MmuCore::RuntimeTlbShootdownRing::kCapacity;
-        if (write_seq - runtime_tlb_read_seq > capacity) {
-            tlb.flush();
-            runtime_tlb_read_seq = write_seq;
-            return;
-        }
-
-        for (uint64_t seq = runtime_tlb_read_seq; seq < write_seq; ++seq) {
-            tlb.flush_page(ring.guest_pages[seq % capacity]);
-        }
-        runtime_tlb_read_seq = write_seq;
-    }
-
-    [[nodiscard]] RuntimeTlbPublishBatchScope scoped_runtime_tlb_publish_batch() {
-#if FIBERCPU_I386_SMP
-        if (i386_lane_cache_) return RuntimeTlbPublishBatchScope(nullptr);
-#endif
-        return RuntimeTlbPublishBatchScope(this);
+        runtime_tlb_detail::sync(
+            core_->runtime_tlb_log, runtime_tlb_cursor, [this] { tlb.flush(); },
+            [this](uint32_t guest_page) { tlb.flush_page(guest_page); });
     }
 
     // Safe resolution without faulting
@@ -1788,7 +1741,8 @@ public:
 
 public:
     Mmu() {
-        core_ = create_core(std::make_unique<PageDirectory>());
+        core_ = CreateEmptyCore();
+        if (!core_) return;
         page_dir = core_->page_directory.get();
         clear_block_lookup_cache();
         seen_code_cache_generation_ = core_->code_cache.generation;
@@ -1857,7 +1811,7 @@ public:
         page_dir = nullptr;
     }
 
-    static MmuCore* CreateEmptyCore() { return create_core(std::make_unique<PageDirectory>()); }
+    static MmuCore* CreateEmptyCore() { return create_empty_core(); }
 
     static MmuCore* RetainCore(MmuCore* core) {
         retain_core(core);
@@ -1883,11 +1837,13 @@ public:
         auto arm_pages = core->arm_pages ? std::make_unique<ArmPageTable>(*core->arm_pages) : nullptr;
 #endif
         auto* cloned_core = create_core(std::move(cloned), core);
+        if (!cloned_core) return nullptr;
+        std::unique_ptr<MmuCore, void (*)(MmuCore*)> cloned_guard(cloned_core, &Mmu::ReleaseCore);
 #if FIBERCPU_GUEST_AARCH64
         cloned_core->arm_pages = std::move(arm_pages);
 #endif
         IndexI386HostPages(*cloned_core);
-        return cloned_core;
+        return cloned_guard.release();
     }
 
     [[nodiscard]] MmuCore* core_handle() const { return core_; }
@@ -2153,7 +2109,6 @@ public:
 
     [[nodiscard]] BasicBlock* cache_decoded_block(uint32_t cache_eip, BasicBlock* block) {
         sync_code_cache_generation();
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto cache_key = make_block_cache_key(cache_eip);
         if (!cache_key) return block;
 
@@ -2197,7 +2152,6 @@ public:
             arm_code_shootdown_cursor() = core_->arm_code_shootdowns.sequence;
         }
 #endif
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         clear_block_lookup_cache();
         if (core_->execution_active
 #if FIBERCPU_AARCH64_SMP
@@ -2326,7 +2280,6 @@ public:
     }
 
     void erase_cached_block(uint32_t guest_eip) {
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto cache_key = make_block_cache_key(guest_eip);
         if (cache_key) {
 #if FIBERCPU_I386_SMP
@@ -2340,7 +2293,6 @@ public:
     }
 
     void invalidate_code_cache_page(uint32_t guest_addr) {
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto host_page_base = try_get_host_page_base(guest_addr);
         if (host_page_base) {
 #if FIBERCPU_I386_SMP
@@ -2356,7 +2308,6 @@ public:
     }
 
     void invalidate_code_cache_range(uint32_t addr, uint32_t size) {
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto host_page_bases = collect_host_page_bases_for_guest_range(addr, size);
 #if FIBERCPU_I386_SMP
         invalidate_i386_parallel_code(host_page_bases);
@@ -2379,7 +2330,6 @@ public:
 #if FIBERCPU_I386_SMP
         invalidate_i386_parallel_code(host_page_bases);
 #endif
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         for (uintptr_t host_page_base : host_page_bases) {
             invalidate_block_lookup_cache_page(host_page_base);
         }
@@ -2390,7 +2340,6 @@ public:
 
     void invalidate_code_cache_host_pages(const uintptr_t* host_page_bases, size_t count) {
 #if !FIBERCPU_AARCH64_SMP && !FIBERCPU_I386_SMP
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
 #endif
         if (!host_page_bases || count == 0) return;
         HostPageSet requested_host_pages;
@@ -2441,7 +2390,6 @@ public:
 
     void protect_mapped_range(GuestAddr addr, uint32_t size, uint8_t perms_raw) {
         if (size == 0) return;
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto* dir = current_page_directory();
         const auto perms = static_cast<Property>(perms_raw) & Property::RWX;
 #if FIBERCPU_I386_SMP
@@ -2473,7 +2421,6 @@ public:
 
     bool map_host_page(GuestAddr addr, HostAddr host_page, uint8_t perms_raw) {
         if ((addr & PAGE_MASK) || !host_page) return false;
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto* dir = current_page_directory();
 #if FIBERCPU_I386_SMP
         constexpr auto allowed = Property::RWX | Property::StableBacking | Property::I386AnonymousBacking;
@@ -2503,13 +2450,12 @@ public:
         chunk->permissions[slot] = perms;
         update_host_page_alias(addr, old_page, old_perms, host_page, perms);
         tlb.flush_page(addr);
-        publish_runtime_tlb_flush_deduped(addr);
+        publish_runtime_tlb_flush_page(addr);
         return true;
     }
 
     void munmap(GuestAddr addr, uint32_t size) {
         if (size == 0) return;
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto* dir = current_page_directory();
         const uint32_t start = addr & ~PAGE_MASK;
         const uint64_t limit = std::min(uint64_t{addr} + size, uint64_t{1} << 32);
@@ -2542,22 +2488,27 @@ public:
     // Keep core identity stable so C# MMU handles remain valid.
     [[nodiscard]] bool reset_memory() {
         if (core_ && core_->IsExecutionActive()) return false;
-        [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         if (!core_) {
-            bind_core(CreateEmptyCore(), false);
+            auto* replacement = CreateEmptyCore();
+            if (!replacement) return false;
+            bind_core(replacement, false);
             return true;
         }
 #if FIBERCPU_GUEST_AARCH64
         if (has_arm_address_space()) {
+            auto replacement = std::unique_ptr<ArmPageTable>(new (std::nothrow) ArmPageTable());
+            if (!replacement) return false;
 #if FIBERCPU_AARCH64_SMP
             reset_code_cache();
 #endif
-            core_->arm_pages = std::make_unique<ArmPageTable>();
-            invalidate_arm_tlb_all();
+            core_->arm_pages = std::move(replacement);
+            flush_arm_tlb_for_hook();
         } else
 #endif
         {
-            core_->page_directory = std::make_unique<PageDirectory>();
+            auto replacement = std::unique_ptr<PageDirectory>(new (std::nothrow) PageDirectory());
+            if (!replacement) return false;
+            core_->page_directory = std::move(replacement);
             page_dir = core_->page_directory.get();
 #if FIBERCPU_GUEST_AARCH64
             core_->arm_pages.reset();
@@ -2596,19 +2547,24 @@ public:
 
     [[nodiscard]] MmuCore* detach_core() {
         if (owning_engine_is_executing()) return nullptr;
-        if (!core_) {
-            bind_core(CreateEmptyCore(), false);
+        auto* current = core_ ? core_ : CreateEmptyCore();
+        if (!current) return nullptr;
+        auto* replacement = create_empty_core(current);
+        if (!replacement) {
+            if (!core_) release_core(current);
+            return nullptr;
         }
-
-        auto* detached = RetainCore(core_);
-        bind_core(create_core(std::make_unique<PageDirectory>(), core_), false);
-        return detached;
+        if (core_) retain_core(current);
+        bind_core(replacement, false);
+        return current;
     }
 
     [[nodiscard]] bool attach_core(MmuCore* core, bool add_ref = true) {
         if (owning_engine_is_executing()) return false;
         if (!core) {
-            bind_core(CreateEmptyCore(), false);
+            auto* replacement = CreateEmptyCore();
+            if (!replacement) return false;
+            bind_core(replacement, false);
             return true;
         }
         bind_core(core, add_ref);
