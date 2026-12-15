@@ -87,6 +87,14 @@ internal static class NativeSignalRules
 
     internal static int DefaultAction(int sig) => fk_signal_default_action(sig);
 
+    internal static bool IsIgnored(Process process, int sig)
+    {
+        if (sig is < 1 or > 64) return false;
+        if (process.SignalActions.TryGetValue(sig, out var action))
+            return action.Handler == 1 || (action.Handler == 0 && DefaultAction(sig) == 0);
+        return DefaultAction(sig) == 0;
+    }
+
     internal static unsafe int SelectTarget(NativeSignalTarget* candidates, int count) =>
         fk_signal_select_target(candidates, (nuint)count);
 

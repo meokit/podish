@@ -123,6 +123,11 @@ pub extern "C" fn fk_exit_task_register(
     {
         return 0;
     }
+    // A live TID slot is not overwritten across groups. Managed re-registration
+    // of the same task instance is idempotent and does not call this entry.
+    if state.tasks.contains_key(&tid) {
+        return 0;
+    }
     let Some(epoch) = allocate(&mut state) else {
         return 0;
     };
@@ -252,6 +257,27 @@ mod tests {
         assert_eq!(fk_exit_task_register(&coord, 401, 400, group + 1), 0);
         assert_ne!(fk_exit_group_ensure(&coord, 400), 0);
         assert_eq!(fk_exit_group_ensure(&coord, 400), group);
+    }
+
+    #[test]
+    fn duplicate_live_tid_registration_is_rejected_without_mutating_existing_slot() {
+        let coord = ExitCoordinator::default();
+        let first_group = fk_exit_group_register(&coord, 600);
+        let first = fk_exit_task_register(&coord, 601, 600, first_group);
+        let second_group = fk_exit_group_register(&coord, 700);
+        assert_ne!(first, 0);
+        assert_ne!(second_group, 0);
+
+        assert_eq!(fk_exit_task_register(&coord, 601, 700, second_group), 0);
+        assert_eq!(fk_exit_task_epoch(&coord, 601), first);
+        assert_eq!(fk_exit_task_valid(&coord, 601, first), 1);
+
+        assert_eq!(fk_exit_group_close(&coord, 600, first_group), 1);
+        let replacement = fk_exit_task_register(&coord, 601, 700, second_group);
+        assert_ne!(replacement, 0);
+        assert_ne!(replacement, first);
+        assert_eq!(fk_exit_task_valid(&coord, 601, first), 0);
+        assert_eq!(fk_exit_task_valid(&coord, 601, replacement), 1);
     }
 
     #[test]

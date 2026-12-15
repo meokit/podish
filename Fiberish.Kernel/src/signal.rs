@@ -673,6 +673,18 @@ mod tests {
     }
 
     #[test]
+    fn default_actions_cover_ignored_masked_and_fatal_signals() {
+        assert_eq!(fk_signal_default_action(17), DEFAULT_IGNORE);
+        assert_eq!(fk_signal_default_action(23), DEFAULT_IGNORE);
+        assert_eq!(fk_signal_default_action(28), DEFAULT_IGNORE);
+        assert_eq!(fk_signal_default_action(19), DEFAULT_STOP);
+        assert_eq!(fk_signal_default_action(22), DEFAULT_STOP);
+        assert_eq!(fk_signal_default_action(18), DEFAULT_CONTINUE);
+        assert_eq!(fk_signal_default_action(9), DEFAULT_TERMINATE);
+        assert_eq!(fk_signal_default_action(11), DEFAULT_CORE);
+    }
+
+    #[test]
     fn restart_policy_matches_linux_lists_and_handler_flags() {
         use super::*;
         assert_eq!(fk_signal_never_restart(162, 0, 0, 0), 1);

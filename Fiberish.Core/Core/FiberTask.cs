@@ -97,6 +97,9 @@ public partial class FiberTask
 
     public FiberTask(int tid, Process process, Engine cpu, KernelScheduler kernel)
     {
+        ArgumentNullException.ThrowIfNull(process);
+        ArgumentNullException.ThrowIfNull(cpu);
+        ArgumentNullException.ThrowIfNull(kernel);
         NativeState = new NativeTask(process.NativeState, tid);
         Process = process;
         CommonKernel = kernel;
@@ -104,28 +107,76 @@ public partial class FiberTask
         CPU = cpu;
         AsyncScope = new FiberTaskAsyncScope(this);
 
-        if (!kernel.TryRegisterTask(this))
+        if (!kernel.TryRegisterTask(this, schedule: false))
         {
             NativeState.Dispose();
             throw new InvalidOperationException(
                 $"Task TID={tid} PID={process.TGID} registration rejected: invalid or stale lifecycle.");
         }
 
-        Process.BindScheduler(kernel);
-        Process.Threads.Add(this);
-        Process.Syscalls?.PtyManager.BindScheduler(kernel);
-        Process.Mem?.AddressSpaceHandle?.AttachEngine(CPU);
-        CPU.Owner = this;
-        Logger = kernel.LoggerFactory.CreateLogger($"Fiberish.Task.{TID}");
-        CPU.LogHandler = EngineLogHandler;
-        CPU.PageFaultResolver = HandlePageFault;
+        var processBinding = Process.CaptureSchedulerBinding();
+        var pty = Process.Syscalls?.PtyManager;
+        var ptyBinding = pty?.BoundScheduler;
+        var previousOwner = cpu.Owner;
+        var previousLogHandler = cpu.LogHandler;
+        var previousPageFaultResolver = cpu.PageFaultResolver;
+        var previousInterruptHandler = cpu.InterruptHandler;
+        var previousExtendedFaultHandler = cpu.ExtendedFaultHandler;
+        var threadsAdded = false;
+        var attachedMmu = false;
+        MmuHandle? previousMmu = null;
+        try
+        {
+            Process.BindScheduler(kernel);
+            Process.Threads.Add(this);
+            threadsAdded = true;
+            pty?.BindScheduler(kernel);
+            if (Process.Mem?.AddressSpaceHandle is { } addressSpace)
+            {
+                previousMmu = cpu.CurrentMmuInternal;
+                addressSpace.AttachEngine(cpu);
+                attachedMmu = true;
+            }
 
-        CPU.InstallTaskInterruptHandler(HandleInterrupt);
+            Logger = kernel.LoggerFactory.CreateLogger($"Fiberish.Task.{TID}");
+            cpu.LogHandler = EngineLogHandler;
+            cpu.PageFaultResolver = HandlePageFault;
+            cpu.InstallTaskInterruptHandler(HandleInterrupt);
 #if FIBER_AARCH64_SMP
-        CPU.InstallTaskFaultHandler(HandleNativeFault);
+            cpu.InstallTaskFaultHandler(HandleNativeFault);
 #else
-        CPU.ExtendedFaultHandler = HandleNativeFault;
+            cpu.ExtendedFaultHandler = HandleNativeFault;
 #endif
+            if (!kernel.TryScheduleRegisteredTask(this))
+                throw new InvalidOperationException(
+                    $"Task TID={tid} PID={process.TGID} registration could not be scheduled.");
+            cpu.Owner = this;
+        }
+        catch
+        {
+            if (attachedMmu && previousMmu != null)
+                try { cpu.AttachOwnedMmuHandle(previousMmu); }
+                catch { }
+            try { previousMmu?.Dispose(); }
+            catch { }
+            if (ReferenceEquals(cpu.Owner, this)) cpu.Owner = previousOwner;
+            try
+            {
+                cpu.LogHandler = previousLogHandler;
+                cpu.PageFaultResolver = previousPageFaultResolver;
+                cpu.InterruptHandler = previousInterruptHandler;
+                cpu.ExtendedFaultHandler = previousExtendedFaultHandler;
+            }
+            catch { }
+            if (threadsAdded) Process.Threads.Remove(this);
+            Process.RestoreSchedulerBinding(processBinding);
+            pty?.RestoreSchedulerBinding(ptyBinding);
+            kernel.RollbackTaskRegistration(this);
+            NativeState.Dispose();
+            throw;
+        }
+        try { previousMmu?.Dispose(); }
+        catch { }
     }
 
     internal NativeTask NativeState { get; }
@@ -803,16 +854,7 @@ public partial class FiberTask
         using (EnterTaskStateScope())
         {
             if (sig != 9 && sig != 19 && Ptrace == null)
-            {
-                if (Process.SignalActions.TryGetValue(sig, out var action))
-                {
-                    if (action.Handler == 1) isIgnored = true; // SIG_IGN
-                }
-                else
-                {
-                    if (GetDefaultSignalAction(sig) == DefaultSignalAction.Ignore) isIgnored = true;
-                }
-            }
+                isIgnored = NativeSignalRules.IsIgnored(Process, sig);
 
             isBlocked = (SignalMask & mask) != 0;
             if (sig == (int)Signal.SIGKILL || sig == (int)Signal.SIGSTOP) isBlocked = false;
@@ -966,16 +1008,7 @@ public partial class FiberTask
         using (EnterTaskStateScope())
         {
             if ((SignalMask & mask) != 0) return true; // Blocked
-            if (Process.SignalActions.TryGetValue(sig, out var action))
-            {
-                if (action.Handler == 1) // SIG_IGN
-                    return true;
-            }
-            else
-            {
-                if (GetDefaultSignalAction(sig) == DefaultSignalAction.Ignore)
-                    return true;
-            }
+            if (NativeSignalRules.IsIgnored(Process, sig)) return true;
         }
 
         return false;
@@ -2177,9 +2210,7 @@ public partial class FiberTask
     {
         if (sig is < 1 or > 64) return false;
         if (sig == (int)Signal.SIGKILL || sig == (int)Signal.SIGSTOP) return false;
-        if (Process.SignalActions.TryGetValue(sig, out var action))
-            return action.Handler == 1;
-        return NativeSignalRules.DefaultAction(sig) == (int)DefaultSignalAction.Ignore;
+        return NativeSignalRules.IsIgnored(Process, sig);
     }
 
     internal void LogGuestExecutionDiagnostics(string reason, ulong? focusAddr = null)
@@ -2604,7 +2635,7 @@ public partial class FiberTask
 
                 try
                 {
-                    CommonKernel.UnregisterProcess(createdProcess.TGID);
+                    CommonKernel.UnregisterProcess(createdProcess);
                 }
                 catch
                 {

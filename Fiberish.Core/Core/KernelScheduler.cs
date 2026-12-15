@@ -305,10 +305,40 @@ public partial class KernelScheduler : IDisposable
     public void RegisterProcess(Process p)
     {
         AssertSchedulerThread();
-        p.BindScheduler(this);
-        if (p.LifecycleEpoch == 0 || !_exit.GroupValid(p.TGID, p.LifecycleEpoch))
-            p.LifecycleEpoch = _exit.RegisterGroup(p.TGID);
+        if (!TryRegisterProcess(p))
+            throw new InvalidOperationException(
+                $"Process TGID={p?.TGID} registration rejected: invalid, stale, or occupied lifecycle.");
+    }
+
+    internal bool TryRegisterProcess(Process p)
+    {
+        AssertSchedulerThread();
+        if (p is null || p.TGID <= 0) return false;
+        var epoch = p.LifecycleEpoch;
+        var allocatedGroup = false;
+        if (epoch == 0)
+        {
+            if (_processes.TryGetValue(p.TGID, out _)) return false;
+            epoch = _exit.RegisterGroup(p.TGID);
+            if (epoch == 0) return false;
+            allocatedGroup = true;
+        }
+        else
+        {
+            if (!_exit.GroupValid(p.TGID, epoch)) return false;
+            if (_processes.TryGetValue(p.TGID, out var occupied) && !ReferenceEquals(occupied, p))
+                return false;
+        }
+
+        try { p.BindScheduler(this); }
+        catch
+        {
+            if (allocatedGroup) _exit.CloseGroup(p.TGID, epoch);
+            throw;
+        }
+        p.LifecycleEpoch = epoch;
         _processes[p.TGID] = p;
+        return true;
     }
 
     public void RegisterTask(FiberTask t)
@@ -317,15 +347,22 @@ public partial class KernelScheduler : IDisposable
         _ = TryRegisterTask(t);
     }
 
-    internal bool TryRegisterTask(FiberTask t)
+    internal bool TryRegisterTask(FiberTask t, bool schedule = true)
     {
         AssertSchedulerThread();
         var process = t.Process;
         if (t.Exited || t.IsRetiring || t.Status == FiberTaskStatus.Terminated ||
             process.TGID <= 0 || t.TID <= 0 || t.PID != process.TGID)
             return false;
-        if (_tasks.TryGetValue(t.TID, out var existing) && !ReferenceEquals(existing, t))
-            return false;
+        if (_tasks.TryGetValue(t.TID, out var existing))
+        {
+            if (!ReferenceEquals(existing, t)) return false;
+            if (t.LifecycleEpoch == 0 || !_exit.TaskValid(t.TID, t.LifecycleEpoch) ||
+                process.LifecycleEpoch == 0 || !_exit.GroupValid(process.TGID, process.LifecycleEpoch))
+                return false;
+            if (schedule) ScheduleLocal(t);
+            return true;
+        }
         var groupEpoch = process.LifecycleEpoch;
         if (groupEpoch == 0)
         {
@@ -347,8 +384,29 @@ public partial class KernelScheduler : IDisposable
         process.LifecycleEpoch = groupEpoch;
         t.LifecycleEpoch = epoch;
         _tasks[t.TID] = t;
+        if (schedule) ScheduleLocal(t);
+        return true;
+    }
+
+    internal bool TryScheduleRegisteredTask(FiberTask t)
+    {
+        AssertSchedulerThread();
+        if (!_tasks.TryGetValue(t.TID, out var current) || !ReferenceEquals(current, t) ||
+            t.Exited || t.IsRetiring || !ValidateTaskLifecycle(t))
+            return false;
         ScheduleLocal(t);
         return true;
+    }
+
+    internal void RollbackTaskRegistration(FiberTask task)
+    {
+        AssertSchedulerThread();
+        if (!_tasks.TryGetValue(task.TID, out var current) || !ReferenceEquals(current, task))
+            return;
+        if (task.LifecycleEpoch != 0)
+            _exit.CloseTask(task.TID, task.LifecycleEpoch);
+        _tasks.Remove(task.TID);
+        task.LifecycleEpoch = 0;
     }
 
     internal bool ValidateProcessLifecycle(Process process) =>
@@ -438,16 +496,24 @@ public partial class KernelScheduler : IDisposable
         return count;
     }
 
+    // Compatibility overload for tests that only hold an ID. Production callers
+    // should pass the Process instance so a stale handle cannot close a replacement.
     public bool UnregisterProcess(int pid)
     {
         AssertSchedulerThread();
-        if (_processes.TryGetValue(pid, out var process))
-        {
-            if (process.LifecycleEpoch != 0)
-                _exit.CloseGroup(pid, process.LifecycleEpoch);
-            process.ClearPendingProcessSignals();
-        }
-        return _processes.Remove(pid);
+        return _processes.TryGetValue(pid, out var process) && UnregisterProcess(process);
+    }
+
+    public bool UnregisterProcess(Process process)
+    {
+        AssertSchedulerThread();
+        if (process is null || !_processes.TryGetValue(process.TGID, out var registered) ||
+            !ReferenceEquals(registered, process))
+            return false;
+        if (process.LifecycleEpoch != 0)
+            _exit.CloseGroup(process.TGID, process.LifecycleEpoch);
+        process.ClearPendingProcessSignals();
+        return _processes.Remove(process.TGID);
     }
 
     public void CleanupDeadProcess(Process process)
@@ -459,7 +525,7 @@ public partial class KernelScheduler : IDisposable
             TryReleaseProcessMemory(process, engine);
         else
             process.MemoryReleased = true;
-        DetachProcessTasks(process.TGID);
+        DetachProcessTasks(process);
     }
 
     // Called after the run loop stops, before container syscall namespaces close.
@@ -470,7 +536,7 @@ public partial class KernelScheduler : IDisposable
         foreach (var process in processes)
         {
             var engine = process.Threads.FirstOrDefault()?.CPU ?? process.Syscalls?.CurrentSyscallEngine;
-            DetachProcessTasks(process.TGID);
+            DetachProcessTasks(process);
             if (!process.MemoryReleased && engine != null)
                 TryReleaseProcessMemory(process, engine);
         }
@@ -510,24 +576,45 @@ public partial class KernelScheduler : IDisposable
         return true;
     }
 
+    // Compatibility overload for tests that only hold an ID. Production callers
+    // should pass the Process instance so stale cleanup cannot touch a replacement.
     public void DetachProcessTasks(int pid)
     {
         AssertSchedulerThread();
-        var tasksToRemove = _tasks.Values.Where(t => t.PID == pid).ToList();
-        _processes.TryGetValue(pid, out var process);
-        if (process != null)
+        if (_processes.TryGetValue(pid, out var process))
         {
-            if (process.LifecycleEpoch != 0)
-                _exit.CloseGroup(pid, process.LifecycleEpoch);
-            process.ClearPendingProcessSignals();
+            DetachProcessTasks(process);
+            return;
         }
+
+        var tasksToRemove = _tasks.Values.Where(t => t.PID == pid).ToList();
         foreach (var task in tasksToRemove)
         {
             task.Exited = true;
-            if (process != null && process.State is ProcessState.Zombie or ProcessState.Dead)
+            task.DiscardPendingSignals();
+            RemoveRegisteredTask(task);
+        }
+
+        foreach (var task in tasksToRemove) ReleaseDetachedTask(task);
+    }
+
+    public void DetachProcessTasks(Process process)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        AssertSchedulerThread();
+        var registered = _processes.TryGetValue(process.TGID, out var current) && ReferenceEquals(current, process);
+        if (registered && process.LifecycleEpoch != 0)
+            _exit.CloseGroup(process.TGID, process.LifecycleEpoch);
+        process.ClearPendingProcessSignals();
+
+        var tasksToRemove = _tasks.Values.Where(t => ReferenceEquals(t.Process, process)).ToList();
+        foreach (var task in tasksToRemove)
+        {
+            task.Exited = true;
+            if (process.State is ProcessState.Zombie or ProcessState.Dead)
                 task.ExitStatus = process.ExitStatus;
             task.DiscardPendingSignals();
-            RemoveRegisteredTask(task.TID);
+            RemoveRegisteredTask(task);
         }
 
         foreach (var task in tasksToRemove) ReleaseDetachedTask(task);
@@ -583,7 +670,8 @@ public partial class KernelScheduler : IDisposable
     public int DetachTask(FiberTask task)
     {
         AssertSchedulerThread();
-        RemoveRegisteredTask(task.TID);
+        if (!RemoveRegisteredTask(task))
+            return task.Process.Threads.Count;
 
         ReleaseDetachedTask(task);
         return task.Process.Threads.Count;
@@ -621,9 +709,11 @@ public partial class KernelScheduler : IDisposable
         return _tasks.TryGetValue(tid, out var t) ? t : null;
     }
 
-    private void RemoveRegisteredTask(int tid)
+    private bool RemoveRegisteredTask(FiberTask task)
     {
-        _tasks.Remove(tid);
+        if (!_tasks.TryGetValue(task.TID, out var current) || !ReferenceEquals(current, task))
+            return false;
+        return _tasks.Remove(task.TID);
     }
 
     public int AllocateTaskId()
@@ -804,7 +894,7 @@ public partial class KernelScheduler : IDisposable
         Process? initProc;
         if (!_processes.TryGetValue(process.TGID, out var live) || !ReferenceEquals(live, process)) return false;
         if (!_processes.TryGetValue(InitPid, out initProc)) return false;
-        UnregisterProcess(process.TGID);
+        UnregisterProcess(process);
 
         initProc!.AccumulateChildrenCpuTime(process.GetReapedCpuTimeSnapshot());
         initProc!.Children.Remove(process.TGID);
@@ -2000,15 +2090,7 @@ public partial class KernelScheduler : IDisposable
 
         if (signal != (int)Signal.SIGKILL && signal != (int)Signal.SIGSTOP)
         {
-            var ignored = false;
-            if (process.SignalActions.TryGetValue(signal, out var action))
-            {
-                ignored = action.Handler == 1;
-            }
-            else
-            {
-                ignored = NativeSignalRules.DefaultAction(signal) == 0;
-            }
+            var ignored = NativeSignalRules.IsIgnored(process, signal);
 
             // A blocked ignored signal remains waitable through sigwaitinfo.
             if (ignored && !process.Threads.Any(t => t.Ptrace != null || t.IsSignalMasked(signal)))
@@ -2143,7 +2225,13 @@ public partial class KernelScheduler : IDisposable
 
     private void RunSignalIngress(Action action, int signal, FiberTask? context = null)
     {
-        RunIngress(action, context, IsUrgentHostSignal(signal));
+        if (OwnerThreadId != 0 && IsSchedulerThread)
+        {
+            if (context == null || !context.IsRetiring)
+                action();
+            return;
+        }
+        ScheduleFromAnyThread(action, context, IsUrgentHostSignal(signal));
     }
 
     private static bool IsUrgentHostSignal(int signal)

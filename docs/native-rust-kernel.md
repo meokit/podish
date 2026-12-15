@@ -532,6 +532,22 @@ permits one take. A late callback can reclaim a retired source without
 writing guest registers or requeueing a replacement task. C# retains the
 source, exception and other managed roots while the operation is live.
 
+## Signal delivery and ID reuse
+
+The scheduler queues signals from host threads until it binds an owner.
+For a group signal it captures the members and their process epochs at
+posting time. Delivery rechecks the identities, so a process that later
+reuses a PID or joins the group cannot receive the old signal. Synchronous
+owner calls such as TTY hangup still apply directly.
+
+The [Rust coordinator](../Fiberish.Kernel/src/exit.rs) rejects duplicate
+live task IDs. The managed scheduler publishes a task to the ready queue
+after attaching its engine and installing its handlers. Cleanup paths
+that hold a process or task check the registered object before removing
+it. [Lifecycle regressions](../Fiberish.Tests/Core/SignalEpochRegressionTests.cs)
+exercise late cleanup, failed construction, startup ingress and default
+signal dispositions.
+
 ## Dispatch of ordinary ready tasks
 
 The [owner](../Fiberish.Core/Core/KernelScheduler.ReadyLeases.cs) lends

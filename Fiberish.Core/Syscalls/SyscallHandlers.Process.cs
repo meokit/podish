@@ -487,7 +487,7 @@ public partial class SyscallManager
         waiter.Process.AccumulateChildrenCpuTime(child.GetReapedCpuTimeSnapshot());
         waiter.Process.Children.Remove(child.TGID);
         child.State = ProcessState.Dead;
-        waiter.CommonKernel.UnregisterProcess(child.TGID);
+        waiter.CommonKernel.UnregisterProcess(child);
         waiter.CommonKernel.CleanupDeadProcess(child);
     }
 
@@ -653,7 +653,7 @@ public partial class SyscallManager
                 parentProc!.AccumulateChildrenCpuTime(task.Process.GetReapedCpuTimeSnapshot());
                 _ = parentProc!.Children.Remove(task.Process.TGID);
                 task.Process.State = ProcessState.Dead;
-                task.CommonKernel.UnregisterProcess(task.Process.TGID);
+                task.CommonKernel.UnregisterProcess(task.Process);
                 task.CommonKernel.CleanupDeadProcess(task.Process);
             }
         }
@@ -689,7 +689,7 @@ public partial class SyscallManager
 
         task.Process.StateChangeEvent.Set();
         task.CommonKernel.TryReleaseProcessMemory(task.Process, task.CPU);
-        task.CommonKernel.DetachProcessTasks(task.Process.TGID);
+        task.CommonKernel.DetachProcessTasks(task.Process);
         if (task.Process.PtraceExit is { } trace)
             trace.ReportExit(EncodeWaitExitStatus(task.Process), BuildSigchldInfoForExit(task.Process));
 

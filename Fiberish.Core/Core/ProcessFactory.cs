@@ -92,11 +92,11 @@ public static class ProcessFactory
         {
             if (mainTask != null)
             {
-                scheduler.DetachProcessTasks(proc.TGID);
+                scheduler.DetachProcessTasks(proc);
                 runtime.Engine.Owner = null;
             }
 
-            scheduler.UnregisterProcess(proc.TGID);
+            scheduler.UnregisterProcess(proc);
             throw;
         }
     }
@@ -130,20 +130,53 @@ public static class ProcessFactory
         if (parent != null)
             CredentialService.CopyCredentials(parent, proc);
 
-        scheduler.RegisterProcess(proc);
-        ProcFsManager.OnProcessStart(syscalls, proc);
-
-        var task = new FiberTask(proc.TGID, proc, engine, scheduler)
+        var registered = false;
+        var procStarted = false;
+        var linked = false;
+        FiberTask? task = null;
+        try
         {
-            ExecutionMode = TaskExecutionMode.HostService,
-            Status = FiberTaskStatus.Waiting
-        };
-        engine.Owner = task;
+            scheduler.RegisterProcess(proc);
+            registered = true;
+            ProcFsManager.OnProcessStart(syscalls, proc);
+            procStarted = true;
 
-        if (parentPid > 0)
-            if (parent != null && !parent.Children.Contains(proc.TGID))
+            task = new FiberTask(proc.TGID, proc, engine, scheduler)
+            {
+                ExecutionMode = TaskExecutionMode.HostService,
+                Status = FiberTaskStatus.Waiting
+            };
+            engine.Owner = task;
+
+            if (parentPid > 0 && parent != null && !parent.Children.Contains(proc.TGID))
+            {
                 parent.Children.Add(proc.TGID);
+                linked = true;
+            }
 
-        return task;
+            return task;
+        }
+        catch
+        {
+            if (task != null)
+            {
+                try { scheduler.DetachTask(task); }
+                catch { }
+                try { task.TryFinalizeTaskRetirement(); }
+                catch { }
+            }
+            if (linked && parent != null) parent.Children.Remove(proc.TGID);
+            if (procStarted)
+                try { ProcFsManager.OnProcessExit(syscalls, proc.TGID); }
+                catch { }
+            if (registered)
+                try { scheduler.UnregisterProcess(proc); }
+                catch { }
+            try { syscalls.Close(); }
+            catch { }
+            try { engine.Dispose(); }
+            catch { }
+            throw;
+        }
     }
 }

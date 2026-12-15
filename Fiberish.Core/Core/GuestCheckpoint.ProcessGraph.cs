@@ -70,11 +70,11 @@ public sealed class RestoredGuestProcessGraph : IDisposable
         foreach (var process in active)
         {
             var tasks = process.Threads.ToArray();
-            _scheduler.DetachProcessTasks(process.TGID);
+            _scheduler.DetachProcessTasks(process);
             if (process.Syscalls is { } syscalls)
                 ProcFsManager.OnProcessExit(syscalls, process.TGID);
             foreach (var task in tasks) task.TryFinalizeTaskRetirement();
-            _scheduler.UnregisterProcess(process.TGID);
+            _scheduler.UnregisterProcess(process);
         }
         foreach (var runtime in _children) runtime.Dispose();
         _children.Clear();
@@ -467,11 +467,11 @@ public static class GuestProcessGraphCheckpoint
             foreach (var process in scheduler.GetProcessesSnapshot())
             {
                 var registeredTasks = process.Threads.ToArray();
-                scheduler.DetachProcessTasks(process.TGID);
+                scheduler.DetachProcessTasks(process);
                 if (process.Syscalls is { } syscalls)
                     ProcFsManager.OnProcessExit(syscalls, process.TGID);
                 foreach (var task in registeredTasks) task.TryFinalizeTaskRetirement();
-                scheduler.UnregisterProcess(process.TGID);
+                scheduler.UnregisterProcess(process);
             }
             foreach (var child in children) child.Dispose();
             throw;

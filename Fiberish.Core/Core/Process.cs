@@ -274,6 +274,15 @@ public partial class Process
         _signalScheduler = scheduler;
     }
 
+    internal (AsyncWaitQueue? StateChangeEvent, KernelScheduler? SignalScheduler) CaptureSchedulerBinding() =>
+        (_stateChangeEvent, _signalScheduler);
+
+    internal void RestoreSchedulerBinding((AsyncWaitQueue? StateChangeEvent, KernelScheduler? SignalScheduler) binding)
+    {
+        _stateChangeEvent = binding.StateChangeEvent;
+        _signalScheduler = binding.SignalScheduler;
+    }
+
     public bool EnqueueProcessSignal(SigInfo info)
     {
         var sig = info.Signo;

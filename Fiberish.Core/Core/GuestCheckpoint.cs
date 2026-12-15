@@ -305,11 +305,11 @@ public static class GuestCheckpoint
             if (task != null)
             {
                 var threads = process.Threads.ToArray();
-                scheduler.DetachProcessTasks(process.TGID);
+                scheduler.DetachProcessTasks(process);
                 foreach (var thread in threads) thread.TryFinalizeTaskRetirement();
             }
             if (procStarted) ProcFsManager.OnProcessExit(sys, process.TGID);
-            if (registered) scheduler.UnregisterProcess(process.TGID);
+            if (registered) scheduler.UnregisterProcess(process);
             if (sys.Tty != null && previousTty != null) sys.Tty.RestoreCheckpoint(previousTty);
             foreach (var fd in sys.FDs.Keys.ToArray()) sys.TryFreeFD(fd);
             sys.UpdateCurrentWorkingDirectory(previousCwd, "CheckpointRollback");

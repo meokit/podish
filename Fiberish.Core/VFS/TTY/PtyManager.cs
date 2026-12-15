@@ -49,6 +49,9 @@ public class PtyManager
         _scheduler ??= scheduler;
     }
 
+    internal KernelScheduler? BoundScheduler => _scheduler;
+    internal void RestoreSchedulerBinding(KernelScheduler? scheduler) => _scheduler = scheduler;
+
     /// <summary>
     ///     Event raised when a new PTY slave is created (for devpts to handle).
     /// </summary>

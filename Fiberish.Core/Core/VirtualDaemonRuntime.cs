@@ -286,16 +286,36 @@ public sealed class VirtualDaemonRuntime
         {
             CurrentSyscallManager = Syscalls
         };
-        engine.ShareMmuFrom(Task.CPU);
-        Syscalls.RegisterEngine(engine);
-
-        var task = new FiberTask(tid, Process, engine, Scheduler)
+        var engineRegistered = false;
+        FiberTask? task = null;
+        try
         {
-            ExecutionMode = TaskExecutionMode.HostService,
-            Status = FiberTaskStatus.Waiting
-        };
-        engine.Owner = task;
-        return task;
+            engine.ShareMmuFrom(Task.CPU);
+            Syscalls.RegisterEngine(engine);
+            engineRegistered = true;
+
+            task = new FiberTask(tid, Process, engine, Scheduler);
+            task.ExecutionMode = TaskExecutionMode.HostService;
+            task.Status = FiberTaskStatus.Waiting;
+            engine.Owner = task;
+            return task;
+        }
+        catch
+        {
+            if (task != null)
+            {
+                try { Scheduler.DetachTask(task); }
+                catch { }
+                try { task.TryFinalizeTaskRetirement(); }
+                catch { }
+            }
+            if (engineRegistered)
+                try { Syscalls.UnregisterEngine(engine); }
+                catch { }
+            try { engine.Dispose(); }
+            catch { }
+            throw;
+        }
     }
 
     private void StartScheduledAction(VirtualDaemonContext context, Func<VirtualDaemonContext, ValueTask> action,
