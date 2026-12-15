@@ -1748,6 +1748,33 @@ mod native {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_wait_completion(
+        pool: &CpuPool,
+    ) -> Option<crate::resident::pool::TrackedCompletion> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(completion) = pool.pool.pool().take_any() {
+                return Some(completion);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_process_completion(
+        pool: &CpuPool,
+        completion: crate::resident::pool::TrackedCompletion,
+    ) {
+        // SAFETY: test drives one consumed tracked completion on the owner.
+        unsafe {
+            process_completion(pool, completion);
+        }
+    }
+
     fn lane_handler(lane: u32, step: crate::resident::StepContext) -> crate::resident::StepOutcome {
         if step.payload == 0 {
             return crate::resident::StepOutcome::Failed;
@@ -2310,7 +2337,8 @@ mod native {
 mod tests {
     use super::native::{
         fk_cpu_pool_begin_v1, fk_cpu_pool_begin_v2, fk_cpu_pool_drop_v1, fk_cpu_pool_end_v1,
-        fk_cpu_pool_inline_v1, fk_cpu_pool_new_v1, fk_cpu_pool_run_v1, CpuPool,
+        fk_cpu_pool_inline_v1, fk_cpu_pool_new_v1, fk_cpu_pool_run_v1, test_process_completion,
+        test_wait_completion, CpuPool,
     };
     use super::*;
     use std::sync::atomic::{
@@ -4147,6 +4175,214 @@ mod tests {
             assert_eq!(runs[0].slot, 0);
             assert_eq!(runs[0].kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
         }
+    }
+
+    const TEST_CANDIDATE_HOLD: u32 = 1 << 31;
+
+    fn prepare_sibling_failure_case(primary: &TestSetup, candidate: &TestSetup) {
+        primary.context.gate_lane.store(0, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        primary.context.reject_lane.store(0, Ordering::Relaxed);
+        candidate.context.defer_lane.store(1, Ordering::Relaxed);
+        candidate
+            .context
+            .defer_until
+            .store(TEST_CANDIDATE_HOLD, Ordering::Release);
+    }
+
+    fn drive_sibling_failure_before_candidate_completion(
+        pool: *mut CpuPool,
+        primary: &TestSetup,
+        candidate: &TestSetup,
+        generation: u64,
+    ) -> i32 {
+        let pool_ref = unsafe { &*pool };
+        let first = test_wait_completion(pool_ref).expect("primary lane completion");
+        assert_eq!(first.lane(), 1);
+        test_process_completion(pool_ref, first);
+        primary.context.gate_open.store(true, Ordering::Release);
+        let failed = test_wait_completion(pool_ref).expect("failed sibling completion");
+        assert_eq!(failed.lane(), 0);
+        test_process_completion(pool_ref, failed);
+        candidate
+            .context
+            .completed
+            .fetch_or(TEST_CANDIDATE_HOLD, Ordering::SeqCst);
+        let held = test_wait_completion(pool_ref).expect("held candidate completion");
+        assert_eq!(held.lane(), 1);
+        test_process_completion(pool_ref, held);
+        unsafe { fk_cpu_pool_end_v1(pool, generation) }
+    }
+
+    #[test]
+    fn ready_lease_chain_stops_after_coordinator_observes_sibling_failure() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(2);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        for request in &mut requests {
+            request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            request.dispatch_generation = 0x900;
+            request.stop = stop_handle;
+            request.pinned_cpu = request.lane;
+        }
+        let candidate_requests: Vec<_> = (0..2)
+            .map(|slot| {
+                let mut request = candidate.request(slot as u32, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request
+            })
+            .collect();
+        let leases = crate::leases::fk_leases_new();
+        let routes = [
+            crate::leases::Route {
+                allowed: 2,
+                slot: 0,
+                rank: 0,
+            },
+            crate::leases::Route {
+                allowed: 2,
+                slot: 1,
+                rank: 0,
+            },
+        ];
+        let lease_generation =
+            unsafe { crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2) };
+        assert_ne!(lease_generation, 0);
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 4];
+        let mut run_counts = [0u32; 2];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            2,
+            4,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            leases as usize as u64,
+            0,
+            lease_generation,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let pool = new_pool(lanes);
+        prepare_sibling_failure_case(&primary, &candidate);
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        let end = drive_sibling_failure_before_candidate_completion(
+            pool, &primary, &candidate, generation,
+        );
+        assert_eq!(end, 0);
+        assert_eq!(run_counts, [0, 1]);
+        assert_eq!(candidate.context.observed.lock().unwrap().len(), 1);
+        assert_eq!(runs[2].size, BORROWED_RUN_SIZE as u32);
+        assert!(runs[2].slot < 2);
+        assert_eq!(runs[2].kind, FK_CPU_FOLLOWUP_READY_LEASE);
+        assert!(runs[2].elapsed_ns > 0);
+        assert_eq!(runs[3].size, 0);
+        assert_eq!(
+            unsafe { crate::leases::fk_leases_end(&*leases, lease_generation) },
+            1
+        );
+        unsafe {
+            crate::leases::fk_leases_drop(leases);
+            fk_cpu_pool_drop_v1(pool);
+        }
+    }
+
+    #[test]
+    fn local_futex_chain_stops_after_coordinator_observes_sibling_failure() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(2);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        for request in &mut requests {
+            request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            request.dispatch_generation = 0x900;
+            request.stop = stop_handle;
+            request.pinned_cpu = request.lane;
+        }
+        let candidate_requests: Vec<_> = (0..2)
+            .map(|slot| {
+                let mut request = candidate.request(slot as u32, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request
+            })
+            .collect();
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+        let mut run_counts = [0u32; 2];
+        let tickets = [0x111u64, 0x222u64];
+        let routes = [
+            FakeLaneRoute {
+                ticket: 0x111,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x222,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+        ];
+        let table = crate::futex::Table::default();
+        assert_eq!(
+            unsafe {
+                crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), routes.len(), 2)
+            },
+            1
+        );
+        table.lanes.get().unwrap().publish(0x111);
+        table.lanes.get().unwrap().publish(0x222);
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results,
+            8,
+            16,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            &table as *const crate::futex::Table as usize as u64,
+            tickets.as_ptr() as usize as u64,
+            0,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let pool = new_pool(lanes);
+        prepare_sibling_failure_case(&primary, &candidate);
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        let end = drive_sibling_failure_before_candidate_completion(
+            pool, &primary, &candidate, generation,
+        );
+        assert_eq!(end, 0);
+        assert_eq!(run_counts, [0, 1]);
+        assert_eq!(candidate.context.observed.lock().unwrap().len(), 1);
+        assert_eq!(runs[8].size, BORROWED_RUN_SIZE as u32);
+        assert_eq!(runs[8].slot, 0);
+        assert_eq!(runs[8].ticket, 0x111);
+        assert_eq!(runs[8].kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+        assert!(runs[8].elapsed_ns > 0);
+        assert_eq!(runs[9].size, 0);
+        crate::lanes::fk_lanes_end(&table);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
     }
 
     #[test]
