@@ -4,8 +4,15 @@
 //! scheduler applies the queued work, so a recycled TID or TGID never receives
 //! an older task's signal. Closing is terminal: a closed epoch can never be
 //! reopened, and registration always allocates a fresh epoch.
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TaskKey {
+    pub(crate) tid: i32,
+    pub(crate) epoch: u64,
+}
 
 struct TaskSlot {
     tgid: i32,
@@ -14,6 +21,7 @@ struct TaskSlot {
 
 struct GroupSlot {
     epoch: u64,
+    members: HashSet<i32>,
 }
 
 #[derive(Default)]
@@ -21,6 +29,53 @@ struct State {
     next_epoch: u64,
     groups: HashMap<i32, GroupSlot>,
     tasks: HashMap<i32, TaskSlot>,
+}
+
+impl State {
+    fn task_key(&self, tid: i32) -> Option<TaskKey> {
+        self.tasks.get(&tid).map(|task| TaskKey {
+            tid,
+            epoch: task.epoch,
+        })
+    }
+
+    fn is_live(&self, key: TaskKey) -> bool {
+        self.tasks.get(&key.tid).is_some_and(|task| {
+            task.epoch == key.epoch
+                && self
+                    .groups
+                    .get(&task.tgid)
+                    .is_some_and(|group| group.members.contains(&key.tid))
+        })
+    }
+
+    fn remove_task(&mut self, tid: i32) -> Option<TaskKey> {
+        let task = self.tasks.remove(&tid)?;
+        if let Some(group) = self.groups.get_mut(&task.tgid) {
+            group.members.remove(&tid);
+        }
+        Some(TaskKey {
+            tid,
+            epoch: task.epoch,
+        })
+    }
+
+    fn remove_group(&mut self, tgid: i32, expected_epoch: Option<u64>) -> Option<usize> {
+        let Entry::Occupied(entry) = self.groups.entry(tgid) else {
+            return None;
+        };
+        if expected_epoch.is_some_and(|epoch| entry.get().epoch != epoch) {
+            return None;
+        }
+        let group = entry.remove();
+        let mut removed = 0;
+        for tid in group.members {
+            if self.remove_task(tid).is_some() {
+                removed += 1;
+            }
+        }
+        Some(removed)
+    }
 }
 
 #[derive(Default)]
@@ -61,8 +116,14 @@ pub extern "C" fn fk_exit_group_register(coord: &ExitCoordinator, tgid: i32) -> 
     let Some(epoch) = allocate(&mut state) else {
         return 0;
     };
-    state.tasks.retain(|_, task| task.tgid != tgid);
-    state.groups.insert(tgid, GroupSlot { epoch });
+    state.remove_group(tgid, None);
+    state.groups.insert(
+        tgid,
+        GroupSlot {
+            epoch,
+            members: HashSet::new(),
+        },
+    );
     epoch
 }
 
@@ -79,7 +140,13 @@ pub extern "C" fn fk_exit_group_ensure(coord: &ExitCoordinator, tgid: i32) -> u6
     let Some(epoch) = allocate(&mut state) else {
         return 0;
     };
-    state.groups.insert(tgid, GroupSlot { epoch });
+    state.groups.insert(
+        tgid,
+        GroupSlot {
+            epoch,
+            members: HashSet::new(),
+        },
+    );
     epoch
 }
 
@@ -116,11 +183,10 @@ pub extern "C" fn fk_exit_task_register(
         return 0;
     }
     let mut state = coord.lock();
-    if !state
-        .groups
-        .get(&tgid)
-        .is_some_and(|group| group.epoch == group_epoch)
-    {
+    let Some(group) = state.groups.get(&tgid) else {
+        return 0;
+    };
+    if group.epoch != group_epoch {
         return 0;
     }
     // A live TID slot is not overwritten across groups. Managed re-registration
@@ -132,13 +198,19 @@ pub extern "C" fn fk_exit_task_register(
         return 0;
     };
     state.tasks.insert(tid, TaskSlot { tgid, epoch });
+    state
+        .groups
+        .get_mut(&tgid)
+        .expect("validated live group")
+        .members
+        .insert(tid);
     epoch
 }
 
 #[no_mangle]
 pub extern "C" fn fk_exit_task_epoch(coord: &ExitCoordinator, tid: i32) -> u64 {
     let state = coord.lock();
-    state.tasks.get(&tid).map_or(0, |task| task.epoch)
+    state.task_key(tid).map_or(0, |key| key.epoch)
 }
 
 #[no_mangle]
@@ -147,10 +219,7 @@ pub extern "C" fn fk_exit_task_valid(coord: &ExitCoordinator, tid: i32, epoch: u
         return 0;
     }
     let state = coord.lock();
-    match state.tasks.get(&tid) {
-        Some(task) if task.epoch == epoch => i32::from(state.groups.contains_key(&task.tgid)),
-        _ => 0,
-    }
+    i32::from(state.is_live(TaskKey { tid, epoch }))
 }
 
 #[no_mangle]
@@ -159,15 +228,10 @@ pub extern "C" fn fk_exit_task_close(coord: &ExitCoordinator, tid: i32, epoch: u
         return 0;
     }
     let mut state = coord.lock();
-    if state
-        .tasks
-        .get(&tid)
-        .is_some_and(|task| task.epoch == epoch)
-    {
-        state.tasks.remove(&tid);
-        return 1;
+    if !state.is_live(TaskKey { tid, epoch }) {
+        return 0;
     }
-    0
+    i32::from(state.remove_task(tid).is_some())
 }
 
 // Group exit is terminal for the group and removes every live task in it.
@@ -179,17 +243,8 @@ pub extern "C" fn fk_exit_group_close(coord: &ExitCoordinator, tgid: i32, epoch:
         return -1;
     }
     let mut state = coord.lock();
-    if !state
-        .groups
-        .get(&tgid)
-        .is_some_and(|group| group.epoch == epoch)
-    {
-        return -1;
-    }
-    state.groups.remove(&tgid);
-    let before = state.tasks.len();
-    state.tasks.retain(|_, task| task.tgid != tgid);
-    i32::try_from(before - state.tasks.len()).unwrap_or(-1)
+    let removed = state.remove_group(tgid, Some(epoch));
+    removed.map_or(-1, |removed| i32::try_from(removed).unwrap_or(-1))
 }
 
 #[cfg(test)]
@@ -278,6 +333,195 @@ mod tests {
         assert_ne!(replacement, first);
         assert_eq!(fk_exit_task_valid(&coord, 601, first), 0);
         assert_eq!(fk_exit_task_valid(&coord, 601, replacement), 1);
+    }
+
+    #[test]
+    fn group_register_renews_epoch_and_removes_previous_members() {
+        let coord = ExitCoordinator::default();
+        let old_group = fk_exit_group_register(&coord, 800);
+        let leader = fk_exit_task_register(&coord, 800, 800, old_group);
+        let worker = fk_exit_task_register(&coord, 801, 800, old_group);
+        let bystander_group = fk_exit_group_register(&coord, 900);
+        let bystander = fk_exit_task_register(&coord, 900, 900, bystander_group);
+        assert_ne!(leader, 0);
+        assert_ne!(worker, 0);
+        assert_ne!(bystander, 0);
+
+        let new_group = fk_exit_group_register(&coord, 800);
+        assert_ne!(new_group, 0);
+        assert_ne!(new_group, old_group);
+        assert_eq!(fk_exit_group_valid(&coord, 800, new_group), 1);
+        assert_eq!(fk_exit_group_valid(&coord, 800, old_group), 0);
+        assert_eq!(fk_exit_task_valid(&coord, 800, leader), 0);
+        assert_eq!(fk_exit_task_valid(&coord, 801, worker), 0);
+        assert_eq!(fk_exit_task_close(&coord, 800, leader), 0);
+        assert_eq!(fk_exit_group_close(&coord, 800, old_group), -1);
+        assert_eq!(fk_exit_task_valid(&coord, 900, bystander), 1);
+
+        let new_leader = fk_exit_task_register(&coord, 800, 800, new_group);
+        assert_ne!(new_leader, 0);
+        assert_ne!(new_leader, leader);
+        let state = coord.lock();
+        assert_eq!(
+            state.task_key(800),
+            Some(TaskKey {
+                tid: 800,
+                epoch: new_leader
+            })
+        );
+        assert!(state.is_live(TaskKey {
+            tid: 800,
+            epoch: new_leader
+        }));
+        assert_eq!(state.groups.get(&800).unwrap().members.len(), 1);
+        assert!(state.groups.get(&800).unwrap().members.contains(&800));
+        assert_eq!(state.groups.get(&900).unwrap().members.len(), 1);
+        assert!(state.groups.get(&900).unwrap().members.contains(&900));
+        drop(state);
+
+        assert_eq!(fk_exit_group_close(&coord, 800, new_group), 1);
+        assert_eq!(fk_exit_task_valid(&coord, 800, new_leader), 0);
+        assert_eq!(fk_exit_task_valid(&coord, 900, bystander), 1);
+        assert_eq!(fk_exit_group_close(&coord, 800, old_group), -1);
+    }
+
+    #[test]
+    fn group_close_tracks_exact_membership_across_many_groups() {
+        let coord = ExitCoordinator::default();
+        let mut groups = Vec::new();
+        for index in 0..64 {
+            let tgid = 1000 + index * 10;
+            let group = fk_exit_group_register(&coord, tgid);
+            let first = fk_exit_task_register(&coord, tgid, tgid, group);
+            let second = fk_exit_task_register(&coord, tgid + 1, tgid, group);
+            assert_ne!(group, 0);
+            assert_ne!(first, 0);
+            assert_ne!(second, 0);
+            groups.push((tgid, group, first, second));
+        }
+
+        let (closed_tgid, closed_group, closed_first, closed_second) = groups[17];
+        assert_eq!(fk_exit_group_close(&coord, closed_tgid, closed_group), 2);
+        assert_eq!(fk_exit_group_valid(&coord, closed_tgid, closed_group), 0);
+        assert_eq!(fk_exit_task_valid(&coord, closed_tgid, closed_first), 0);
+        assert_eq!(
+            fk_exit_task_valid(&coord, closed_tgid + 1, closed_second),
+            0
+        );
+
+        for (tgid, group, first, second) in groups {
+            if tgid == closed_tgid {
+                continue;
+            }
+            assert_eq!(fk_exit_group_valid(&coord, tgid, group), 1);
+            assert_eq!(fk_exit_task_valid(&coord, tgid, first), 1);
+            assert_eq!(fk_exit_task_valid(&coord, tgid + 1, second), 1);
+            assert_eq!(fk_exit_group_close(&coord, tgid, group), 2);
+        }
+    }
+
+    #[test]
+    fn exhausted_ids_preserve_previous_group_and_members() {
+        let coord = ExitCoordinator::default();
+        let group = fk_exit_group_register(&coord, 1100);
+        let task = fk_exit_task_register(&coord, 1101, 1100, group);
+        assert_ne!(task, 0);
+        coord.0.lock().unwrap().next_epoch = u64::MAX;
+
+        assert_eq!(fk_exit_group_register(&coord, 1100), 0);
+        assert_eq!(fk_exit_group_valid(&coord, 1100, group), 1);
+        assert_eq!(fk_exit_task_valid(&coord, 1101, task), 1);
+        assert_eq!(fk_exit_task_register(&coord, 1102, 1100, group), 0);
+        assert_eq!(fk_exit_group_register(&coord, 1200), 0);
+        assert_eq!(fk_exit_group_ensure(&coord, 1100), group);
+        assert_eq!(fk_exit_group_ensure(&coord, 1200), 0);
+
+        let state = coord.lock();
+        assert_eq!(state.groups.get(&1100).unwrap().epoch, group);
+        assert_eq!(state.groups.get(&1100).unwrap().members.len(), 1);
+        assert!(state.groups.get(&1100).unwrap().members.contains(&1101));
+        assert!(!state.tasks.contains_key(&1102));
+        assert!(!state.groups.contains_key(&1200));
+        drop(state);
+
+        assert_eq!(fk_exit_group_close(&coord, 1100, group), 1);
+    }
+
+    #[test]
+    fn concurrent_task_registration_admits_only_one_owner_for_tid() {
+        let coord = ExitCoordinator::default();
+        let group = fk_exit_group_register(&coord, 1300);
+        let barrier = std::sync::Barrier::new(4);
+        let coord_ref = &coord;
+        let barrier_ref = &barrier;
+        let epochs: Vec<u64> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(move || {
+                        barrier_ref.wait();
+                        fk_exit_task_register(coord_ref, 1301, 1300, group)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        let winners: Vec<u64> = epochs.into_iter().filter(|epoch| *epoch != 0).collect();
+        assert_eq!(winners.len(), 1);
+        let epoch = winners[0];
+        assert_eq!(fk_exit_task_epoch(&coord, 1301), epoch);
+        assert_eq!(fk_exit_task_valid(&coord, 1301, epoch), 1);
+
+        let state = coord.lock();
+        assert_eq!(state.task_key(1301), Some(TaskKey { tid: 1301, epoch }));
+        assert!(state.is_live(TaskKey { tid: 1301, epoch }));
+        assert_eq!(state.groups.get(&1300).unwrap().members.len(), 1);
+        assert!(state.groups.get(&1300).unwrap().members.contains(&1301));
+    }
+
+    #[test]
+    fn concurrent_close_removes_exactly_the_tasks_registered_before_it() {
+        let coord = ExitCoordinator::default();
+        let tgid = 2000;
+        let group = fk_exit_group_register(&coord, tgid);
+        let thread_count = 4;
+        let barrier = std::sync::Barrier::new(thread_count + 1);
+        let coord_ref = &coord;
+        let barrier_ref = &barrier;
+        let (registered, removed) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..thread_count)
+                .map(|index| {
+                    let tid = tgid + 1 + index as i32;
+                    scope.spawn(move || {
+                        barrier_ref.wait();
+                        (tid, fk_exit_task_register(coord_ref, tid, tgid, group))
+                    })
+                })
+                .collect();
+            let close = scope.spawn(move || {
+                barrier_ref.wait();
+                fk_exit_group_close(coord_ref, tgid, group)
+            });
+            let mut registered: usize = 0;
+            for handle in handles {
+                let (_, epoch) = handle.join().unwrap();
+                if epoch != 0 {
+                    registered += 1;
+                }
+            }
+            (registered, close.join().unwrap())
+        });
+        assert_eq!(removed, i32::try_from(registered).unwrap());
+        assert_eq!(fk_exit_group_valid(&coord, tgid, group), 0);
+        let state = coord.lock();
+        assert!(!state.groups.contains_key(&tgid));
+        for index in 0..thread_count {
+            let tid = tgid + 1 + index as i32;
+            assert!(!state.tasks.contains_key(&tid));
+            assert_eq!(state.task_key(tid), None);
+        }
     }
 
     #[test]
