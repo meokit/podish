@@ -1,8 +1,10 @@
 //! Per-device Binder connection, context manager and member-thread state.
 //!
 //! Mirrors `BinderDeviceInode.BindTaskContext`, `TryGetConnection`,
-//! `RegisterManager(Ext)`, `Connection.GetThread`, `DropThread` and `Release`
-//! in `Fiberish.Core/VFS/BinderDeviceInode.cs`. All mutable fields live under
+//! `RegisterManager(Ext)`, `SetThreadLimit`, `Connection.GetThread`,
+//! `BC_ENTER_LOOPER`/`BC_REGISTER_LOOPER`/`BC_EXIT_LOOPER`, `ExitLooper`,
+//! `DropThread` and `Release` in `Fiberish.Core/VFS/BinderDeviceInode.cs`.
+//! All mutable fields live under
 //! one `Mutex<State>`; the lock is never held across a callback, wait, other
 //! subsystem lock or destruction of a detached connection's thread map.
 
@@ -142,6 +144,8 @@ pub struct ConnectionInfo {
     pub owner: ProcessIdentity,
     pub thread_count: usize,
     pub is_manager: bool,
+    pub max_registered_loopers: u32,
+    pub registered_loopers: u32,
 }
 
 /// Member-thread handle bound to one connection generation, TID epoch and
@@ -182,6 +186,8 @@ pub struct ThreadInfo {
     pub tid: i32,
     pub epoch: u64,
     pub membership_generation: u64,
+    pub looper: bool,
+    pub registered: bool,
 }
 
 /// Context manager generation, never reused after close/restart.
@@ -224,14 +230,55 @@ pub struct ContextManagerInfo {
     pub node_cookie: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LooperState {
+    None,
+    Entered,
+    Registered,
+}
+
 struct ThreadRecord {
     epoch: u64,
     membership: u64,
+    looper: LooperState,
+}
+
+impl ThreadRecord {
+    fn matches(&self, thread: ThreadHandle) -> bool {
+        self.epoch == thread.epoch && self.membership == thread.membership
+    }
 }
 
 struct ConnectionRecord {
     owner: ProcessIdentity,
     threads: HashMap<i32, ThreadRecord>,
+    max_registered_loopers: u32,
+    registered_loopers: u32,
+}
+
+impl ConnectionRecord {
+    fn exact_member(&self, thread: ThreadHandle) -> BinderResult<&ThreadRecord> {
+        self.threads
+            .get(&thread.tid)
+            .filter(|member| member.matches(thread))
+            .ok_or(BinderError::Invalid)
+    }
+
+    fn exact_member_mut(&mut self, thread: ThreadHandle) -> BinderResult<&mut ThreadRecord> {
+        self.threads
+            .get_mut(&thread.tid)
+            .filter(|member| member.matches(thread))
+            .ok_or(BinderError::Invalid)
+    }
+
+    /// Removes one membership and releases its registered-looper slot if held.
+    fn remove_member(&mut self, tid: i32) {
+        if let Some(member) = self.threads.remove(&tid) {
+            if member.looper == LooperState::Registered {
+                self.registered_loopers -= 1;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -321,6 +368,8 @@ impl BinderDevice {
             ConnectionRecord {
                 owner,
                 threads: HashMap::new(),
+                max_registered_loopers: 0,
+                registered_loopers: 0,
             },
         );
         Ok(ConnectionHandle {
@@ -344,6 +393,8 @@ impl BinderDevice {
             is_manager: state
                 .manager
                 .is_some_and(|manager| manager.connection == connection),
+            max_registered_loopers: record.max_registered_loopers,
+            registered_loopers: record.registered_loopers,
         })
     }
 
@@ -530,6 +581,7 @@ impl BinderDevice {
                     ThreadRecord {
                         epoch: thread.epoch,
                         membership,
+                        looper: LooperState::None,
                     },
                 );
                 membership
@@ -552,11 +604,7 @@ impl BinderDevice {
         }
         let state = self.state.lock().unwrap();
         let record = state.connection(thread.connection.generation)?;
-        let member = record
-            .threads
-            .get(&thread.tid)
-            .filter(|member| member.epoch == thread.epoch && member.membership == thread.membership)
-            .ok_or(BinderError::Invalid)?;
+        let member = record.exact_member(thread)?;
         Ok(ThreadInfo {
             handle: thread,
             connection: thread.connection,
@@ -564,7 +612,74 @@ impl BinderDevice {
             tid: thread.tid,
             epoch: member.epoch,
             membership_generation: member.membership,
+            looper: member.looper != LooperState::None,
+            registered: member.looper == LooperState::Registered,
         })
+    }
+
+    /// `BINDER_SET_MAX_THREADS` equivalent: per-connection registered-looper
+    /// quota. A value below the current count is valid, evicts nothing and
+    /// still bounds future registrations.
+    pub fn set_max_threads(&self, connection: ConnectionHandle, max: u32) -> BinderResult<()> {
+        if connection.device != self.id {
+            return Err(BinderError::PermissionDenied);
+        }
+        let mut state = self.state.lock().unwrap();
+        state
+            .connection_mut(connection.generation)?
+            .max_registered_loopers = max;
+        Ok(())
+    }
+
+    fn set_looper_state(&self, thread: ThreadHandle, target: LooperState) -> BinderResult<()> {
+        if thread.connection.device != self.id {
+            return Err(BinderError::PermissionDenied);
+        }
+        let mut state = self.state.lock().unwrap();
+        let record = state.connection_mut(thread.connection.generation)?;
+        let at_limit = record.registered_loopers >= record.max_registered_loopers;
+        let member = record.exact_member_mut(thread)?;
+        if member.looper != LooperState::None || (target == LooperState::Registered && at_limit) {
+            return Err(BinderError::Invalid);
+        }
+        member.looper = target;
+        if target == LooperState::Registered {
+            record.registered_loopers += 1;
+        }
+        Ok(())
+    }
+
+    /// `BC_ENTER_LOOPER`: marks a live idle member entered without consuming
+    /// registered-looper quota. Already entered or registered members fail
+    /// with `EINVAL` and no state change.
+    pub fn enter_looper(&self, thread: ThreadHandle) -> BinderResult<()> {
+        self.set_looper_state(thread, LooperState::Entered)
+    }
+
+    /// `BC_REGISTER_LOOPER`: marks a live idle member registered and consumes
+    /// one registered-looper slot. Rejected with `EINVAL` when already entered
+    /// or registered, or when the connection quota is full.
+    pub fn register_looper(&self, thread: ThreadHandle) -> BinderResult<()> {
+        self.set_looper_state(thread, LooperState::Registered)
+    }
+
+    /// `BC_EXIT_LOOPER`: clears looper membership on a live member, including
+    /// an idle one, and releases a registered slot exactly once. The connection
+    /// membership itself is kept.
+    pub fn exit_looper(&self, thread: ThreadHandle) -> BinderResult<()> {
+        if thread.connection.device != self.id {
+            return Err(BinderError::PermissionDenied);
+        }
+        let mut state = self.state.lock().unwrap();
+        let record = state.connection_mut(thread.connection.generation)?;
+        let previous = std::mem::replace(
+            &mut record.exact_member_mut(thread)?.looper,
+            LooperState::None,
+        );
+        if previous == LooperState::Registered {
+            record.registered_loopers -= 1;
+        }
+        Ok(())
     }
 
     /// Synchronous `BINDER_THREAD_EXIT` ioctl from the current task. Validates
@@ -589,7 +704,7 @@ impl BinderDevice {
         }
         match record.threads.get(&thread.tid).map(|member| member.epoch) {
             Some(epoch) if epoch == thread.epoch => {
-                record.threads.remove(&thread.tid);
+                record.remove_member(thread.tid);
                 Ok(())
             }
             Some(_) => Err(BinderError::Invalid),
@@ -608,13 +723,8 @@ impl BinderDevice {
         }
         let mut state = self.state.lock().unwrap();
         let record = state.connection_mut(thread.connection.generation)?;
-        let matches = record.threads.get(&thread.tid).is_some_and(|member| {
-            member.epoch == thread.epoch && member.membership == thread.membership
-        });
-        if !matches {
-            return Err(BinderError::Invalid);
-        }
-        record.threads.remove(&thread.tid);
+        record.exact_member(thread)?;
+        record.remove_member(thread.tid);
         Ok(())
     }
 }
@@ -1349,5 +1459,139 @@ mod tests {
         .map(BinderError::errno);
         errno_values.sort_unstable();
         assert_eq!(errno_values, [-95, -75, -22, -16, -1]);
+    }
+
+    fn looper_flags(device: &BinderDevice, thread: ThreadHandle) -> (bool, bool) {
+        let info = device.thread_info(thread).unwrap();
+        (info.looper, info.registered)
+    }
+
+    fn looper_quota(device: &BinderDevice, connection: ConnectionHandle) -> (u32, u32) {
+        let info = device.connection_info(connection).unwrap();
+        (info.max_registered_loopers, info.registered_loopers)
+    }
+
+    #[test]
+    fn looper_state_transitions_and_quota() {
+        let device = BinderDevice::new(0x3f).unwrap();
+        let other = BinderDevice::new(0x3e).unwrap();
+        let owner = process(100, 1);
+        let connection = device.open_connection(owner).unwrap();
+        let identities = [thread(1, 1, owner), thread(2, 1, owner)];
+        let [first, second] = identities.map(|id| device.bind_thread(connection, id).unwrap());
+
+        assert_eq!(looper_quota(&device, connection), (0, 0));
+        assert_eq!(looper_flags(&device, first), (false, false));
+        assert_eq!(device.register_looper(first), Err(BinderError::Invalid));
+        device.enter_looper(first).unwrap();
+        assert_eq!(looper_flags(&device, first), (true, false));
+        assert_eq!(device.enter_looper(first), Err(BinderError::Invalid));
+        assert_eq!(device.register_looper(first), Err(BinderError::Invalid));
+        device.exit_looper(first).unwrap();
+        device.exit_looper(first).unwrap();
+        assert_eq!(looper_flags(&device, first), (false, false));
+
+        device.set_max_threads(connection, 2).unwrap();
+        assert_eq!(looper_quota(&device, connection), (2, 0));
+        device.enter_looper(second).unwrap();
+        assert_eq!(device.register_looper(second), Err(BinderError::Invalid));
+        assert_eq!(looper_flags(&device, second), (true, false));
+        assert_eq!(looper_quota(&device, connection), (2, 0));
+        device.register_looper(first).unwrap();
+        assert_eq!(looper_flags(&device, first), (true, true));
+        assert_eq!(looper_quota(&device, connection), (2, 1));
+
+        // Spare quota still rejects duplicate registration and enter.
+        assert_eq!(device.register_looper(first), Err(BinderError::Invalid));
+        assert_eq!(device.enter_looper(first), Err(BinderError::Invalid));
+        assert_eq!(looper_flags(&device, first), (true, true));
+        assert_eq!(looper_quota(&device, connection), (2, 1));
+        device.exit_looper(second).unwrap();
+        device.register_looper(second).unwrap();
+        assert_eq!(looper_quota(&device, connection), (2, 2));
+        device.exit_looper(first).unwrap();
+        assert_eq!(looper_quota(&device, connection), (2, 1));
+
+        assert_eq!(
+            device.bind_thread(connection, identities[1]).unwrap(),
+            second
+        );
+        assert_eq!(looper_flags(&device, second), (true, true));
+
+        assert_eq!(
+            other.register_looper(first),
+            Err(BinderError::PermissionDenied)
+        );
+        assert_eq!(
+            other.set_max_threads(connection, 4),
+            Err(BinderError::PermissionDenied)
+        );
+        assert_eq!(other.exit_looper(first), Err(BinderError::PermissionDenied));
+        device.close_connection(connection).unwrap();
+        for result in [
+            device.enter_looper(first),
+            device.register_looper(first),
+            device.exit_looper(first),
+            device.set_max_threads(connection, 4),
+        ] {
+            assert_eq!(result, Err(BinderError::PermissionDenied));
+        }
+    }
+
+    #[test]
+    fn looper_downsize_and_drop_paths() {
+        let device = BinderDevice::new(0x3f).unwrap();
+        let owner = process(100, 1);
+        let connection = device.open_connection(owner).unwrap();
+        device.set_max_threads(connection, 2).unwrap();
+        let identities = [
+            thread(1, 1, owner),
+            thread(2, 1, owner),
+            thread(3, 1, owner),
+        ];
+        let handles = identities.map(|id| device.bind_thread(connection, id).unwrap());
+        device.register_looper(handles[0]).unwrap();
+        device.register_looper(handles[1]).unwrap();
+        assert_eq!(looper_quota(&device, connection), (2, 2));
+
+        device.set_max_threads(connection, 1).unwrap();
+        assert_eq!(looper_quota(&device, connection), (1, 2));
+        assert_eq!(looper_flags(&device, handles[0]), (true, true));
+        assert_eq!(looper_flags(&device, handles[1]), (true, true));
+        assert_eq!(
+            device.register_looper(handles[2]),
+            Err(BinderError::Invalid)
+        );
+        device.exit_looper(handles[0]).unwrap();
+        assert_eq!(looper_quota(&device, connection), (1, 1));
+        assert_eq!(
+            device.register_looper(handles[2]),
+            Err(BinderError::Invalid)
+        );
+        device.exit_looper(handles[1]).unwrap();
+        device.register_looper(handles[2]).unwrap();
+
+        // Synchronous exit releases the slot once and removes membership.
+        device.exit_thread(connection, identities[2]).unwrap();
+        assert_eq!(looper_quota(&device, connection), (1, 0));
+        assert_eq!(device.thread_info(handles[2]), Err(BinderError::Invalid));
+        device.exit_thread(connection, identities[2]).unwrap();
+        assert_eq!(looper_quota(&device, connection), (1, 0));
+        assert_eq!(device.connection_info(connection).unwrap().thread_count, 2);
+
+        // Recreated membership starts idle; old exact handles are stale.
+        let rebound = device.bind_thread(connection, identities[2]).unwrap();
+        assert_eq!(looper_flags(&device, rebound), (false, false));
+        assert_eq!(
+            device.register_looper(handles[2]),
+            Err(BinderError::Invalid)
+        );
+        assert_eq!(device.retire_thread(handles[2]), Err(BinderError::Invalid));
+        device.register_looper(rebound).unwrap();
+        device.retire_thread(rebound).unwrap();
+        assert_eq!(looper_quota(&device, connection), (1, 0));
+        assert_eq!(device.connection_info(connection).unwrap().thread_count, 2);
+        assert_eq!(device.retire_thread(rebound), Err(BinderError::Invalid));
+        assert_eq!(looper_quota(&device, connection), (1, 0));
     }
 }

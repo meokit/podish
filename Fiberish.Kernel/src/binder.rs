@@ -1,4 +1,4 @@
-//! Binder device object graph (B36a, first slice).
+//! Binder device object graph (B36a) and write-command decoder (B36b).
 //!
 //! Per-device connection, context-manager and member-thread state behind one
 //! short device mutex, shared by Native and Browser. No managed objects, raw
@@ -52,12 +52,21 @@
 //! Non-context nodes, handles, strong/weak and buffer-transfer references,
 //! target-buffer pins, ordered owner notifications and acknowledgement tokens
 //! are implemented in `binder/device/object.rs` over `binder/device/reference.rs`.
-//! Later stages cover transactions, queues and priority (B36b), arena and FD
-//! transfer (B36c), the managed switch and checkpoint restore (B36d), and guest
-//! ioctl entry.
+//! `binder/command.rs` decodes the B36b write-command stream
+//! (`BinderDeviceInode.ConsumeCommands`): `consume_commands` validates the
+//! write cursor, copies the opcode and exact nonzero body separately through
+//! caller closures, decodes the 64-bit protocol into `BinderCommand` and
+//! advances the cursor only after the command handler succeeds. It performs no
+//! guest address validation, transaction validation, object work or FFI.
+//!
+//! Later stages cover transaction handling, queues and priority (B36b), arena
+//! and FD transfer (B36c), the managed switch and checkpoint restore (B36d),
+//! and guest ioctl entry.
 
+mod command;
 mod device;
 
+pub use command::{consume_commands, BinderCommand, BinderTransaction};
 pub use device::object::{
     BufferPin, HandleInfo, NodeId, NodeInfo, NodeNotificationKind, NotificationId,
     OwnerNotification, FLAT_BINDER_FLAG_SECURITY_CONTEXT, MAX_REFERENCES,
@@ -74,3 +83,9 @@ mod acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod watch_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod looper_acceptance;
+
+#[cfg(test)]
+mod command_acceptance;

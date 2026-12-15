@@ -112,6 +112,22 @@ Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定�
 
 运行 Binder 模型和并发测试可使用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::`。
 
+### B36b1–2 逐条提交 Binder 写命令
+
+[写命令解码器](../Fiberish.Kernel/src/binder/command.rs)按 64 位 Binder 布局处理 17 个命令码。调用方提供写区大小、已消费字节数、按相对偏移复制数据的函数和命令处理函数。解码器先取 4 字节命令码，再按需取本条命令的正文。普通事务正文占 64 字节，scatter/gather 事务多 8 字节。死亡通知的句柄和 cookie 紧密排列，占 12 字节。解码结果不携带 guest 填写的发送者身份。
+
+只有处理函数成功后，游标才跨过当前命令。复制失败返回 `-EFAULT`，长度不足或写区超过 1 MiB 返回 `-EINVAL`，未知命令返回 `-EOPNOTSUPP`。处理函数的错误原样返回。调用方可以从保留的游标重试，已完成的命令不会再次提交。
+
+[验收测试](../Fiberish.Kernel/src/binder/command_acceptance.rs)从字节流检查字段位置、复制顺序、错误和重试。可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::command` 复测。生产 ioctl、guest 内存访问、事务交付和读阶段仍由托管实现处理。
+
+### B36b3–4 按连接管理 Binder 线程登记
+
+[设备状态](../Fiberish.Kernel/src/binder/device.rs)为每个连接单独记录注册上限和当前数量。新连接的上限为零。`BC_ENTER_LOOPER` 允许线程进入消息循环，不占注册名额。`BC_REGISTER_LOOPER` 占用一个名额。已经进入或注册的线程再次执行任一命令都会收到 `-EINVAL`。调低上限不会移除已注册线程，只有当前数量降到上限以下才能再注册。
+
+`BC_EXIT_LOOPER` 保留线程与连接的绑定。`BINDER_THREAD_EXIT` 和任务退出会解除绑定。三条路径都只在原线程已注册时归还名额。重新绑定会产生新的成员代次，旧句柄无法影响新登记。线程创建请求和等待唤醒还需接入读队列。
+
+[线程登记验收](../Fiberish.Kernel/src/binder/looper_acceptance.rs)让两个线程竞争最后一个注册名额，获胜者退出消息循环并归还名额后，另一线程才能注册。另一项测试由同一个线程依次执行进入、退出和注册。注册因名额不足失败时，前 8 字节已经提交。提高上限后只重读偏移 8 的注册命令。
+
 ## 实施顺序和退出条件
 
 批次号表示交付边界。B31 与 B33 的队列部分可并行。B36a 可以提前开发，Binder 无需先改成 C# 串行服务。B38 汇总验证，每批都要跑对应的并发与取消回归。
