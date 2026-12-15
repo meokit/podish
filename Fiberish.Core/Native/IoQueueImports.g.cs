@@ -15,6 +15,8 @@ internal sealed unsafe partial class NativeIoQueue
     private static partial void Free(nint queue);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_submit")]
     internal static partial int Submit(NativeIoQueue queue, int op, long ino, long offset, int length, byte* source);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_adopt")]
+    internal static partial int Adopt(NativeIoQueue queue, int id, long ino, long offset, int length);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_next")]
     internal static partial int Next(NativeIoQueue queue, out Submission output);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_defer")]
