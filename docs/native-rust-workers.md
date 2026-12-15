@@ -71,6 +71,8 @@ Rust 维护每个 MM 的代次和活跃 lane 集合。破坏性修改先阻止�
 
 ## Binder 直接迁入 Rust
 
+[B29 Binder 与 I/O 边界审计](b29-binder-io-audit.md)记录了现有连接、事务与 FD 的生命周期，并列出迁移时需要验证的锁顺序、提交边界和快照恢复条件。
+
 从现有 [Binder 设备](../Fiberish.Core/VFS/BinderDeviceInode.cs)、[对象和文件传递](../Fiberish.Core/VFS/BinderDeviceInode.Objects.cs)及[快照图](../Fiberish.Core/VFS/BinderDeviceInode.CheckpointGraph.cs)提取行为契约。目标为 `Fiberish.Kernel/src/binder/`，保持现有 64 位协议、错误码和设备隔离。guest 间 IPC 直接使用 Rust 内核对象和调度器。只有真正的外部设备操作才产生宿主请求。
 
 | 阶段 | Rust 所有权 | 必须验证 |
