@@ -40,6 +40,10 @@ impl IdleRegistry {
         lane < LANES && self.registered & (1u64 << lane) != 0
     }
 
+    pub(super) fn registered_mask(&self) -> u64 {
+        self.registered
+    }
+
     pub(super) fn arm(&mut self, lane: u32) -> Option<(Arc<LaneDoorbell>, LaneToken)> {
         if lane >= LANES {
             return None;

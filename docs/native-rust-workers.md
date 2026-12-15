@@ -201,6 +201,14 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 [Chrome 测试](../tests/browser/smp/dispatch_probe.rs)中，lane 0 在第一次回调向最高编号的 lane 依次发送调试、抢占和调试请求，第二次回调检查目标仍在执行。目标在其他 lane 完成后读取合并的原因。线程结束后，测试检查执行已结束且旧票据不再接受请求。该测试沿用上面的 B30 命令。生产 guest 仍使用共享轮次停止字。
 
+### B32a 按地址空间暂停任务派发
+
+在受控 Rust 会话中，`DispatchGroup::pause_memory()` 在会话锁内校验线程组代次，按 [MemoryLifetime](../Fiberish.Kernel/src/mm_lifetime.rs) 实例暂停新派发。它向使用该实例的所有在途执行票据追加 `Invalidate`，包括已取得执行权但尚未进入内存保护区的任务，以及正在关闭的任务。调用方立即获得 [MemoryPause](../Fiberish.Kernel/src/exit/dispatch/mm_pause.rs)，无需等待其他 worker。
+
+`target_mask()` 记录最初的目标 lane。`remaining_mask()` 逐一核对原始票据，回调退出、内存保护释放、执行权归还后，才从剩余集合移除对应的 lane。其他地址空间可立即复用该 lane。即使 `is_drained()` 已返回真，暂停仍然有效。同一地址空间的就绪任务可以排队，但无法被选中，也不会通知空闲 worker。释放暂停句柄后，调度器按就绪任务的亲和性通知已登记的空闲 lane。提前释放句柄会重新允许派发，已发出的中断仍保留到对应执行结束。
+
+这一步仅约束受控会话内的任务派发。生产 guest 的映射修改还需覆盖共享 backing 的其他地址空间，并确认 TLB 和代码缓存失效。仅凭 `is_drained()` 无法安全地改写页表或回收页面。
+
 ### B33a 宿主请求的启动与完成
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。

@@ -100,7 +100,7 @@ fn allocate_generation(counter: &AtomicU64) -> Option<u64> {
         .ok()
 }
 
-fn allocate_local_generation(next: &mut u64) -> Option<u64> {
+pub(crate) fn allocate_local_generation(next: &mut u64) -> Option<u64> {
     if *next == 0 || *next == u64::MAX {
         return None;
     }
@@ -295,6 +295,41 @@ impl RunBook {
             mask &= mask - 1;
         }
         false
+    }
+
+    // Record a sticky Invalidate on every active ticket matching `matches`,
+    // bounded by the active-lane mask. This deliberately does not allocate a
+    // receipt sequence or clear existing reasons, like `signal_exit`.
+    pub(crate) fn invalidate_matching(
+        &mut self,
+        mut matches: impl FnMut(i32, u64) -> bool,
+        mut capture: impl FnMut(RunTicket),
+    ) -> u64 {
+        if self.session == 0 {
+            return 0;
+        }
+        let session = self.session;
+        let mut remaining = self.active;
+        let mut matched = 0u64;
+        while remaining != 0 {
+            let lane = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            let active = &mut self.lanes[lane];
+            if active.generation == 0 || !matches(active.tid, active.epoch) {
+                continue;
+            }
+            active.interrupts.insert(InterruptReason::Invalidate);
+            capture(RunTicket {
+                session,
+                tid: active.tid,
+                epoch: active.epoch,
+                engine: active.engine,
+                lane: lane as u32,
+                generation: active.generation,
+            });
+            matched |= 1u64 << lane;
+        }
+        matched
     }
 
     pub(crate) fn lane_busy(&self, lane: u32) -> bool {

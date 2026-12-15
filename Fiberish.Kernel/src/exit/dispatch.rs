@@ -6,6 +6,7 @@
 
 use super::{ExitCoordinator, TaskKey};
 pub(crate) mod idle;
+pub(crate) mod mm_pause;
 use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{
     InterruptReason, InterruptReceipt, InterruptSet, RunBook, RunTicket,
@@ -72,6 +73,7 @@ pub(super) struct DispatchState {
     slots: Vec<Option<(TaskKey, u64)>>,
     entries: HashMap<TaskKey, Entry>,
     runbook: RunBook,
+    pauses: mm_pause::MemoryPauses,
     idle: idle::IdleRegistry,
 }
 
@@ -139,11 +141,19 @@ impl DispatchState {
         }
     }
 
+    fn notify_ready(&self, ready: ReadyTicket) {
+        if let Some((_, spec)) = resolve_ready(self, ready) {
+            if spec.allowed != 0 {
+                self.idle.notify_allowed(spec.allowed);
+            }
+        }
+    }
+
     // Resolve a retired running entry in place. Returns true when it was
     // re-admitted or parked; terminal outcomes converge on one removal and
     // termination path here, leaving exact-key membership cleanup to the caller.
     fn settle_entry(&mut self, key: TaskKey, now: i64, outcome: RunOutcome) -> bool {
-        let mut notify_allowed = 0u64;
+        let mut published = None;
         let keep = {
             let Self {
                 queue,
@@ -167,7 +177,7 @@ impl DispatchState {
                                     Self::set_slot_in(slots, ready, key);
                                     entry.spec.since = now;
                                     entry.phase = Phase::Ready(ready);
-                                    notify_allowed = entry.spec.allowed;
+                                    published = Some(ready);
                                     false
                                 }
                                 None => true,
@@ -194,8 +204,8 @@ impl DispatchState {
         if !keep {
             self.entries.remove(&key);
         }
-        if notify_allowed != 0 {
-            self.idle.notify_allowed(notify_allowed);
+        if let Some(ready) = published {
+            self.notify_ready(ready);
         }
         keep
     }
@@ -208,6 +218,9 @@ fn resolve_ready(dispatch: &DispatchState, ticket: ReadyTicket) -> Option<(TaskK
         return None;
     }
     let entry = dispatch.entries.get(&key)?;
+    if dispatch.pauses.is_paused(&entry.mm) {
+        return None;
+    }
     match entry.phase {
         Phase::Ready(current)
             if current == ticket && entry.task.status.0.load(Ordering::Acquire) == TASK_READY =>
@@ -316,21 +329,23 @@ impl ExitCoordinator {
                             pending: InterruptSet::default(),
                         },
                     );
-                    true
+                    Some(ticket)
                 }
-                None => false,
+                None => None,
             },
-            None => false,
+            None => None,
         };
-        if !admitted {
+        let Some(ticket) = admitted else {
             task.rollback_dispatch_binding();
             if created {
                 state.dispatch = None;
             }
-        } else if let Some(dispatch) = state.dispatch.as_deref() {
-            dispatch.idle.notify_allowed(spec.allowed);
+            return false;
+        };
+        if let Some(dispatch) = state.dispatch.as_deref() {
+            dispatch.notify_ready(ticket);
         }
-        admitted
+        true
     }
 
     /// Pick and claim one permitted ready task on `lane`, then run `execute`
@@ -526,10 +541,9 @@ impl ExitCoordinator {
         }
         dispatch.set_slot(ticket, key);
         entry.spec.since = now;
-        let allowed = entry.spec.allowed;
         entry.phase = Phase::Ready(ticket);
         dispatch.entries.insert(key, entry);
-        dispatch.idle.notify_allowed(allowed);
+        dispatch.notify_ready(ticket);
         true
     }
 }

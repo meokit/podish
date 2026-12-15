@@ -5,6 +5,7 @@
 //! callbacks without owning a second scheduler or state table.
 use super::{ensure_group_locked, ExitCoordinator, TaskKey};
 use crate::exit::dispatch::idle::IdleWait;
+use crate::exit::dispatch::mm_pause::{self, MemoryPause};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
@@ -167,6 +168,14 @@ impl DispatchGroup {
             coordinator: Arc::downgrade(&self.coordinator),
             key,
         })
+    }
+
+    /// Freeze admission for this exact group's memory lifetime. The pause owns
+    /// the coordinator until dropped, rejects a stale group or duplicate MM
+    /// pause, and records sticky `InterruptReason::Invalidate` on the exact
+    /// executing tickets of this MM without waiting for workers.
+    pub fn pause_memory(&self) -> Option<MemoryPause> {
+        mm_pause::pause(&self.coordinator, self.tgid, self.epoch, &self.mm)
     }
 
     /// Close this exact group epoch. The first valid close succeeds even when
