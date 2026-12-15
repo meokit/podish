@@ -49,6 +49,28 @@ translations and all writable aliases remain valid until a single commit.
 Continue testing cancellation, final close and signal restart. Use the
 per-syscall profile to select further parallel operations for real workloads.
 
+## Independent Browser scheduling
+
+Prioritize dispatch over expanding individual I/O grants. A busy vCPU should
+be able to park its current task and run another eligible task while unrelated
+vCPUs continue. The current owner also executes lane zero. Move host-only work
+to an asynchronous service and account for its CPU cost separately.
+
+| Batch | Deliverable | Evidence required |
+| --- | --- | --- |
+| 22 | Share Rust task and wait state, run queue membership, priority inheritance, aging and CPU placement across Browser and Native | Reject duplicate admission and stale generations. Exercise TID reuse, priority, affinity, repeated waits, exit and checkpoint queue order on both targets |
+| 23 | Let resident Browser workers claim additional runnable tasks from bounded per-CPU queues, starting with the Native ready lease protocol | No simultaneous owners or stale claims. Show task switches without an intervening owner dispatch, fair service and prompt urgent stops |
+| 24 | Park and resume Rust syscall operations by task identity and wait generation | Race completion with park, signals and exit. Deliver the result once and allow independent guest work while I/O waits |
+| 25 | Queue managed driver calls to a host service with owned arguments and asynchronous replies | Stall one driver and show unrelated lanes still retire instructions. Check cancellation, saturation and shutdown |
+| 26 | Move timer expiry, signal delivery and exit coordination to Rust safe points | Exercise targeted and process signals, restart, timer ordering, thread group exit and TID reuse |
+| 27 | Protect concurrent MM changes with page pins, deferred reclamation and cross-vCPU translation invalidation | Race faults and native execution with unmap, fork, protection, JIT invalidation and page reuse |
+| 28 | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing, urgent stop and multi-vCPU checkpoint and restore under load |
+
+Track task switches per owner visit, time spent waiting for peers and host
+service latency separately. Compare performance only against a separate
+build of `main`. Keep the existing join while resources still have round-scoped
+lifetimes. Resume filesystem expansion below as the scheduling protocols land.
+
 ## Browser filesystem migration
 
 Move filesystem state and decisions into Rust shared memory. A vCPU should
@@ -73,8 +95,8 @@ Do not serialize path resolution or cache hits through that worker.
 | 19 | Move each SQLite connection and its VFS handles to a storage executor. Submit whole transactions | Check WAL recovery, exclusive volume ownership, commit ordering, cancellation before execution and completion after task exit |
 | 20 | Unify file-backed mmap faults, dirty tracking and writeback | Race faults with truncate, unmap, fork, msync and final close. Preserve writes that race an older flush |
 | 21a | Submit protected, one-page positioned reads from AArch64 vCPUs | Check descriptor reuse, destination protection, signal restart, exit and checkpoint admission |
-| 21b | Extend submission to partial and multi-page reads. Give shared offsets a versioned lease before extending read | Measure the owner path, test short transfers and lseek races, and verify a live multi-vCPU checkpoint with pending I/O before widening grants |
-| 22 | Migrate remaining filesystem providers including procfs, devpts and FUSE | Validate guest boot, cancellation, checkpoint and restore across providers |
+| 21b (deferred) | Extend submission to partial and multi-page reads. Give shared offsets a versioned lease before extending read | Measure the owner path, test short transfers and lseek races, and verify a live multi-vCPU checkpoint with pending I/O before widening grants |
+| 29 | Migrate remaining filesystem providers including procfs, devpts and FUSE | Validate guest boot, cancellation, checkpoint and restore across providers |
 
 Never retain guest pointers across suspension. Revalidate the destination and
 file identity before publishing data. Bound queued and active resources, keep
