@@ -68,7 +68,7 @@ or calls into the Rust ticket table.
   the open handle. Unix retains the handle across unlink. Windows retains
   shared state and verifies file identity on the transient handle.
 * Hostfs opens, writes, file-backed faults and metadata can still run on
-  the scheduler. SQLite transactions and synchronous lifecycle operations
+  the scheduler. Synchronous metadata calls and lifecycle operations
   remain potential stalls. The worker count bounds concurrency, so four
   stalled host calls can delay new work on any volume.
 
@@ -101,15 +101,26 @@ an ancestor moved while the copy was pending.
 and [flush state](../Fiberish.Kernel/src/silk_sync.rs). The adapter commits
 directory edits and link counts in SQLite before dropping namespace references.
 Zero-link rows survive until payload deletion so a mount can finish cleanup
-after a forced stop. The per-volume session gate still covers SQLite and
-payload mutations. The persistent schema and file layout are unchanged.
+after a forced stop. The per-volume session gate protects submission. Queued
+writeback releases it before waiting for the storage worker. The persistent schema and file layout are unchanged.
 
 The [Rust metadata store](../Fiberish.Kernel/src/silk_db/store.rs) uses
 rusqlite with cached statements. Native links bundled SQLite into
-`fiberish_netstack`. Browser keeps its single SQLite archive and OPFS VFS.
-The [managed bridge](../Fiberish.SilkFS/NativeSilkSession.cs) owns one
-SafeHandle per session. The four exports open, close, execute and free
-results. A single [request](../Fiberish.Kernel/src/silk_db/wire.rs) carries
+`fiberish_netstack`. Each [Native session](../Fiberish.Kernel/src/silk_db/executor.rs)
+opens the connection on its own thread. Calls and queued edits share a FIFO
+with 32 waiting slots. Close disconnects the sender and joins the owner after
+it finishes accepted work and callbacks. The [managed bridge](../Fiberish.SilkFS/NativeSilkSession.cs)
+holds the session and ticket in separate SafeHandles. The callback only posts
+a scheduler wake. Callers may poll the final result after closing the session.
+
+Browser links SQLite and its OPFS VFS into a [separate Wasm worker](browser-rust-syscalls.md#silkfs-和-rusqlite).
+On both targets a dirty inode flush and the final row deletion following a
+queued payload removal can park their caller. Retirement cancels an unclaimed
+batch or detaches the waiter from a running one. An abandoned flush restores
+the inode dirty flag. Synchronous queries, directory transactions, inline
+payload transitions and shutdown can still wait behind earlier requests.
+
+A single [request](../Fiberish.Kernel/src/silk_db/wire.rs) carries
 a lookup or an ordered batch of edits. Rust validates the entire batch
 before starting a transaction. A failed edit rolls back the batch.
 A returned buffer belongs to the caller until release and holds no borrowed

@@ -119,8 +119,9 @@ All must import one wasm32 shared memory (flags 3,
 maximum 65536 pages); the runtime owns env.memory with initial 8192 pages,
 and all WebCIL/R2R modules import webcil.memory with compatible minima.
 Duplicates, missing/extra/nested modules, mismatched memories and orphan or
-inconsistent gzip/Brotli Wasm variants are rejected. The independent ANGLE
-Wasm defines its own private memory and is counted separately.
+inconsistent gzip/Brotli Wasm variants are rejected. The SilkFS metadata worker
+(`podish-silk-db.wasm`) and optional ANGLE module each define private memory.
+The audit checks these separately and hashes their companion scripts.
 The JSON report records file SHA-256 and memory metadata. It is not a
 signature or full runtime correctness proof.
 

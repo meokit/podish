@@ -102,7 +102,7 @@ done
 
 ## SilkFS 外置文件异步读取
 
-第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。第 17 批把外置文件的打开、写回等操作也接入队列。内联数据和 SQLite 元数据仍可能同步占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
+第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。第 17 批把外置文件的打开、写回等操作也接入队列。第 19 批把 SQLite 移入单独的 Worker。内联数据和同步元数据请求仍可能占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
 
 1. [SilkInode](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs) 按文件页提交最多 4096 字节的请求。普通读在恢复时重查 inode 版本和驻留页，保留并发写入的数据。缺页由现有的 VMA 完成路径重验。
 2. 第 16b 批让 Browser 和 Native 共用每卷一个的 [Rust 请求队列](../Fiberish.Kernel/src/io_queue.rs)。每卷最多容纳 32 个请求，最多 16 个在执行。Rust 请求缓冲区共用 64 KiB 额度，包含尚未领取的结果。同一文件的读可以并行派发，修改操作要等该文件的前序请求完成。队列满时，[调度器桥接层](../Fiberish.Core/Core/HostIoQueue.cs)挂起申请者。后端暂时没有空位时，按原票据和位置等待重试。
@@ -230,17 +230,23 @@ Native 另有 [SQLite 事务中止与硬链接恢复](../Fiberish.Tests/VFS/Silk
 
 ## SilkFS 和 rusqlite
 
-第 16a 批移除了 C# SQLite 驱动与三个 SQLitePCLRaw 依赖。Native 在 Rust 静态库和动态库中编入 SQLite。Browser 关闭 rusqlite 的默认功能，只启用语句缓存，沿用[已有 SQLite 和 OPFS VFS](../Podish.Browser/native/sqlite/CMakeLists.txt)。由 Rust 在打开数据库之前注册 VFS，OPFS 元数据文件的访问句柄仍属于模拟器 Worker。
+第 16a 批移除了 C# SQLite 驱动与三个 SQLitePCLRaw 依赖。Native 在 Rust 静态库和动态库中编入 SQLite。Browser 关闭 rusqlite 的默认功能，只启用语句缓存，沿用[已有 SQLite 和 OPFS VFS](../Podish.Browser/native/sqlite/CMakeLists.txt)。Rust 在打开数据库之前注册 VFS。
 
 [托管层](../Fiberish.SilkFS/SilkMetadataStore.cs)把目录操作、链接数和白化标记等编辑按顺序组成一条请求。回调只收集编辑，回调结束后才统一提交。名称、属性和内联数据按字节复制，区分空值与缺失记录。Rust 使用 rusqlite 完成连接管理、迁移、查询、提交和回滚。打开 OPFS 时先设置独占锁，再访问 schema。保持外键、WAL 和 `synchronous=FULL`，遇锁立即报错，避免在调度线程上睡眠重试。
 
-第 18 批接入的 [Native 专用线程](native-rust-kernel.md#dedicated-native-io-workers)处理 SilkFS 软件缓存的外置文件操作，以及 Hostfs 的冷读和刷盘。两端仍同步调用 Rust 的 SQLite 接口。第 19 批计划将整个事务交给存储线程，等待期间只挂起发起请求的任务。当前 Browser SQLite 使用 `SQLITE_THREADSAFE=0`，同一份 SQLite 实例的初始化、事务和关闭都要在同一个执行线程完成。
+第 18 批接入的 [Native 专用线程](native-rust-kernel.md#dedicated-native-io-workers)处理 SilkFS 软件缓存的外置文件操作，以及 Hostfs 的冷读和刷盘。
+
+第 19 批为每个 Browser 卷创建[元数据 Worker](../Podish.Browser/frontend/public/podish-silk-worker.mjs)。独立的 `podish-silk-db.wasm` 使用私有内存，包含 Rust、rusqlite、`SQLITE_THREADSAFE=0` 的 SQLite 和 OPFS VFS。该 Worker 独占数据库及 WAL、SHM、journal 句柄，负责初始化、执行和关闭。模拟器 Worker 持有卷租约，关卷时等待队列排空和句柄关闭，再释放租约。外置文件使用另一个 Worker。
+
+[请求协议](../Podish.Browser/frontend/public/podish-silk-protocol.mjs)按连接顺序处理查询和完整事务。提交时复制输入，异步队列限制为 32 项、总输入 64 MiB。同步回复使用 64 KiB 的共享窗口分段传输。写回脏 inode 和异步删除外置文件后的清理事务通过共享中断唤醒调度器。等待时不持有会话锁。任务退出只能取消尚未开始的事务，执行中的事务继续完成。同步查询、目录编辑、内联数据转换和关卷仍可能等待队列。
+
+[故障测试](../tests/browser-storage/opfs_handle_smoke.py)在测试副本中截断一次 WAL 写入，终止 Worker 后重开，检查已提交的大值和未提交的新键。另用 `opfs_mutation.py --stall-metadata` 在 Worker 取得事务执行权后暂停，验证另一个 guest 进程可以完成 tmpfs 读写，且 `fsync` 直到提交后才返回。
 
 [兼容性样本](../tests/storage/silkfs/generate.py)覆盖 v2 拒绝、v3 升级和 v4 事务中止。测试直接解压已提交的数据库样本。运行 `dotnet test Fiberish.SilkFS.Tests -c Release` 验证存储接口。上面的四次启动测试可交换新旧发布目录，验证相同 v4 卷在两版驱动之间重开。此处只验证格式兼容性。性能对照仍使用 `main`。
 
 ## SilkFS 外置文件异步写回
 
-第 17 批将普通文件的打开、写回、截断、刷盘、显式关闭和删除接入 [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs)。调度线程仍负责发起请求。等待期间其他任务可以运行，同一卷的 Worker 仍顺序执行操作。SQLite、挂载恢复、关机清理和部分内核内部同步路径仍可能阻塞调度线程。
+第 17 批将普通文件的打开、写回、截断、刷盘、显式关闭和删除接入 [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs)。调度线程仍负责发起请求。等待期间其他任务可以运行，同一卷的 Worker 仍顺序执行操作。同步元数据请求、挂载恢复、关机清理和部分内核内部同步路径仍可能阻塞调度线程。
 
 - [打开文件](../Fiberish.Core/Syscalls/SyscallHandlers.PendingOpen.cs)时先预留 fd 并固定文件及挂载，成功后才发布。关闭时先摘除对应 fd，后续回调只操作原文件。已提交的修改在调用者退出后仍保留顺序约束。
 - [写入](../Fiberish.Core/VFS/SilkInode.Async.cs)遇到内联转外置或部分覆盖未驻留页时可以挂起。恢复后重新解析用户缓冲区和文件位置。增长前预留配额，失败时归还。新外置文件刷盘成功后才切换 SQLite 记录。
@@ -251,6 +257,7 @@ Native 另有 [SQLite 事务中止与硬链接恢复](../Fiberish.Tests/VFS/Silk
 ```sh
 for n in 1 2 4; do
   python3 -B tests/browser/opfs_mutation.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME"
+  python3 -B tests/browser/opfs_mutation.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME" --stall-metadata
 done
 python3 -B tests/browser/opfs_mutation.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME"
 ```
@@ -286,7 +293,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 19 批，让存储线程持有 SQLite 连接和 VFS 句柄，以完整事务为单位提交。验证卷独占、WAL 恢复和提交后调用者退出。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 20 批，统一文件映射缺页、脏页跟踪和写回。验证截断、解除映射、fork、msync 和最后一次关闭期间的并发修改。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
