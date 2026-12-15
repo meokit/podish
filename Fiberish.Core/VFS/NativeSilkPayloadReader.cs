@@ -1,100 +1,99 @@
 #if FIBER_NATIVE_KERNEL
-using System.Diagnostics;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.SilkFS;
 
 namespace Fiberish.VFS;
 
-// One transport per volume. Opening the file can itself block, so only a
-// worker touches a host handle. The scheduler exclusively owns the ticket map.
-internal sealed class NativeSilkPayloadReader : ISilkAsyncPayloadReader, IHostIoTransport, IDisposable
+// One queue per volume. The scheduler owns the tickets. Workers receive only
+// an inode number, operation parameters and their private transfer buffer.
+internal sealed class NativeSilkPayloadReader : ISilkAsyncPayloadStore, IDisposable
 {
-    private const int Pending = -(int)Errno.EAGAIN;
-    private const int IoError = -(int)Errno.EIO;
-    private readonly NativeSilkPayloadStore _store;
+    private readonly NativeHostIoTransport _transport;
     private readonly HostIoQueue _queue;
-    private readonly Dictionary<int, Read> _reads = [];
-    private int _workers;
-    private (int Id, long Timestamp) _lastCompletion;
 
     internal NativeSilkPayloadReader(NativeSilkPayloadStore store)
     {
-        _store = store;
-        _queue = new HostIoQueue(this);
+        _transport = new NativeHostIoTransport((request, bytes) => Execute(store, request, bytes));
+        _queue = new HostIoQueue(_transport);
     }
 
     public ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination) =>
         _queue.ReadAsync(task, ino, offset, destination);
 
-    public int Begin(KernelScheduler scheduler, NativeIoQueue.Submission request, ReadOnlySpan<byte> source)
+    public ValueTask<int> OpenAsync(FiberTask task, long ino, FileMode mode) =>
+        _queue.ExecuteAsync(task, HostIoOperation.Open, ino, (int)mode, default, default);
+
+    public ValueTask<int> WriteAsync(FiberTask task, long ino, long offset, ReadOnlyMemory<byte> source) =>
+        _queue.ExecuteAsync(task, HostIoOperation.Write, ino, offset, source, default);
+
+    public ValueTask<int> TruncateAsync(FiberTask task, long ino, long length) =>
+        _queue.ExecuteAsync(task, HostIoOperation.Truncate, ino, length, default, default);
+
+    public ValueTask<int> FlushAsync(FiberTask task, long ino) =>
+        _queue.ExecuteAsync(task, HostIoOperation.Flush, ino, 0, default, default);
+
+    public ValueTask<int> RemoveAsync(FiberTask task, long ino) =>
+        _queue.ExecuteAsync(task, HostIoOperation.Remove, ino, 0, default, default);
+
+    public ValueTask<int> CloseAsync(FiberTask task, long ino) =>
+        _queue.ExecuteAsync(task, HostIoOperation.Close, ino, 0, default, default);
+
+    public void Dispose()
     {
-        if (request.Op != (int)HostIoOperation.Read) return -(int)Errno.EINVAL;
-        // Cancellation releases a Rust ticket immediately, but an in-flight
-        // host call still owns its buffer and counts against the worker limit.
-        if (_workers >= NativeIoQueue.Depth) return Pending;
-        var read = new Read(this, scheduler, request);
-        _reads.Add(request.Id, read);
-        _workers++;
-        if (ThreadPool.UnsafeQueueUserWorkItem(static item => item.Run(), read, preferLocal: false))
-            return 0;
-        _workers--;
-        _reads.Remove(request.Id);
-        return IoError;
+        _queue.Dispose();
+        _transport.Dispose();
+        _transport.Drain();
     }
 
-    public int Poll(int id, Span<byte> destination)
+    private static int Execute(NativeSilkPayloadStore store, NativeIoQueue.Submission request, byte[] bytes)
     {
-        if (!_reads.TryGetValue(id, out var read)) return IoError;
-        if (read.Result == Pending) return Pending;
-        _reads.Remove(id);
-        _lastCompletion = (id, read.CompletedAt);
-        if (read.Result > destination.Length) return IoError;
-        if (read.Result > 0) read.Buffer.AsSpan(0, read.Result).CopyTo(destination);
-        return read.Result;
-    }
-
-    public long CompletedAt(int id) => _lastCompletion.Id == id ? _lastCompletion.Timestamp : 0;
-
-    public void Cancel(int id)
-    {
-        if (_reads.Remove(id, out var read)) read.Cancelled = true;
-    }
-
-    public void Dispose() => _queue.Dispose();
-
-    private sealed class Read(NativeSilkPayloadReader owner, KernelScheduler scheduler, NativeIoQueue.Submission request)
-    {
-        internal readonly byte[] Buffer = new byte[request.Length];
-        internal volatile bool Cancelled;
-        internal int Result = Pending;
-        internal long CompletedAt;
-
-        internal void Run()
+        var ino = request.Ino;
+        var op = (HostIoOperation)request.Op;
+        try
         {
-            var count = IoError;
-            try
+            // The payload path is the volume's stable inode identity, even
+            // after guest unlink. Each host handle lives for one operation.
+            switch (op)
             {
-                if (!Cancelled)
-                {
-                    using var handle = owner._store.Open(request.Ino, FileMode.Open, FileAccess.Read);
-                    if (!Cancelled) count = handle.Read(Buffer, request.Offset);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-            {
-                count = IoError;
+                case HostIoOperation.Close:
+                    return 0; // Per-inode barrier after all outstanding host handles have closed.
+                case HostIoOperation.Remove:
+                    store.Delete(ino);
+                    return 0;
+                case HostIoOperation.Open:
+                    var mode = (FileMode)request.Offset;
+                    using (store.Open(ino, mode, mode == FileMode.Open ? FileAccess.Read : FileAccess.Write))
+                        return 0;
             }
 
-            CompletedAt = Stopwatch.GetTimestamp();
-            // Post even a canceled completion to release physical capacity.
-            // Never dereference a task, Rust ticket, or guest address here.
-            scheduler.Schedule(() =>
+            var access = op == HostIoOperation.Read ? FileAccess.Read : FileAccess.Write;
+            using var handle = store.Open(ino, FileMode.Open, access);
+            switch (op)
             {
-                owner._workers--;
-                Result = count;
-                BrowserSchedulerHostBridge.WakeHostIoWaiters(scheduler);
-            });
+                case HostIoOperation.Read:
+                    return handle.Read(bytes, request.Offset);
+                case HostIoOperation.Write:
+                    // NativeSilkPayloadStore uses RandomAccess.Write, which
+                    // either writes the entire buffer or throws.
+                    handle.Write(bytes, request.Offset);
+                    return bytes.Length;
+                case HostIoOperation.Truncate:
+                    handle.SetLength(request.Offset);
+                    return 0;
+                case HostIoOperation.Flush:
+                    handle.Flush();
+                    return 0;
+                default:
+                    return -(int)Errno.EINVAL;
+            }
+        }
+        catch (UnauthorizedAccessException) { return -(int)Errno.EACCES; }
+        catch (ArgumentException) { return -(int)Errno.EINVAL; }
+        catch (Exception ex) when (ex is IOException or NotSupportedException)
+        {
+            // A missing backing file after metadata lookup is a storage failure.
+            return -(int)Errno.EIO;
         }
     }
 }

@@ -125,25 +125,31 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
         return dropped;
     }
 
-    protected override void Shutdown()
+    protected override void Shutdown() => Shutdown(flush: true);
+
+    // A partially loaded mount must close SQLite without flushing incomplete state.
+    internal void AbortInitialization() => Shutdown(flush: false);
+
+    private void Shutdown(bool flush)
     {
         if (Interlocked.Exchange(ref _shutdownState, 1) != 0)
             return;
 
-        try { FlushVolume(); }
+        try
+        {
+#if FIBER_NATIVE_KERNEL
+            // Drain accepted mutations before final synchronous writeback. Only
+            // the Native adapter belongs to this superblock. Supplied payload
+            // stores (including the OPFS worker) manage their own lifetimes.
+            if (AsyncReader is NativeSilkPayloadReader native) native.Dispose();
+#endif
+            if (flush) FlushVolume();
+        }
         finally
         {
             try { base.Shutdown(); }
             finally { DisposeMetadataSession(); }
         }
-    }
-
-    internal void AbortInitialization()
-    {
-        // A partially loaded mount must close SQLite without flushing incomplete state.
-        if (Interlocked.Exchange(ref _shutdownState, 1) != 0) return;
-        try { base.Shutdown(); }
-        finally { DisposeMetadataSession(); }
     }
 
     public void FlushVolume()
@@ -288,11 +294,6 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
 
     private void DisposeMetadataSession()
     {
-#if FIBER_NATIVE_KERNEL
-        // Only the Native adapter belongs to this superblock. A supplied
-        // payload store (including the OPFS worker) has its own lifetime.
-        if (AsyncReader is NativeSilkPayloadReader native) native.Dispose();
-#endif
         lock (_metadataSessionGate)
         {
             if (_metadataSessionDisposed)

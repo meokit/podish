@@ -92,6 +92,90 @@ public sealed class NativeSilkPayloadReaderTests : IDisposable
     }
 
     [Fact]
+    public async Task SoftwarePromotionAndDirtyClosePersistAcrossRemount()
+    {
+        using var env = new SyscallTestEnv();
+        using (var sb = Open(env))
+        {
+            var entry = new Dentry(FsName.FromString("promoted"), null, sb.Root, sb);
+            Assert.Equal(0, sb.Root.Inode!.Create(entry, 0x1A4, 0, 0));
+            var inode = Assert.IsType<SilkInode>(entry.Inode);
+            using var file = new LinuxFile(entry, FileFlags.O_RDWR, null);
+            Assert.Equal(4, inode.WriteFromHost(null, null!, "keep"u8, 0));
+            Assert.False(inode.SupportsAsyncRead);
+            var resize = inode.ResizePayloadAsync(env.Task, 8192, default);
+            Assert.False(resize.IsCompleted);
+            Assert.Equal(0, await Finish(env.Scheduler, resize));
+            Assert.True(inode.SupportsAsyncRead);
+            Assert.Equal(4, inode.WriteFromHost(env.Task, file, "tail"u8, 8188));
+            var close = inode.ClosePayloadAsync(env.Task, file);
+            Assert.False(close.IsCompleted);
+            Assert.Equal(0, await Finish(env.Scheduler, close));
+            var bytes = Assert.IsType<byte[]>(sb.Repository.ReadLiveInodeData((long)inode.Ino));
+            Assert.Equal("tail"u8.ToArray(), bytes[8188..]);
+        }
+
+        using var reopened = Open(env);
+        var restored = Assert.IsType<SilkInode>(reopened.Root.Inode!.Lookup("promoted")!.Inode);
+        Assert.Equal(8192UL, restored.Size);
+        var expected = new byte[8192];
+        "keep"u8.CopyTo(expected);
+        "tail"u8.CopyTo(expected.AsSpan(8188));
+        Assert.Equal(expected, reopened.Repository.ReadLiveInodeData((long)restored.Ino));
+    }
+
+    [Fact]
+    public async Task QueuedMutationsPersistTheSubmittedBytesAndRemoveOnlyAfterClose()
+    {
+        using var env = new SyscallTestEnv();
+        using var sb = Open(env);
+        var store = Assert.IsAssignableFrom<ISilkAsyncPayloadStore>(sb.AsyncReader);
+        const long ino = 71;
+        var task = env.Task;
+        Task<int> Complete(ValueTask<int> operation) => Finish(env.Scheduler, operation);
+
+        Assert.Equal(0, await Complete(store.OpenAsync(task, ino, FileMode.CreateNew)));
+        var source = "abcdef"u8.ToArray();
+        var write = store.WriteAsync(task, ino, 2, source);
+        Array.Fill(source, (byte)'X');
+        Assert.Equal(6, await Complete(write));
+        Assert.Equal(0, await Complete(store.TruncateAsync(task, ino, 5)));
+        Assert.Equal(0, await Complete(store.TruncateAsync(task, ino, 7)));
+        Assert.Equal(0, await Complete(store.FlushAsync(task, ino)));
+        Assert.Equal(0, await Complete(store.CloseAsync(task, ino)));
+        Assert.Equal("\0\0abc\0\0"u8.ToArray(), sb.Repository.ReadLiveInodeData(ino));
+
+        Assert.Equal(0, await Complete(store.OpenAsync(task, ino, FileMode.Open)));
+        var destination = new byte[12];
+        Assert.Equal(5, await Complete(store.ReadAsync(task, ino, 2, destination)));
+        Assert.Equal("abc\0\0"u8.ToArray(), destination[..5]);
+        Assert.Equal(0, await Complete(store.CloseAsync(task, ino)));
+        Assert.Equal(0, await Complete(store.RemoveAsync(task, ino)));
+        Assert.False(sb.Repository.PayloadStore.Exists(ino));
+    }
+
+    [Fact]
+    public async Task FailedMutationsDoNotRecreateMissingBackingOrBlockLaterRequests()
+    {
+        using var env = new SyscallTestEnv();
+        using var sb = Open(env);
+        var store = Assert.IsAssignableFrom<ISilkAsyncPayloadStore>(sb.AsyncReader);
+        const long ino = 72;
+        var task = env.Task;
+        Task<int> Complete(ValueTask<int> operation) => Finish(env.Scheduler, operation);
+
+        Assert.Equal(-(int)Errno.EIO, await Complete(store.WriteAsync(task, ino, 0, new byte[1])));
+        Assert.Equal(-(int)Errno.EIO, await Complete(store.TruncateAsync(task, ino, 8)));
+        Assert.Equal(-(int)Errno.EIO, await Complete(store.FlushAsync(task, ino)));
+        Assert.False(sb.Repository.PayloadStore.Exists(ino));
+        Assert.Equal(0, await Complete(store.OpenAsync(task, ino, FileMode.Create)));
+        Assert.Equal(1, await Complete(store.WriteAsync(task, ino, 0, new byte[] { 42 })));
+        Assert.Equal(0, await Complete(store.FlushAsync(task, ino)));
+        Assert.Equal(0, await Complete(store.CloseAsync(task, ino)));
+        Assert.Equal(new byte[] { 42 }, sb.Repository.ReadLiveInodeData(ino));
+    }
+
+    [Fact]
     public async Task ClosingVolumeBeforeSchedulerDeliveryDiscardsWorkerBytes()
     {
         using var env = new SyscallTestEnv();
@@ -113,7 +197,11 @@ public sealed class NativeSilkPayloadReaderTests : IDisposable
         var store = new NativeSilkPayloadStore(_root);
         using (var file = store.Open(7, FileMode.CreateNew, FileAccess.Write))
             file.Write("Z"u8, 0);
-        using var transport = new NativeSilkPayloadReader(store);
+        using var transport = new NativeHostIoTransport((request, bytes) =>
+        {
+            using var handle = store.Open(request.Ino, FileMode.Open, FileAccess.Read);
+            return handle.Read(bytes, request.Offset);
+        });
         var request = new NativeIoQueue.Submission(1, 1, 7, 0, (int)HostIoOperation.Read);
         for (var id = 1; id <= NativeIoQueue.Depth; id++)
         {
