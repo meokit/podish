@@ -491,6 +491,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn interrupted_wal_recovers_last_commit_and_ignores_spilled_tail() {
+        use std::fs;
+
+        let dir =
+            std::env::temp_dir().join(format!("silk-recover-{}-{}", std::process::id(), now_ns()));
+        fs::create_dir(&dir).unwrap();
+        let db = dir.join("live.db");
+        let wal = dir.join("live.db-wal");
+        let image = dir.join("interrupted.db");
+        let mut writer = open(db.to_str().unwrap(), None).unwrap();
+        initialize(&mut writer).unwrap();
+        let ino = create(&writer);
+        // Only the WAL will contain the committed payload.
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+        apply(
+            &mut writer,
+            &[Mutation::UpdatePayload(ino, Some(b"saved"), 5)],
+        )
+        .unwrap();
+        let committed_len = fs::metadata(&wal).unwrap().len();
+        assert!(committed_len > 0);
+
+        let pending = writer.transaction().unwrap();
+        pending
+            .execute(
+                "UPDATE inode_inline SET data=?1 WHERE ino=?2",
+                params![b"uncommitted", ino],
+            )
+            .unwrap();
+        pending.cache_flush().unwrap();
+        assert!(!pending.is_autocommit());
+        // Capture the files before rollback or close. Omit the volatile WAL
+        // index so SQLite must reconstruct it from the committed frames.
+        fs::copy(&db, &image).unwrap();
+        let copied = fs::copy(&wal, dir.join("interrupted.db-wal")).unwrap();
+        assert!(copied > committed_len, "expected uncommitted WAL frames");
+        drop(pending);
+        drop(writer);
+
+        let recovered = open(image.to_str().unwrap(), None).unwrap();
+        assert_eq!(
+            query(&recovered, Query::GetInline(ino)).unwrap(),
+            Reply::Bytes(b"saved".to_vec())
+        );
+        drop(recovered);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn schema_rejects_unsupported_version_then_migrates_external_inode() {
         let mut conn = open(":memory:", None).unwrap();
         conn.execute_batch(

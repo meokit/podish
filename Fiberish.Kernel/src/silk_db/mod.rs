@@ -66,17 +66,36 @@ enum Mutation<'a> {
     RemoveXAttr(i64, &'a [u8]),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod executor;
 mod wire;
-
+#[cfg(not(target_arch = "wasm32"))]
+use executor::Session;
 use rusqlite::Connection;
-use std::sync::Mutex;
 use wire::Output;
 
-// rusqlite connections are Send but not Sync. Serialize each individual
-// request, including the full transaction, without retaining any guest bytes.
-pub struct Session(Mutex<Connection>);
+// On Wasm the dedicated worker owns the SQLite instance and OPFS handles.
+#[cfg(target_arch = "wasm32")]
+pub struct Session(std::sync::Mutex<Connection>);
 
-fn open(path: &[u8], vfs: &[u8], initialize: bool) -> Result<Session, String> {
+#[cfg(target_arch = "wasm32")]
+impl Session {
+    fn open(path: &[u8], vfs: &[u8], initialize: bool) -> Result<Self, String> {
+        Ok(Self(std::sync::Mutex::new(open_connection(
+            path, vfs, initialize,
+        )?)))
+    }
+
+    fn call(&self, op: i32, arg: i64, data: &[u8]) -> Result<Reply, String> {
+        let mut db = self
+            .0
+            .lock()
+            .map_err(|_| "SilkFS session poisoned".to_owned())?;
+        wire::execute(&mut db, op, arg, data)
+    }
+}
+
+fn open_connection(path: &[u8], vfs: &[u8], initialize: bool) -> Result<Connection, String> {
     let path = std::str::from_utf8(path).map_err(|e| e.to_string())?;
     let vfs = std::str::from_utf8(vfs).map_err(|e| e.to_string())?;
     #[cfg(target_os = "emscripten")]
@@ -84,7 +103,6 @@ fn open(path: &[u8], vfs: &[u8], initialize: bool) -> Result<Session, String> {
         extern "C" {
             fn podish_sqlite_register_opfs() -> i32;
         }
-        // The emulator worker owns the volume and is the sole SQLite caller.
         let rc = unsafe { podish_sqlite_register_opfs() };
         if rc != 0 {
             return Err(format!("Cannot register OPFS VFS ({rc})"));
@@ -94,7 +112,7 @@ fn open(path: &[u8], vfs: &[u8], initialize: bool) -> Result<Session, String> {
     if initialize {
         store::initialize(&mut db)?;
     }
-    Ok(Session(Mutex::new(db)))
+    Ok(db)
 }
 
 unsafe fn input<'a>(p: *const u8, len: usize) -> &'a [u8] {
@@ -117,7 +135,7 @@ pub unsafe extern "C" fn fk_silk_db_open(
     initialize: i32,
     out: &mut Output,
 ) -> *mut Session {
-    match open(input(path, path_len), input(vfs, vfs_len), initialize != 0) {
+    match Session::open(input(path, path_len), input(vfs, vfs_len), initialize != 0) {
         Ok(session) => {
             *out = Output::default();
             Box::into_raw(Box::new(session))
@@ -160,12 +178,7 @@ pub unsafe extern "C" fn fk_silk_db_call(
     length: usize,
     out: &mut Output,
 ) -> i32 {
-    match session
-        .0
-        .lock()
-        .map_err(|_| "SilkFS session poisoned".to_owned())
-        .and_then(|mut db| wire::execute(&mut db, op, arg, input(ptr, length)))
-    {
+    match session.call(op, arg, input(ptr, length)) {
         Ok(reply) => {
             let found = !matches!(reply, Reply::None);
             *out = Output::encode(reply);
