@@ -1,13 +1,13 @@
 // Probe-only Browser dispatch-session checks; compiled only with browser-smp-probe.
 use fiberish_kernel::resident::{
-    CompletionPhase, DispatchGroup, DispatchSession, DispatchTask, Disposition, Pool, PoolFinish,
-    ReadySpec, RunTicket, StepOutcome, WorkerStep,
+    CompletionPhase, DispatchGroup, DispatchSession, DispatchTask, Disposition, InterruptReason,
+    InterruptReceipt, Pool, PoolFinish, ReadySpec, RunTicket, StepOutcome, WorkerStep,
 };
 use std::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire, Release},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const LANE_COUNTS: [usize; 2] = [2, 4];
 const BASE_NOW: i64 = 1000;
@@ -24,6 +24,8 @@ struct Shared {
     lanes: usize,
     holder: usize,
     holder_entered: AtomicU32,
+    holder_ticket: OnceLock<RunTicket>,
+    interrupt_receipt: OnceLock<InterruptReceipt>,
     free_done: AtomicU32,
     abort: AtomicU32,
 }
@@ -77,6 +79,42 @@ fn admit_tasks(
     Ok(tasks)
 }
 
+fn fail(state: &Shared, slot: &mut Option<String>, message: String) {
+    slot.get_or_insert(message);
+    state.abort.store(1, Release);
+}
+
+fn send_held_interrupts(state: &Shared, slot: &mut Option<String>) {
+    let Some(target) = state.holder_ticket.get().copied() else {
+        fail(state, slot, "held ticket missing".to_string());
+        return;
+    };
+    let mut last = 0;
+    for reason in [
+        InterruptReason::Debug,
+        InterruptReason::Preempt,
+        InterruptReason::Debug,
+    ] {
+        let Some(receipt) = state.session.request_interrupt(target, reason) else {
+            fail(state, slot, format!("request {reason:?} rejected"));
+            return;
+        };
+        let sequence = receipt.sequence();
+        if receipt.ticket() != target || receipt.reason() != reason || sequence <= last {
+            fail(state, slot, format!("bad receipt {reason:?}"));
+            return;
+        }
+        if state.session.interrupt_retired(receipt) != Some(false) {
+            fail(state, slot, format!("premature retirement {reason:?}"));
+            return;
+        }
+        last = sequence;
+        if reason == InterruptReason::Debug && state.interrupt_receipt.get().is_none() {
+            let _ = state.interrupt_receipt.set(receipt);
+        }
+    }
+}
+
 fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTicket>, String> {
     let holder = lane == state.holder;
     let aborted = || state.abort.load(Acquire) != 0;
@@ -105,11 +143,29 @@ fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTic
                 error = (!held())
                     .then(|| "no held holder".to_string())
                     .or(error.take());
+                let own = state.session.interrupts(ticket);
+                if own.is_none_or(|set| !set.is_empty()) {
+                    fail(state, &mut error, "own interrupts not empty".to_string());
+                }
+                if lane == 0 && tickets.len() == 1 {
+                    send_held_interrupts(state, &mut error);
+                }
+                if lane == 0 && tickets.len() == 2 {
+                    let receipt = state.interrupt_receipt.get().copied();
+                    if receipt.is_none_or(|r| state.session.interrupt_retired(r) != Some(false)) {
+                        fail(
+                            state,
+                            &mut error,
+                            "target retired during progress".to_string(),
+                        );
+                    }
+                }
                 return match tickets.len() {
                     1 => Disposition::Park,
                     _ => Disposition::Exit,
                 };
             }
+            let _ = state.holder_ticket.set(ticket);
             state.holder_entered.store(1, Release);
             let wait = super::wait_until(
                 || aborted() || (state.free_done.load(Acquire) & mask) == mask,
@@ -121,6 +177,14 @@ fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTic
                 .err()
                 .or_else(|| incomplete.then(|| "holder wait aborted".to_string()))
                 .or(error.take());
+            let exact = state.session.interrupts(ticket).is_some_and(|set| {
+                set.contains(InterruptReason::Debug)
+                    && set.contains(InterruptReason::Preempt)
+                    && !set.contains(InterruptReason::Exit)
+            });
+            if state.holder_ticket.get().copied() != Some(ticket) || !exact {
+                fail(state, &mut error, "held interrupts mismatch".to_string());
+            }
             Disposition::Exit
         },
     );
@@ -274,6 +338,8 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
             lanes,
             holder,
             holder_entered: AtomicU32::new(0),
+            holder_ticket: OnceLock::new(),
+            interrupt_receipt: OnceLock::new(),
             free_done: AtomicU32::new(0),
             abort: AtomicU32::new(0),
         });
@@ -300,6 +366,20 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
             return Err(error);
         }
         validate_records(&results, holder)?;
+        let (held, receipt) = (shared.holder_ticket.get(), shared.interrupt_receipt.get());
+        let (Some(&held), Some(&receipt)) = (held, receipt) else {
+            return Err("missing held ticket or receipt".to_string());
+        };
+        if receipt.ticket() != held
+            || shared.session.interrupt_retired(receipt) != Some(true)
+            || shared
+                .session
+                .request_interrupt(held, InterruptReason::Signal)
+                .is_some()
+            || shared.session.interrupts(held).is_some()
+        {
+            return Err("b31 retirement mismatch".to_string());
+        }
         for (lane, &ticket) in tickets.iter().enumerate() {
             if !matches!(pool.try_take(ticket), Some(c) if c.ticket() == ticket && c.payload() == lane && c.phase() == CompletionPhase::Completed)
             {
@@ -332,5 +412,6 @@ pub(super) fn run() -> Result<(), String> {
         test_lanes(lanes)?;
     }
     println!("[b30] browser rust dispatch ok lanes=2,4 workers=distinct held_lane=highest free_callbacks=2 generations=unique pre_park_wake=rejected park_wake=once exit_wake=rejected pool_completions=exact");
+    println!("[b31] browser directed interrupt ok lanes=2,4 target=held reasons=debug+preempt receipts=ascending retired=after_exit own_sets=empty");
     Ok(())
 }

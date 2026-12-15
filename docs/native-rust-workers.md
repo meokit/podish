@@ -173,6 +173,16 @@ cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --release
 NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.podish/toolchain/browser-shared" --jobs 8 --repeat 2
 ```
 
+### B31 受控执行的定向中断与空闲通知
+
+在 [Rust 会话](../Fiberish.Kernel/src/exit/controlled.rs)内，发送方用 `request_interrupt(ticket, reason)` 指定一次正在执行的任务。[执行权记录](../Fiberish.Kernel/src/resident/execution.rs)校验会话、任务代次、lane、引擎和本次运行代次。每次成功请求返回独立序号，重复的中断原因会合并。执行回调在安全点用 `interrupts(ticket)` 查看原因，直到执行权归还。关闭任务或线程组会给仍在执行的成员加上 `Exit`。
+
+`interrupt_retired(receipt)` 对外部会话返回 `None`。在原会话中，执行权仍有效时返回 `Some(false)`，回调结束、释放 MM 读取保护并归还执行权后才返回 `Some(true)`。请求可能在最后一次安全点检查后才到达，因此确认只证明该次执行结束。发送方若需要确认信号已处理、TLB 已同步或任务无法重新进入，仍需相应子系统的协议。
+
+[空闲通知](../Fiberish.Kernel/src/resident/doorbell.rs)按 lane 区分实例、上线代次和通知序号。等待方先取令牌，再检查是否有工作。发布方先发布工作，再递增通知序号。即使通知先于休眠到达，等待方也能发现序号已改变。Native worker 可限时等待，Browser 事件循环可用 `recheck` 检查。遇到 `RecheckBusy` 时应在后续事件循环重试。过期的上线代次不能唤醒或关闭重新上线的 lane。
+
+[Chrome 测试](../tests/browser/smp/dispatch_probe.rs)中，lane 0 在第一次回调向最高编号的 lane 依次发送调试、抢占和调试请求，第二次回调检查目标仍在执行。目标在其他 lane 完成后读取合并的原因。线程结束后，测试检查执行已结束且旧票据不再接受请求。该测试沿用上面的 B30 命令。生产 guest 仍使用共享轮次停止字。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

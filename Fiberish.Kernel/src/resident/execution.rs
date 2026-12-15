@@ -10,6 +10,70 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const LANE_COUNT: usize = 64;
 
+/// Cooperative stop request recorded against one exact execution right.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptReason {
+    Preempt,
+    Signal,
+    Debug,
+    Invalidate,
+    Exit,
+}
+
+impl InterruptReason {
+    fn bit(self) -> u8 {
+        match self {
+            Self::Preempt => 1 << 0,
+            Self::Signal => 1 << 1,
+            Self::Debug => 1 << 2,
+            Self::Invalidate => 1 << 3,
+            Self::Exit => 1 << 4,
+        }
+    }
+}
+
+/// Reasons accumulated for one execution right until its ticket retires.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InterruptSet(u8);
+
+impl InterruptSet {
+    pub fn contains(self, reason: InterruptReason) -> bool {
+        self.0 & reason.bit() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn insert(&mut self, reason: InterruptReason) {
+        self.0 |= reason.bit();
+    }
+}
+
+/// Evidence that one interrupt request was accepted for an executing run.
+/// The sequence is monotonic per run generation and distinguishes repeated
+/// requests even when their reasons coalesce.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InterruptReceipt {
+    ticket: RunTicket,
+    sequence: u64,
+    reason: InterruptReason,
+}
+
+impl InterruptReceipt {
+    pub fn ticket(self) -> RunTicket {
+        self.ticket
+    }
+
+    pub fn sequence(self) -> u64 {
+        self.sequence
+    }
+
+    pub fn reason(self) -> InterruptReason {
+        self.reason
+    }
+}
+
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 // Match resident pool generation allocation: zero is rejected and counter
@@ -43,6 +107,8 @@ struct Active {
     epoch: u64,
     engine: u64,
     generation: u64,
+    interrupt_sequence: u64,
+    interrupts: InterruptSet,
 }
 
 /// Externally unforgeable receipt for one claimed execution right. The private
@@ -125,6 +191,8 @@ impl RunBook {
             epoch,
             engine,
             generation,
+            interrupt_sequence: 0,
+            interrupts: InterruptSet::default(),
         };
         self.active |= 1u64 << lane;
         Some(RunTicket {
@@ -159,6 +227,64 @@ impl RunBook {
         self.lanes[index] = Active::default();
         self.active &= !(1u64 << ticket.lane);
         true
+    }
+
+    pub(crate) fn request_interrupt(
+        &mut self,
+        ticket: RunTicket,
+        reason: InterruptReason,
+    ) -> Option<InterruptReceipt> {
+        if !self.is_current(ticket) {
+            return None;
+        }
+        let active = &mut self.lanes[ticket.lane as usize];
+        let sequence = active.interrupt_sequence.checked_add(1)?;
+        active.interrupt_sequence = sequence;
+        active.interrupts.insert(reason);
+        Some(InterruptReceipt {
+            ticket,
+            sequence,
+            reason,
+        })
+    }
+
+    pub(crate) fn interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
+        if !self.is_current(ticket) {
+            return None;
+        }
+        Some(self.lanes[ticket.lane as usize].interrupts)
+    }
+
+    /// Receipts are unforgeable and only issued by this session while their
+    /// exact ticket is current, so a same-session receipt whose ticket is no
+    /// longer current names a retired run. A request may still race the final
+    /// callback exit and be accepted just before retirement without the
+    /// callback ever observing it.
+    pub(crate) fn interrupt_retired(&self, receipt: InterruptReceipt) -> Option<bool> {
+        if receipt.ticket.session == 0 || receipt.ticket.session != self.session {
+            return None;
+        }
+        Some(!self.is_current(receipt.ticket))
+    }
+
+    // Task and group close must still record Exit even when the receipt
+    // sequence counter is exhausted, so this path does not allocate one.
+    // At most one active run exists per `(tid, epoch)`.
+    pub(crate) fn signal_exit(&mut self, tid: i32, epoch: u64) -> bool {
+        if tid <= 0 || epoch == 0 {
+            return false;
+        }
+        let mut mask = self.active;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            let active = &mut self.lanes[lane];
+            if active.tid == tid && active.epoch == epoch {
+                active.interrupts.insert(InterruptReason::Exit);
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        false
     }
 
     pub(crate) fn lane_busy(&self, lane: u32) -> bool {
@@ -333,6 +459,120 @@ mod tests {
         assert!(first.is_current(first_ticket));
         assert!(!second.retire(first_ticket));
         assert!(second.is_current(second_ticket));
+    }
+
+    #[test]
+    fn interrupts_coalesce_reasons_with_distinct_receipts_and_reset_on_reuse() {
+        let mut book = RunBook::default();
+        let first = book.claim(12, 3, 6, 77).unwrap();
+        assert_eq!(book.interrupts(first), Some(InterruptSet::default()));
+
+        let preempt = book
+            .request_interrupt(first, InterruptReason::Preempt)
+            .unwrap();
+        let repeated = book
+            .request_interrupt(first, InterruptReason::Preempt)
+            .unwrap();
+        let signal = book
+            .request_interrupt(first, InterruptReason::Signal)
+            .unwrap();
+        assert_eq!(
+            book.interrupts(first),
+            Some({
+                let mut set = InterruptSet::default();
+                set.insert(InterruptReason::Preempt);
+                set.insert(InterruptReason::Signal);
+                set
+            })
+        );
+        assert_eq!(preempt.ticket(), first);
+        assert_eq!(preempt.reason(), InterruptReason::Preempt);
+        assert_eq!(repeated.reason(), InterruptReason::Preempt);
+        assert_eq!(signal.reason(), InterruptReason::Signal);
+        assert_eq!(preempt.sequence(), 1);
+        assert_eq!(repeated.sequence(), 2);
+        assert_eq!(signal.sequence(), 3);
+        assert_ne!(preempt, repeated);
+        assert_eq!(book.interrupt_retired(preempt), Some(false));
+
+        assert!(book.retire(first));
+        assert_eq!(book.interrupts(first), None);
+        assert_eq!(book.interrupt_retired(preempt), Some(true));
+        assert!(book
+            .request_interrupt(first, InterruptReason::Debug)
+            .is_none());
+
+        let reused = book.claim(12, 3, 6, 77).unwrap();
+        assert_ne!(reused.generation(), first.generation());
+        assert_eq!(book.interrupts(reused), Some(InterruptSet::default()));
+        let fresh = book
+            .request_interrupt(reused, InterruptReason::Invalidate)
+            .unwrap();
+        assert_eq!(fresh.sequence(), 1);
+        assert_eq!(fresh.ticket(), reused);
+        assert_eq!(
+            book.interrupts(reused),
+            Some({
+                let mut set = InterruptSet::default();
+                set.insert(InterruptReason::Invalidate);
+                set
+            })
+        );
+        assert_eq!(book.interrupt_retired(preempt), Some(true));
+        assert_eq!(book.interrupt_retired(fresh), Some(false));
+    }
+
+    #[test]
+    fn interrupt_sequence_overflow_rejects_without_mutation_but_close_still_signals() {
+        let mut book = RunBook::default();
+        let ticket = book.claim(13, 4, 9, 88).unwrap();
+        book.lanes[ticket.lane() as usize].interrupt_sequence = u64::MAX;
+        assert!(book
+            .request_interrupt(ticket, InterruptReason::Preempt)
+            .is_none());
+        assert_eq!(book.interrupts(ticket), Some(InterruptSet::default()));
+        assert_eq!(
+            book.lanes[ticket.lane() as usize].interrupt_sequence,
+            u64::MAX
+        );
+
+        assert!(book.signal_exit(13, 4));
+        let set = book.interrupts(ticket).unwrap();
+        assert!(set.contains(InterruptReason::Exit));
+        assert!(!set.contains(InterruptReason::Preempt));
+        assert_eq!(
+            book.lanes[ticket.lane() as usize].interrupt_sequence,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn foreign_receipts_and_tickets_are_rejected() {
+        let mut first = RunBook::default();
+        let mut second = RunBook::default();
+        let first_ticket = first.claim(5, 1, 4, 77).unwrap();
+        let second_ticket = second.claim(5, 1, 4, 77).unwrap();
+        assert_eq!(fields(first_ticket), fields(second_ticket));
+        let receipt = first
+            .request_interrupt(first_ticket, InterruptReason::Signal)
+            .unwrap();
+
+        assert_eq!(first.interrupts(second_ticket), None);
+        assert!(first
+            .request_interrupt(second_ticket, InterruptReason::Debug)
+            .is_none());
+        assert_eq!(first.interrupt_retired(receipt), Some(false));
+        assert_eq!(second.interrupt_retired(receipt), None);
+        assert_eq!(
+            second.interrupts(second_ticket),
+            Some(InterruptSet::default())
+        );
+        assert!(!second.signal_exit(5, 2));
+        assert!(second.interrupts(second_ticket).unwrap().is_empty());
+        assert!(second
+            .request_interrupt(second_ticket, InterruptReason::Signal)
+            .is_some());
+        assert_eq!(second.interrupt_retired(receipt), None);
     }
 
     #[test]

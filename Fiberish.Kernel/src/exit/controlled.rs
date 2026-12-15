@@ -7,7 +7,7 @@ use super::{ensure_group_locked, ExitCoordinator, TaskKey};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
-use crate::resident::execution::RunTicket;
+use crate::resident::execution::{InterruptReason, InterruptReceipt, InterruptSet, RunTicket};
 use crate::scheduler::ReadySpec;
 use crate::task::{fk_process_write, Process, Task};
 use std::sync::{Arc, Weak};
@@ -70,6 +70,37 @@ impl DispatchSession {
             count += 1;
         }
         count
+    }
+
+    /// Post a cooperative interrupt against one exact executing right. The
+    /// request is accepted while its ticket is current, including a run whose
+    /// task has closed and is waiting for its callback to return.
+    pub fn request_interrupt(
+        &self,
+        ticket: RunTicket,
+        reason: InterruptReason,
+    ) -> Option<InterruptReceipt> {
+        self.coordinator.request_interrupt(ticket, reason)
+    }
+
+    /// Read the accumulated reasons for one exact current run. Stale, foreign
+    /// and retired tickets return `None`; a current run with no request
+    /// returns an empty set.
+    pub fn interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
+        self.coordinator.interrupts(ticket)
+    }
+
+    /// Report whether the run named by a receipt has retired. Receipts are
+    /// unforgeable and only issued by this session for a current ticket, so a
+    /// stale same-session ticket means its exact run retired. A request can
+    /// still race the final callback exit and be accepted without the callback
+    /// observing it.
+    ///
+    /// Retirement proves only that the exact ticket stopped executing; it is
+    /// not an acknowledgement of TLB synchronization, signal consumption or a
+    /// ban on reentry.
+    pub fn interrupt_retired(&self, receipt: InterruptReceipt) -> Option<bool> {
+        self.coordinator.interrupt_retired(receipt)
     }
 }
 
@@ -355,6 +386,222 @@ mod tests {
             2
         );
         assert_eq!(seen, vec![501, 502]);
+    }
+
+    #[test]
+    fn close_posts_exit_and_retains_resources_until_retirement() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let session = Arc::new(DispatchSession::default());
+        let group = session.create_group(700).unwrap();
+        let task = group.admit(701, 11, spec(1, 10, 0, 0)).unwrap();
+        let mm = Arc::clone(&group.mm);
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Own the sender in this closure so a panic disconnects the
+            // worker immediately instead of leaving it to time out.
+            let release_tx = release_tx;
+            let worker_session = Arc::clone(&session);
+            let worker_mm = Arc::clone(&mm);
+            let worker = scope.spawn(move || {
+                worker_session.run_ready(
+                    0,
+                    1,
+                    || 0,
+                    |ticket| {
+                        ticket_tx.send(ticket).unwrap();
+                        match release_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(()) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                panic!("held callback timed out waiting for release")
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Disposition::Exit,
+                        }
+                        assert!(worker_session
+                            .interrupts(ticket)
+                            .unwrap()
+                            .contains(InterruptReason::Exit));
+                        assert_eq!(fk_mm_lifetime_active(&worker_mm), 1);
+                        Disposition::Requeue
+                    },
+                )
+            });
+
+            let ticket = ticket_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("held callback did not start");
+            assert_eq!(session.interrupts(ticket), Some(InterruptSet::default()));
+            let first = session
+                .request_interrupt(ticket, InterruptReason::Preempt)
+                .unwrap();
+            assert_eq!(first.ticket(), ticket);
+            assert_eq!(first.reason(), InterruptReason::Preempt);
+            assert_eq!(first.sequence(), 1);
+            assert_eq!(session.interrupt_retired(first), Some(false));
+
+            assert!(task.close());
+            let set = session.interrupts(ticket).unwrap();
+            assert!(set.contains(InterruptReason::Preempt));
+            assert!(set.contains(InterruptReason::Exit));
+            assert_eq!(fk_mm_lifetime_active(&mm), 1);
+            assert_eq!(session.interrupt_retired(first), Some(false));
+
+            // Closing keeps the executing right current until retirement.
+            let second = session
+                .request_interrupt(ticket, InterruptReason::Debug)
+                .unwrap();
+            assert_eq!(second.sequence(), 2);
+            assert!(session
+                .interrupts(ticket)
+                .unwrap()
+                .contains(InterruptReason::Debug));
+
+            release_tx.send(()).expect("release held callback");
+            assert_eq!(worker.join().unwrap(), 1);
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(session.interrupts(ticket), None);
+            assert_eq!(session.interrupt_retired(first), Some(true));
+            assert_eq!(session.interrupt_retired(second), Some(true));
+            assert!(session
+                .request_interrupt(ticket, InterruptReason::Signal)
+                .is_none());
+            assert!(!task.close());
+        });
+    }
+
+    #[test]
+    fn close_only_signals_affected_executing_run_while_peer_progresses() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let session = Arc::new(DispatchSession::default());
+        let group_a = session.create_group(710).unwrap();
+        let group_b = session.create_group(720).unwrap();
+        let _task_a = group_a.admit(711, 21, spec(1, 10, 0, 0)).unwrap();
+        let _task_b = group_b.admit(721, 22, spec(0b10, 10, 0, 0)).unwrap();
+
+        let (ticket_tx, ticket_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Own the sender in this closure so a panic disconnects the
+            // worker immediately instead of leaving it to time out.
+            let release_tx = release_tx;
+            let worker_session = Arc::clone(&session);
+            let held = scope.spawn(move || {
+                worker_session.run_ready(
+                    0,
+                    1,
+                    || 0,
+                    |ticket| {
+                        ticket_tx.send(ticket).unwrap();
+                        match release_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(()) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                panic!("held callback timed out waiting for release")
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Disposition::Exit,
+                        }
+                        assert!(worker_session
+                            .interrupts(ticket)
+                            .unwrap()
+                            .contains(InterruptReason::Exit));
+                        Disposition::Requeue
+                    },
+                )
+            });
+            let ticket_a = ticket_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("held callback did not start");
+
+            let mut receipt_b = None;
+            assert_eq!(
+                session.run_ready(
+                    1,
+                    1,
+                    || 0,
+                    |ticket| {
+                        assert_eq!(session.interrupts(ticket), Some(InterruptSet::default()));
+                        assert!(group_a.close());
+                        assert_eq!(session.interrupts(ticket), Some(InterruptSet::default()));
+                        assert!(session
+                            .interrupts(ticket_a)
+                            .unwrap()
+                            .contains(InterruptReason::Exit));
+                        receipt_b = session.request_interrupt(ticket, InterruptReason::Signal);
+                        Disposition::Park
+                    }
+                ),
+                1
+            );
+            let receipt_b = receipt_b.expect("peer run accepts interrupt");
+            assert_eq!(receipt_b.sequence(), 1);
+            assert_eq!(session.interrupt_retired(receipt_b), Some(true));
+
+            release_tx.send(()).expect("release held callback");
+            assert_eq!(held.join().unwrap(), 1);
+            assert_eq!(session.interrupts(ticket_a), None);
+            assert!(group_b.close());
+        });
+    }
+
+    #[test]
+    fn unwind_after_request_retires_once_and_rejects_replay() {
+        let session = DispatchSession::default();
+        let group = session.create_group(730).unwrap();
+        let task = group.admit(731, 31, spec(1, 10, 0, 0)).unwrap();
+        let mm = Arc::clone(&group.mm);
+        let mut captured = None;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.run_ready(
+                0,
+                1,
+                || 0,
+                |ticket| {
+                    captured = session.request_interrupt(ticket, InterruptReason::Invalidate);
+                    assert!(captured.is_some(), "current run accepts request");
+                    panic!("controlled callback unwind after request");
+                },
+            )
+        }));
+        let payload = panic.expect_err("callback panic must unwind");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"controlled callback unwind after request")
+        );
+        let receipt = captured.expect("request captured before unwind");
+        let ticket = receipt.ticket();
+        assert_eq!(receipt.sequence(), 1);
+        assert_eq!(session.interrupts(ticket), None);
+        assert_eq!(session.interrupt_retired(receipt), Some(true));
+        assert_eq!(fk_mm_lifetime_active(&mm), 0);
+        assert!(!task.close());
+        assert!(session
+            .request_interrupt(ticket, InterruptReason::Preempt)
+            .is_none());
+
+        let replacement = group.admit(731, 31, spec(1, 10, 0, 0)).unwrap();
+        let mut new_ticket = None;
+        assert_eq!(
+            session.run_ready(
+                0,
+                1,
+                || 0,
+                |ticket| {
+                    assert_eq!(session.interrupts(ticket), Some(InterruptSet::default()));
+                    new_ticket = Some(ticket);
+                    Disposition::Exit
+                }
+            ),
+            1
+        );
+        let new_ticket = new_ticket.unwrap();
+        assert_ne!(new_ticket.generation(), ticket.generation());
+        assert_eq!(session.interrupts(ticket), None);
+        assert_eq!(session.interrupts(new_ticket), None);
+        assert_eq!(session.interrupt_retired(receipt), Some(true));
+        assert!(!replacement.close());
     }
 
     #[test]

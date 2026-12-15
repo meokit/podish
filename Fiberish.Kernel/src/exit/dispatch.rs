@@ -6,7 +6,9 @@
 
 use super::{ExitCoordinator, TaskKey};
 use crate::mm_lifetime::MemoryLifetime;
-use crate::resident::execution::{RunBook, RunTicket};
+use crate::resident::execution::{
+    InterruptReason, InterruptReceipt, InterruptSet, RunBook, RunTicket,
+};
 use crate::scheduler::{ReadyQueue, ReadySpec, ReadyTicket};
 use crate::task::{fk_task_identity, Task};
 use std::collections::HashMap;
@@ -104,7 +106,8 @@ impl DispatchState {
     pub(super) fn remove_task(&mut self, key: TaskKey) {
         match self.entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                match occupied.get().phase {
+                let phase = occupied.get().phase;
+                match phase {
                     Phase::Ready(ticket) => {
                         let entry = occupied.remove();
                         let _ = self.queue.remove_ticket(ticket);
@@ -115,8 +118,12 @@ impl DispatchState {
                         let entry = occupied.remove();
                         terminate(&entry.task);
                     }
-                    Phase::Running => occupied.get_mut().phase = Phase::Closing,
-                    Phase::Closing => {}
+                    Phase::Running | Phase::Closing => {
+                        self.runbook.signal_exit(key.tid, key.epoch);
+                        if matches!(phase, Phase::Running) {
+                            occupied.get_mut().phase = Phase::Closing;
+                        }
+                    }
                 }
             }
             std::collections::hash_map::Entry::Vacant(_) => {}
@@ -392,6 +399,32 @@ impl ExitCoordinator {
                 resume_unwind(payload)
             }
         }
+    }
+
+    pub(crate) fn request_interrupt(
+        &self,
+        ticket: RunTicket,
+        reason: InterruptReason,
+    ) -> Option<InterruptReceipt> {
+        let mut state = self.lock();
+        let dispatch = state.dispatch.as_deref_mut()?;
+        dispatch.runbook.request_interrupt(ticket, reason)
+    }
+
+    pub(crate) fn interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
+        let state = self.lock();
+        let dispatch = state.dispatch.as_deref()?;
+        dispatch.runbook.interrupts(ticket)
+    }
+
+    /// A same-session receipt is unforgeable and was issued only for a current
+    /// ticket, so `None` means foreign and `Some(true)` means that exact run
+    /// retired. A request can race the final callback exit and become
+    /// accepted without the callback ever observing it.
+    pub(crate) fn interrupt_retired(&self, receipt: InterruptReceipt) -> Option<bool> {
+        let state = self.lock();
+        let dispatch = state.dispatch.as_deref()?;
+        dispatch.runbook.interrupt_retired(receipt)
     }
 
     /// Move one parked task back to ready exactly once, resetting its wait age.

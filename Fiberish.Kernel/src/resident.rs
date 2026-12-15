@@ -22,7 +22,7 @@ pub use crate::scheduler::ReadySpec;
 pub use doorbell::{
     DoorbellError, LaneDoorbell, LaneEpoch, LaneToken, NotifyOutcome, RecheckBusy, WaitOutcome,
 };
-pub use execution::RunTicket;
+pub use execution::{InterruptReason, InterruptReceipt, InterruptSet, RunTicket};
 pub use pool::{
     CompletionPhase, Pool, PoolError, PoolFinish, PoolObservation, PoolState, PoolToken,
     ResumeRejection, TrackedCompletion, TrackedTicket,
