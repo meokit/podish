@@ -1,7 +1,7 @@
 //! One scheduler-owned queue per backend and volume. Worker submissions and
 //! both rings share a request and byte budget, including unread completions. No submission
 //! keeps a guest address, a host callback or a borrowed input buffer.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 const DEPTH: usize = 16;
 const CAPACITY: usize = 2 * DEPTH;
@@ -44,7 +44,7 @@ impl Submission {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Phase {
     Queued,
     Active,
@@ -77,17 +77,38 @@ struct Admission {
 }
 
 impl Admission {
-    fn reserve(&mut self, len: usize) -> Result<i32, i32> {
+    fn next_id(&self) -> Result<i32, i32> {
         if self.closed {
             return Err(STALE);
         }
-        let id = self.last.checked_add(1).ok_or(-75)?;
-        if self.used >= CAPACITY || self.bytes + len > BYTES {
+        self.last.checked_add(1).ok_or(-75)
+    }
+
+    fn room(&self, len: usize) -> bool {
+        !self.closed && self.used < CAPACITY && self.bytes + len <= BYTES
+    }
+
+    fn charge(&mut self, len: usize) -> bool {
+        if !self.room(len) {
+            return false;
+        }
+        self.used += 1;
+        self.bytes += len;
+        true
+    }
+
+    fn reserve(&mut self, len: usize) -> Result<i32, i32> {
+        let id = self.next_id()?;
+        if !self.charge(len) {
             return Err(AGAIN);
         }
         self.last = id;
-        self.used += 1;
-        self.bytes += len;
+        Ok(id)
+    }
+
+    fn allocate(&mut self) -> Result<i32, i32> {
+        let id = self.next_id()?;
+        self.last = id;
         Ok(id)
     }
 
@@ -157,6 +178,11 @@ pub struct IoQueue {
     gate: Admission,
     pending: VecDeque<Request>,
     completed: VecDeque<(Request, i32)>,
+    // Waiters keep only their immutable request identity in ID order. They are
+    // not dispatchable until promoted into `pending`; promotion appends them at
+    // the tail, so already admitted same-inode barriers ahead of them still
+    // take precedence under the normal selector.
+    waits: BTreeMap<i32, Submission>,
     active: usize,
     blocked: bool,
 }
@@ -182,6 +208,140 @@ impl IoQueue {
             bytes,
         });
         sub.id
+    }
+
+    fn admit_page(&mut self, sub: Submission) -> Result<(), Submission> {
+        let len = sub.length as usize;
+        if !self.admission().charge(len) {
+            return Err(sub);
+        }
+        self.enqueue(sub, vec![0; len].into_boxed_slice());
+        Ok(())
+    }
+
+    // Only the owner promotes credit waiters, and only after a real credit
+    // return. Oldest IDs run first; no later waiter may skip a blocked one.
+    fn promote_waits(&mut self) {
+        while let Some(sub) = self.waits.first_key_value().map(|(_, &sub)| sub) {
+            match self.admit_page(sub) {
+                Ok(()) => {
+                    let _ = self.waits.pop_first();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn next_index(&self) -> Option<usize> {
+        if self.active == DEPTH {
+            return None;
+        }
+        self.pending.iter().enumerate().position(|(i, r)| {
+            r.phase == Phase::Queued
+                && !self
+                    .pending
+                    .iter()
+                    .take(i)
+                    .any(|p| p.sub.ino == r.sub.ino && (p.sub.op != READ || r.sub.op != READ))
+        })
+    }
+
+    fn activate(&mut self, index: usize) -> Submission {
+        let r = &mut self.pending[index];
+        r.phase = Phase::Active;
+        let sub = r.sub;
+        self.active += 1;
+        sub
+    }
+
+    fn complete_pending(&mut self, id: i32, result: i32, page: Option<&[u8]>) -> Result<(), i32> {
+        let Some(index) = self.pending.iter().position(|r| r.sub.id == id) else {
+            return Err(STALE);
+        };
+        let r = &self.pending[index];
+        match page {
+            None => {
+                if r.phase == Phase::Queued || result > r.sub.length {
+                    return Err(INVALID);
+                }
+            }
+            Some(data) => {
+                if r.phase != Phase::Active || r.sub.op != READ {
+                    return Err(INVALID);
+                }
+                if result > 0 {
+                    let len = result as usize;
+                    if data.len() != len || len > 4096 || len > r.sub.length as usize {
+                        return Err(INVALID);
+                    }
+                } else if !data.is_empty() {
+                    return Err(INVALID);
+                }
+            }
+        }
+        if let Some(data) = page {
+            if result > 0 {
+                self.pending[index].bytes[..result as usize].copy_from_slice(data);
+            }
+        }
+        let r = self.pending.remove(index).unwrap();
+        self.active -= 1;
+        if r.phase == Phase::Detached {
+            self.admission().release(r.bytes.len());
+            self.promote_waits();
+        } else {
+            self.completed.push_back((r, result));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_page_or_wait(&mut self, ino: i64, offset: i64) -> Result<i32, i32> {
+        let mut sub = Submission {
+            id: 0,
+            length: 4096,
+            ino,
+            offset,
+            op: READ,
+        };
+        if offset % 4096 != 0 || !sub.valid() {
+            return Err(INVALID);
+        }
+        sub.id = self.admission().allocate()?;
+        let id = sub.id;
+        self.promote_waits();
+        if !self.waits.is_empty() {
+            self.waits.insert(id, sub);
+        } else if let Err(sub) = self.admit_page(sub) {
+            self.waits.insert(id, sub);
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn start_page(&mut self) -> Option<(i32, i64, i64)> {
+        self.promote_waits();
+        let index = self.next_index()?;
+        let sub = self.pending[index].sub;
+        if sub.op != READ || sub.length != 4096 {
+            return None;
+        }
+        let sub = self.activate(index);
+        Some((sub.id, sub.ino, sub.offset))
+    }
+
+    pub(crate) fn finish_page(&mut self, id: i32, result: i32, data: &[u8]) -> bool {
+        self.complete_pending(id, result, Some(data)).is_ok()
+    }
+
+    pub(crate) fn page_result(&self, id: i32) -> Option<(i32, &[u8])> {
+        let (r, result) = self
+            .completed
+            .iter()
+            .find(|(r, _)| r.sub.id == id && r.sub.op == READ)?;
+        let result = *result;
+        if result <= 0 {
+            return Some((result, &[]));
+        }
+        Some((result, r.bytes.get(..result as usize)?))
     }
 }
 
@@ -226,6 +386,7 @@ pub unsafe extern "C" fn fk_io_submit(
     if !sub.valid() || (op == WRITE) == source.is_null() {
         return INVALID;
     }
+    queue.promote_waits();
     let len = length as usize;
     let admission = queue.admission().reserve(len);
     sub.id = match admission {
@@ -272,23 +433,11 @@ pub extern "C" fn fk_io_adopt(
 // barrier, even when still queued behind an older request on that file.
 #[no_mangle]
 pub extern "C" fn fk_io_next(queue: &mut IoQueue, out: &mut Submission) -> i32 {
-    if queue.active == DEPTH {
-        return 0;
-    }
-    let Some(index) = queue.pending.iter().enumerate().position(|(i, r)| {
-        r.phase == Phase::Queued
-            && !queue
-                .pending
-                .iter()
-                .take(i)
-                .any(|p| p.sub.ino == r.sub.ino && (p.sub.op != READ || r.sub.op != READ))
-    }) else {
+    queue.promote_waits();
+    let Some(index) = queue.next_index() else {
         return 0;
     };
-    let r = &mut queue.pending[index];
-    r.phase = Phase::Active;
-    queue.active += 1;
-    *out = r.sub;
+    *out = queue.activate(index);
     1
 }
 
@@ -320,21 +469,10 @@ pub extern "C" fn fk_io_buffer(queue: &mut IoQueue, id: i32) -> *mut u8 {
 
 #[no_mangle]
 pub extern "C" fn fk_io_complete(queue: &mut IoQueue, id: i32, result: i32) -> i32 {
-    let Some(index) = queue.pending.iter().position(|r| r.sub.id == id) else {
-        return STALE;
-    };
-    let r = &queue.pending[index];
-    if r.phase == Phase::Queued || result > r.sub.length {
-        return INVALID;
+    match queue.complete_pending(id, result, None) {
+        Ok(()) => 0,
+        Err(error) => error,
     }
-    let r = queue.pending.remove(index).unwrap();
-    queue.active -= 1;
-    if r.phase == Phase::Detached {
-        queue.admission().release(r.bytes.len());
-    } else {
-        queue.completed.push_back((r, result));
-    }
-    0
 }
 
 #[no_mangle]
@@ -385,8 +523,10 @@ pub extern "C" fn fk_io_retire(queue: &mut IoQueue, id: i32) -> i32 {
         let r = queue.pending.remove(index).unwrap();
         queue.admission().release(r.bytes.len());
     } else if !queue.admission().discard(id) {
+        queue.waits.remove(&id);
         return 0;
     }
+    queue.promote_waits();
     let wake = std::mem::take(&mut queue.blocked)
         || (queue.active < DEPTH && queue.pending.iter().any(|r| r.phase == Phase::Queued));
     i32::from(cancel) | (i32::from(wake) << 1)
@@ -397,6 +537,7 @@ pub extern "C" fn fk_io_retire(queue: &mut IoQueue, id: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn fk_io_shutdown(queue: &mut IoQueue) -> i32 {
     queue.admission().close();
+    queue.waits.clear();
     while let Some(r) = queue.pending.pop_front() {
         queue.admission().release(r.bytes.len());
         if r.phase != Phase::Queued {
@@ -409,6 +550,9 @@ pub extern "C" fn fk_io_shutdown(queue: &mut IoQueue) -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {

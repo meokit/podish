@@ -19,7 +19,7 @@ mod worker;
 pub use crate::exit::controlled::{DispatchGroup, DispatchSession, DispatchTask};
 pub use crate::exit::dispatch::idle::IdleWait;
 pub use crate::exit::dispatch::mm_pause::MemoryPause;
-pub use crate::exit::dispatch::service::ServiceTicket;
+pub use crate::exit::dispatch::service::{PageReadTicket, ServiceTicket};
 pub use crate::exit::dispatch::Disposition;
 pub use crate::scheduler::ReadySpec;
 pub use doorbell::{

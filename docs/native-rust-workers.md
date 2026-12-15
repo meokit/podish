@@ -315,7 +315,7 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。
 
-排队中的请求可直接取消。关闭队列会丢弃未启动的请求，已启动的请求继续占用名额，直到收到完成通知。队列满时，非阻塞提交返回 `-EAGAIN`。受控 Rust 会话也可以按任务等待空余名额，详见 B33e、B33f。缓冲区字节额度仍待接入。
+排队中的请求可直接取消。关闭队列会丢弃未启动的请求，已启动的请求继续占用名额，直到收到完成通知。队列满时，非阻塞提交返回 `-EAGAIN`。受控 Rust 会话也可以按任务等待空余名额，详见 B33e、B33f。页读的字节额度由 B33i 的卷队列管理。
 
 现有 `fk_host_service_next` 调用 `start(1)`，[C# 服务泵](../Fiberish.Core/Core/KernelScheduler.HostService.cs)仍按单请求运行。多请求测试覆盖 Rust 队列本身，可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib host_service::tests` 复现。
 
@@ -328,7 +328,7 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 - 回复到达已经挂起的任务时，只将该任务重新入队。两种入队路径都遵守 B32 的地址空间暂停和亲和性限制。暂停期间保留结果，解除暂停时再通知符合条件的空闲 lane。
 - 任务退出时，排队请求被取消，未读结果被丢弃。已启动的请求继续占用名额，直到服务端交回票据。此时 `complete_service` 返回真只表示票据首次结算，迟到的回复不能唤醒复用相同 TID 的新任务。
 
-当前验证使用 Rust 内部的标量请求。生产 ioctl、文件读取和异步缺页尚未切换到这条路径。
+本节验证 Rust 内部的标量请求。生产 ioctl、文件读取和异步缺页尚未切换到这条路径。
 
 ### B33c 等待回复时的 lane 复用、任务迁移与身份复用
 
@@ -363,7 +363,7 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 
 [Native 独立测试](../Fiberish.Kernel/src/exit/dispatch/credit_acceptance.rs)先启动 16 个请求，等第 17 个任务让出执行权后，再让同一条线程执行另一个任务。提前回复用例在 lane 0 仍持有执行权时，解除 lane 1 的空闲登记并尝试派发。只有 lane 0 归还执行权后，lane 1 才能用新票据领取一次结果。[退出回归](../Fiberish.Kernel/src/exit/dispatch/service/credit.rs)释放三个名额，核对仅存的两名等待者按顺序入队，异常退出和正常退出的请求均不会出现。
 
-可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib credit` 复现。本阶段只覆盖 Rust 标量请求的名额，生产 C# 服务泵和文件 I/O 队列尚未接入。
+可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib credit` 复现。此处的 16 个名额仅用于标量请求。
 
 ### B33g 在 Browser pthread 上耗尽服务名额
 
@@ -386,9 +386,23 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 | 等待读取的任务退出 | 取消排队或在途读取，释放额度。宿主只操作私有缓冲区，迟到回复不能交给复用 TID 的任务 |
 | 读取完成但未领取 | 保留数据和额度，直到领取或取消。只有释放足够额度才允许递补 |
 
-**下一步验证。** 先在受控会话的单个卷上实现 4 KiB 对齐读取，沿用任务的异步操作号、执行票据和卷内 ID。会话锁只保护队列与任务状态转换及有界数据复制。宿主在锁外执行文件操作，跨异步边界不得保留 `fk_io_buffer` 的地址。用真实文件验证短读、EOF、逆序完成、任务迁移、退出和跨会话旧回复。生产切换时还需让同一卷上的所有操作共用同一队列实例。
+生产切换时，同一卷上的所有操作须共用同一队列实例。宿主在锁外执行文件操作，跨异步边界不得保留 `fk_io_buffer` 的地址。
 
 [页面发布](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs)仍须在等待后重新检查文件存活、`MappingReadVersion` 和驻留页。等待期间发生截断或页面变脏时应重新规划读取。B32、B35 需覆盖映射和文件身份，B34 需衔接等待与取消。[调度器检查点](../Fiberish.Core/Core/KernelScheduler.Checkpoint.cs)检查执行状态和待处理事件，单凭运行队列无法证明卷内没有预留、未领取回复或未完成修改。B38 还需验证这些资源的结算或拒绝捕获路径。
+
+### B33i 卷队列的页读额度
+
+[卷队列](../Fiberish.Kernel/src/io_queue.rs)为每次有效的 4 KiB 对齐读取分配卷内 ID。名额或字节不足时，只保存请求描述，按 ID 排队。归还额度后，队列依次为能容纳的等待者分配缓冲区并追加到待派发队尾。取消还在等额度的请求不会释放额外名额。ID 用尽后拒绝新请求，已取得最后一个 ID 的等待者仍能递补。
+
+递补只表示获得额度。同一 inode 上较早的修改仍会阻止读取启动，即使等待修改结果的任务已经退出，约束也要持续到宿主确认修改完成。[队列测试](../Fiberish.Kernel/src/io_queue/page_tests.rs)在同一队列混合原有 ABI 请求和页读，分别耗尽请求名额与字节，检查其他文件能继续读取，并验证未领取回复、取消和关闭对额度的影响。
+
+### B33j 将回复交给发起读取的任务
+
+每个受控 `DispatchSession` 目前拥有一个独立卷队列。[页读票据](../Fiberish.Kernel/src/exit/dispatch/service/page.rs)把卷内 ID 与进程内唯一的任务异步操作号绑定。标量请求和页读共用任务的一个等待位置，重复提交返回 `-EBUSY`。页读仅占用卷队列的额度。宿主通过 `start_page_read` 取得票据、inode 和偏移，在会话锁外准备数据，通过 `complete_page_read` 同步复制有效字节。未领取的页读结果仍占用整页额度。任务退出会取消在途读取，之后到达的回复会被拒绝。
+
+任务在当前执行票据下调用 `take_page_read` 领取结果。输出过短时可以重试。短读只覆盖有效前缀，EOF 和错误保留全部输出。尚未收到回复时，任务即使请求重新排队也会先挂起。若回复提前到达且任务尚未领取就返回 `Park` 或 `Requeue`，调度器等本次执行结束后再将任务放回就绪队列。地址空间暂停期间，已就绪的任务仍需等暂停解除。
+
+可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib exit::dispatch::service::page` 复测。生产文件系统仍使用 B33h 所述的托管入口。
 
 ### 用进度证明隔离
 

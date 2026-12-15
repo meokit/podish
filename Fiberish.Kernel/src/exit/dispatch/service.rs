@@ -1,9 +1,19 @@
-//! Controlled Rust host-service requests over the existing session mutex.
+//! Controlled Rust host-service and page-read requests over the existing
+//! session mutex.
 //!
-//! The queue owns only opaque scalar payloads and exact task/operation links.
-//! Results stay in each task's async operation slot; dispatch entries keep one
-//! link so readiness, retirement and close linearize with completion under the
-//! same coordinator lock.
+//! The scalar queue owns only opaque payloads and exact task/operation links.
+//! Its active request capacity is released when `complete_service` retires the
+//! ticket, while an unread scalar result occupies only the task's async slot.
+//! Page reads share the same entry link and async operation slot, while one
+//! session-owned `IoQueue` remains the only page request, capacity, byte-credit
+//! and barrier authority; page capacity and bytes stay charged through
+//! completion until a successful take or cleanup retires the request. Dispatch
+//! entries keep one link so readiness, retirement and close linearize with
+//! completion under the same coordinator lock.
+
+mod page;
+
+pub use page::PageReadTicket;
 
 use super::{DispatchState, Disposition, Entry, Phase, RunOutcome};
 use crate::exit::{ExitCoordinator, TaskKey};
@@ -32,8 +42,14 @@ struct ServiceRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ServiceLinkTicket {
+    Scalar(ServiceTicket),
+    Page(PageReadTicket),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ServiceLink {
-    ticket: ServiceTicket,
+    ticket: ServiceLinkTicket,
     operation: i64,
 }
 
@@ -50,6 +66,7 @@ struct WaitingService {
 pub(super) struct ServiceState {
     queue: ServiceQueue<ServiceRequest>,
     waits: BTreeMap<i64, WaitingService>,
+    pages: page::PageState,
 }
 
 impl ServiceState {
@@ -119,14 +136,19 @@ pub(super) fn resolve_outcome(entry: &Entry, outcome: RunOutcome) -> RunOutcome 
     }
 }
 
-/// Drop one entry's service link. A waiting or queued ticket is retired
-/// immediately; an active host ticket stays charged until `complete_service`
-/// retires it, while the task operation and any unread result are canceled.
+/// Drop one entry's service link. A waiting or queued scalar ticket is retired
+/// immediately; an active scalar host ticket stays charged until
+/// `complete_service` retires it, while the task operation and any unread
+/// result are canceled. Page reads are canceled immediately in every phase,
+/// including active and unread requests, via `fk_io_retire`.
 pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
     let Some(link) = entry.service.take() else {
         return;
     };
-    service.cleanup(link.ticket);
+    match link.ticket {
+        ServiceLinkTicket::Scalar(ticket) => service.cleanup(ticket),
+        ServiceLinkTicket::Page(ticket) => service.pages.retire(ticket),
+    }
     let _ = fk_task_async_cancel(&entry.task, link.operation);
 }
 
@@ -134,6 +156,91 @@ fn publish_result(task: &Task, operation: i64, result: i64) -> bool {
     fk_task_async_wake(task, operation) == 1
         && fk_task_async_claim(task, operation) == 1
         && fk_task_async_publish(task, operation, result) == 1
+}
+
+// Common live/current/running lookup for both scalar and page submissions and
+// takes. The returned entry and service state borrow disjoint dispatch fields.
+fn running_entry(
+    dispatch: &mut DispatchState,
+    key: TaskKey,
+    run: RunTicket,
+) -> Option<(&mut Entry, &mut ServiceState)> {
+    let DispatchState {
+        entries,
+        service,
+        runbook,
+        ..
+    } = dispatch;
+    if !runbook.is_current(run) {
+        return None;
+    }
+    let entry = entries.get_mut(&key)?;
+    if !matches!(entry.phase, Phase::Running) {
+        return None;
+    }
+    Some((entry, service))
+}
+
+// One admission/park/link/rollback path for scalar and page requests. The
+// closure performs only the internal Rust queue admission under the session
+// lock and never invokes a backend or foreign callback.
+fn submit_link<T: Copy>(
+    entry: &mut Entry,
+    admit: impl FnOnce(i64) -> Result<T, i32>,
+    link: impl FnOnce(T) -> ServiceLinkTicket,
+) -> Result<T, i32> {
+    if entry.service.is_some() {
+        return Err(BUSY);
+    }
+    let operation = fk_task_async_park(&entry.task);
+    if operation <= 0 {
+        return Err(BUSY);
+    }
+    match admit(operation) {
+        Ok(ticket) => {
+            entry.service = Some(ServiceLink {
+                ticket: link(ticket),
+                operation,
+            });
+            Ok(ticket)
+        }
+        Err(error) => {
+            let _ = fk_task_async_cancel(&entry.task, operation);
+            Err(error)
+        }
+    }
+}
+
+// Publication before callback retirement stays in place; an already parked
+// task wakes through the shared ready/idle path. Failure removes the task so a
+// ready claim or wake cannot be left without a queue ticket.
+fn publish_and_wake(
+    state: &mut crate::exit::State,
+    key: TaskKey,
+    operation: i64,
+    result: i64,
+    now: i64,
+) {
+    let fail = {
+        let Some(dispatch) = state.dispatch.as_deref_mut() else {
+            return;
+        };
+        let (published, phase) = {
+            let Some(entry) = dispatch.entries.get_mut(&key) else {
+                return;
+            };
+            let phase = entry.phase;
+            (publish_result(&entry.task, operation, result), phase)
+        };
+        let mut fail = !published;
+        if published && matches!(phase, Phase::Parked) {
+            fail |= !dispatch.wake_parked_entry(key, now);
+        }
+        fail
+    };
+    if fail {
+        state.remove_task_if_epoch(key);
+    }
 }
 
 impl ExitCoordinator {
@@ -151,51 +258,24 @@ impl ExitCoordinator {
         if !state.is_live(key) {
             return Err(INVALID);
         }
-        let Some(dispatch) = state.dispatch.as_deref_mut() else {
-            return Err(INVALID);
-        };
-        let DispatchState {
-            entries,
-            service,
-            runbook,
-            ..
-        } = dispatch;
-        if !runbook.is_current(run) {
-            return Err(INVALID);
-        }
-        let Some(entry) = entries.get_mut(&key) else {
-            return Err(INVALID);
-        };
-        if !matches!(entry.phase, Phase::Running) {
-            return Err(INVALID);
-        }
-        if entry.service.is_some() {
-            return Err(BUSY);
-        }
-        let operation = fk_task_async_park(&entry.task);
-        if operation <= 0 {
-            return Err(BUSY);
-        }
-        let request = ServiceRequest {
-            key,
-            operation,
-            payload,
-        };
-        let admitted = if wait_on_full {
-            service.submit_or_wait(request)
-        } else {
-            service.submit(request)
-        };
-        match admitted {
-            Ok(ticket) => {
-                entry.service = Some(ServiceLink { ticket, operation });
-                Ok(ticket)
-            }
-            Err(error) => {
-                let _ = fk_task_async_cancel(&entry.task, operation);
-                Err(error)
-            }
-        }
+        let dispatch = state.dispatch.as_deref_mut().ok_or(INVALID)?;
+        let (entry, service) = running_entry(dispatch, key, run).ok_or(INVALID)?;
+        submit_link(
+            entry,
+            |operation| {
+                let request = ServiceRequest {
+                    key,
+                    operation,
+                    payload,
+                };
+                if wait_on_full {
+                    service.submit_or_wait(request)
+                } else {
+                    service.submit(request)
+                }
+            },
+            ServiceLinkTicket::Scalar,
+        )
     }
 
     pub(crate) fn submit_service(
@@ -232,23 +312,124 @@ impl ExitCoordinator {
             return None;
         }
         let dispatch = state.dispatch.as_deref_mut()?;
-        let DispatchState {
-            entries, runbook, ..
-        } = dispatch;
-        if !runbook.is_current(run) {
-            return None;
-        }
-        let entry = entries.get_mut(&key)?;
-        if !matches!(entry.phase, Phase::Running) {
-            return None;
-        }
+        let (entry, _) = running_entry(dispatch, key, run)?;
         let link = entry.service?;
+        let ServiceLinkTicket::Scalar(ticket) = link.ticket else {
+            return None;
+        };
         let mut result = 0;
         if fk_task_async_take(&entry.task, link.operation, &mut result) != 1 {
             return None;
         }
         entry.service = None;
-        Some((link.ticket, result))
+        Some((ticket, result))
+    }
+
+    pub(crate) fn submit_page_read(
+        &self,
+        run: RunTicket,
+        ino: i64,
+        offset: i64,
+    ) -> Result<PageReadTicket, i32> {
+        let key = TaskKey {
+            tid: run.tid(),
+            epoch: run.epoch(),
+        };
+        let mut state = self.lock();
+        if !state.is_live(key) {
+            return Err(INVALID);
+        }
+        let dispatch = state.dispatch.as_deref_mut().ok_or(INVALID)?;
+        let (entry, service) = running_entry(dispatch, key, run).ok_or(INVALID)?;
+        submit_link(
+            entry,
+            |operation| service.pages.submit(key, operation, ino, offset),
+            ServiceLinkTicket::Page,
+        )
+    }
+
+    pub(crate) fn start_page_read(&self) -> Option<(PageReadTicket, i64, i64)> {
+        let mut state = self.lock();
+        let dispatch = state.dispatch.as_deref_mut()?;
+        dispatch.service.pages.start()
+    }
+
+    pub(crate) fn complete_page_read(
+        &self,
+        ticket: PageReadTicket,
+        result: i32,
+        data: &[u8],
+        now: i64,
+    ) -> bool {
+        let mut state = self.lock();
+        let (key, operation) = {
+            let Some(dispatch) = state.dispatch.as_deref_mut() else {
+                return false;
+            };
+            let DispatchState {
+                entries, service, ..
+            } = &mut *dispatch;
+            let Some((key, operation)) = service.pages.owner(ticket) else {
+                return false;
+            };
+            let link = ServiceLink {
+                ticket: ServiceLinkTicket::Page(ticket),
+                operation,
+            };
+            let Some(entry) = entries.get_mut(&key) else {
+                return false;
+            };
+            if entry.service != Some(link) || matches!(entry.phase, Phase::Closing) {
+                return false;
+            }
+            if !service.pages.finish(ticket.id(), result, data) {
+                return false;
+            }
+            (key, operation)
+        };
+        publish_and_wake(&mut state, key, operation, i64::from(result), now);
+        true
+    }
+
+    pub(crate) fn take_page_read(
+        &self,
+        run: RunTicket,
+        output: &mut [u8],
+    ) -> Option<(PageReadTicket, i32)> {
+        let key = TaskKey {
+            tid: run.tid(),
+            epoch: run.epoch(),
+        };
+        let mut state = self.lock();
+        if !state.is_live(key) {
+            return None;
+        }
+        let dispatch = state.dispatch.as_deref_mut()?;
+        let (entry, service) = running_entry(dispatch, key, run)?;
+        let link = entry.service?;
+        let ServiceLinkTicket::Page(ticket) = link.ticket else {
+            return None;
+        };
+        let (owner_key, operation) = service.pages.owner(ticket)?;
+        if owner_key != key || operation != link.operation {
+            return None;
+        }
+        if fk_task_async_phase(&entry.task, link.operation) != PHASE_PUBLISHED {
+            return None;
+        }
+        let (result, data) = service.pages.result(ticket.id())?;
+        if data.len() > output.len() {
+            return None;
+        }
+        let mut stored = 0i64;
+        if fk_task_async_take(&entry.task, link.operation, &mut stored) != 1 {
+            return None;
+        }
+        debug_assert_eq!(stored, i64::from(result));
+        output[..data.len()].copy_from_slice(data);
+        entry.service = None;
+        service.pages.retire_verified(ticket.id());
+        Some((ticket, result))
     }
 
     pub(crate) fn complete_service(&self, ticket: ServiceTicket, result: i64, now: i64) -> bool {
@@ -266,37 +447,20 @@ impl ExitCoordinator {
             return true;
         }
         let link = ServiceLink {
-            ticket,
+            ticket: ServiceLinkTicket::Scalar(ticket),
             operation: request.operation,
         };
-        let fail = {
+        let valid = {
             let Some(dispatch) = state.dispatch.as_deref_mut() else {
                 return true;
             };
             let Some(entry) = dispatch.entries.get_mut(&request.key) else {
                 return true;
             };
-            if entry.service != Some(link) {
-                return true;
-            }
-            let phase = entry.phase;
-            if matches!(phase, Phase::Closing) {
-                return true;
-            }
-            // Completion before the callback returns publishes in place; no
-            // extra ready entry or idle notification is emitted here.
-            let published = publish_result(&entry.task, request.operation, result);
-            let mut fail = !published;
-            if published && matches!(phase, Phase::Parked) {
-                fail |= !dispatch.wake_parked_entry(request.key, now);
-            }
-            fail
+            entry.service == Some(link) && !matches!(entry.phase, Phase::Closing)
         };
-        if fail {
-            // Fail closed on ready-queue exhaustion or a broken operation
-            // link: remove the task rather than leave a waiter that cannot be
-            // woken or a ready claim without a queue ticket.
-            state.remove_task_if_epoch(request.key);
+        if valid {
+            publish_and_wake(&mut state, request.key, request.operation, result, now);
         }
         true
     }

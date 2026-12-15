@@ -3,7 +3,7 @@
 //! `exit::dispatch` under the existing `ExitCoordinator` authority. These
 //! handles bind capabilities to exact group/task epochs and drive bounded
 //! callbacks without owning a second scheduler or state table.
-use super::dispatch::service::ServiceTicket;
+use super::dispatch::service::{PageReadTicket, ServiceTicket};
 use super::{ensure_group_locked, ExitCoordinator, TaskKey};
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
@@ -179,6 +179,56 @@ impl DispatchSession {
     /// non-running tickets return `None`.
     pub fn take_service_result(&self, run: RunTicket) -> Option<(ServiceTicket, i64)> {
         self.coordinator.take_service_result(run)
+    }
+
+    /// Submit one controlled page read for this exact live running ticket.
+    /// The request is an aligned 4096-byte read into the session's single
+    /// page queue. Invalid or overflowing arguments return `-22`; an already
+    /// pending page read, pending scalar request or unread result in either
+    /// direction returns `-16`. Saturation waits inside the queue without a
+    /// second service-side wait list.
+    pub fn submit_page_read(
+        &self,
+        run: RunTicket,
+        ino: i64,
+        offset: i64,
+    ) -> Result<PageReadTicket, i32> {
+        self.coordinator.submit_page_read(run, ino, offset)
+    }
+
+    /// Start one ready page read from the session's queue. The returned ticket
+    /// carries the exact request and task operation identity; the caller
+    /// completes it later from outside the session lock.
+    pub fn start_page_read(&self) -> Option<(PageReadTicket, i64, i64)> {
+        self.coordinator.start_page_read()
+    }
+
+    /// Complete one active page read with its result and returned bytes.
+    /// Positive results require exactly that many bytes; zero or negative
+    /// results require no bytes. Wrong lengths, duplicates, stale or foreign
+    /// tickets return false without changing state. Completion publishes once
+    /// to the task but keeps its byte credit until take or cleanup retires it.
+    pub fn complete_page_read(
+        &self,
+        ticket: PageReadTicket,
+        result: i32,
+        data: &[u8],
+        now: i64,
+    ) -> bool {
+        self.coordinator
+            .complete_page_read(ticket, result, data, now)
+    }
+
+    /// Copy and consume a published page-read result exactly once while `run`
+    /// is the task's live exact current execution. A too-small output returns
+    /// `None` untouched so the caller can retry. EOF and negative errors yield
+    /// `Some` without changing output bytes.
+    pub fn take_page_read(
+        &self,
+        run: RunTicket,
+        output: &mut [u8],
+    ) -> Option<(PageReadTicket, i32)> {
+        self.coordinator.take_page_read(run, output)
     }
 }
 
