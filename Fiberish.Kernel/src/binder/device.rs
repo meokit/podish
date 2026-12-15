@@ -7,8 +7,10 @@
 //! All mutable fields live under
 //! one `Mutex<State>`; the lock is never held across a callback, wait, other
 //! subsystem lock or destruction of a detached connection's thread map.
+//! Armed call waits and per-connection eligible waiter indexes share that lock;
+//! wakers are moved to a local batch and called or dropped only after unlock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -16,11 +18,13 @@ use self::object::NodeNotificationKind;
 use super::command::BinderCommand;
 
 mod call;
+mod call_wait;
 mod death;
 pub(super) mod object;
 mod reference;
 
 pub use self::call::{CallEvent, CallId};
+pub use self::call_wait::{CallDelivery, CallWait};
 pub use self::death::{DeathEvent, DeathEventKind, DeathTarget, DeathWatchId};
 
 /// `FLAT_BINDER_FLAG_ACCEPTS_FDS` from `BinderDeviceInode.Objects.cs`.
@@ -153,6 +157,7 @@ pub struct ConnectionInfo {
     pub is_manager: bool,
     pub max_registered_loopers: u32,
     pub registered_loopers: u32,
+    pub looper_requested: bool,
 }
 
 /// Member-thread handle bound to one connection generation, TID epoch and
@@ -252,6 +257,7 @@ struct ThreadRecord {
     looper: LooperState,
     events: VecDeque<call::QueuedEvent>,
     frames: Vec<call::TransactionFrame>,
+    wait: Option<call_wait::PendingWait>,
 }
 
 impl ThreadRecord {
@@ -260,12 +266,26 @@ impl ThreadRecord {
     }
 }
 
+fn process_eligible(member: &ThreadRecord) -> bool {
+    member.looper != LooperState::None && member.frames.is_empty()
+}
+
+fn call_readable_parts(member: &ThreadRecord, incoming_empty: bool) -> bool {
+    !member.events.is_empty() || (process_eligible(member) && !incoming_empty)
+}
+
+fn call_readable_member(connection: &ConnectionRecord, member: &ThreadRecord) -> bool {
+    call_readable_parts(member, connection.incoming.is_empty())
+}
+
 struct ConnectionRecord {
     owner: ProcessIdentity,
     threads: HashMap<i32, ThreadRecord>,
     incoming: VecDeque<call::QueuedEvent>,
     max_registered_loopers: u32,
     registered_loopers: u32,
+    looper_requested: bool,
+    eligible_waiters: HashSet<ThreadHandle>,
 }
 
 impl ConnectionRecord {
@@ -298,6 +318,7 @@ struct State {
     next_connection_generation: u64,
     next_thread_membership: u64,
     next_manager_generation: u64,
+    next_wait_generation: u64,
     connections: HashMap<u64, ConnectionRecord>,
     /// Sticky `_managerUid`: set by the first successful installation and
     /// retained across connection close/manager restart for the device lifetime.
@@ -381,6 +402,19 @@ impl BinderDevice {
         self.metadata
     }
 
+    fn with_wakes<T>(
+        &self,
+        f: impl FnOnce(&mut State, &mut call_wait::WakeBatch) -> BinderResult<T>,
+    ) -> BinderResult<T> {
+        let mut wakes = call_wait::WakeBatch::new();
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            f(&mut state, &mut wakes)
+        };
+        wakes.wake();
+        result
+    }
+
     /// `BindTaskContext` equivalent for a non-path-only open: every call gets a
     /// distinct connection, including repeated opens by one process.
     pub fn open_connection(&self, owner: ProcessIdentity) -> BinderResult<ConnectionHandle> {
@@ -398,6 +432,8 @@ impl BinderDevice {
                 incoming: VecDeque::new(),
                 max_registered_loopers: 0,
                 registered_loopers: 0,
+                looper_requested: false,
+                eligible_waiters: HashSet::new(),
             },
         );
         Ok(ConnectionHandle {
@@ -423,6 +459,7 @@ impl BinderDevice {
                 .is_some_and(|manager| manager.connection == connection),
             max_registered_loopers: record.max_registered_loopers,
             registered_loopers: record.registered_loopers,
+            looper_requested: record.looper_requested,
         })
     }
 
@@ -438,8 +475,7 @@ impl BinderDevice {
         if connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
-        let _detached = {
-            let mut state = self.state.lock().unwrap();
+        let detached = self.with_wakes(|state, wakes| {
             if !state.connections.contains_key(&connection.generation) {
                 return Err(BinderError::PermissionDenied);
             }
@@ -461,10 +497,12 @@ impl BinderDevice {
             }
             state.on_owner_closed(connection);
             state.on_connection_closed(connection);
-            state.cleanup_connection_calls(&mut record);
-            record
-        };
-        // `_detached` (including its thread map) drops after the state lock.
+            record.take_all_waits(wakes);
+            state.cleanup_connection_calls(&mut record, wakes);
+            Ok(record)
+        })?;
+        // Detached thread state stays outside the state lock.
+        drop(detached);
         Ok(())
     }
 
@@ -613,6 +651,7 @@ impl BinderDevice {
                         looper: LooperState::None,
                         events: VecDeque::new(),
                         frames: Vec::new(),
+                        wait: None,
                     },
                 );
                 membership
@@ -668,18 +707,22 @@ impl BinderDevice {
         if thread.connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
-        let mut state = self.state.lock().unwrap();
-        let record = state.connection_mut(thread.connection.generation)?;
-        let at_limit = record.registered_loopers >= record.max_registered_loopers;
-        let member = record.exact_member_mut(thread)?;
-        if member.looper != LooperState::None || (target == LooperState::Registered && at_limit) {
-            return Err(BinderError::Invalid);
-        }
-        member.looper = target;
-        if target == LooperState::Registered {
-            record.registered_loopers += 1;
-        }
-        Ok(())
+        self.with_wakes(|state, wakes| {
+            let record = state.connection_mut(thread.connection.generation)?;
+            let at_limit = record.registered_loopers >= record.max_registered_loopers;
+            let member = record.exact_member_mut(thread)?;
+            if member.looper != LooperState::None || (target == LooperState::Registered && at_limit)
+            {
+                return Err(BinderError::Invalid);
+            }
+            member.looper = target;
+            if target == LooperState::Registered {
+                record.registered_loopers += 1;
+                record.looper_requested = false;
+            }
+            record.looper_changed(thread, wakes);
+            Ok(())
+        })
     }
 
     /// `BC_ENTER_LOOPER`: marks a live idle member entered without consuming
@@ -703,20 +746,23 @@ impl BinderDevice {
         if thread.connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
-        let mut state = self.state.lock().unwrap();
-        let record = state.connection_mut(thread.connection.generation)?;
-        let previous = std::mem::replace(
-            &mut record.exact_member_mut(thread)?.looper,
-            LooperState::None,
-        );
-        if previous == LooperState::Registered {
-            record.registered_loopers -= 1;
-        }
-        Ok(())
+        self.with_wakes(|state, wakes| {
+            let record = state.connection_mut(thread.connection.generation)?;
+            let previous = std::mem::replace(
+                &mut record.exact_member_mut(thread)?.looper,
+                LooperState::None,
+            );
+            if previous == LooperState::Registered {
+                record.registered_loopers -= 1;
+            }
+            record.looper_changed(thread, wakes);
+            Ok(())
+        })
     }
 
     /// Applies one decoded write-stream command to live device state under the
-    /// existing device mutex. No callback, guest copy or second lock is used.
+    /// existing device mutex. Waker callbacks and their destruction run only
+    /// after that mutex is released; no guest copy or second lock is used.
     ///
     /// `EnterLooper`, `RegisterLooper` and `ExitLooper` use the existing
     /// single-lock looper transitions and are supported here. Every other
@@ -771,62 +817,77 @@ impl BinderDevice {
         if thread.connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
-        let mut state = self.state.lock().unwrap();
-        state
-            .connection(thread.connection.generation)?
-            .exact_member(thread)?;
-        match command {
-            BinderCommand::IncRefs(handle) => {
-                state.apply_reference_command(thread.connection, handle, false, 1)
-            }
-            BinderCommand::Acquire(handle) => {
-                state.apply_reference_command(thread.connection, handle, true, 1)
-            }
-            BinderCommand::Release(handle) => {
-                state.apply_reference_command(thread.connection, handle, true, -1)
-            }
-            BinderCommand::DecRefs(handle) => {
-                state.apply_reference_command(thread.connection, handle, false, -1)
-            }
-            BinderCommand::IncRefsDone { pointer, cookie } => {
-                state.objects.acknowledge_node_command(
-                    thread.connection,
-                    pointer,
-                    cookie,
-                    NodeNotificationKind::IncRefs,
-                )
-            }
-            BinderCommand::AcquireDone { pointer, cookie } => {
-                state.objects.acknowledge_node_command(
-                    thread.connection,
-                    pointer,
-                    cookie,
-                    NodeNotificationKind::Acquire,
-                )
-            }
-            BinderCommand::RequestDeath { handle, cookie } => {
-                if handle == 0 {
-                    state.request_manager_death_watch(self.id, thread.connection, None, cookie)?;
-                } else {
-                    state.request_handle_death_watch(self.id, thread.connection, handle, cookie)?;
+        self.with_wakes(|state, wakes| {
+            state
+                .connection(thread.connection.generation)?
+                .exact_member(thread)?;
+            match command {
+                BinderCommand::IncRefs(handle) => {
+                    state.apply_reference_command(thread.connection, handle, false, 1)
                 }
-                Ok(())
+                BinderCommand::Acquire(handle) => {
+                    state.apply_reference_command(thread.connection, handle, true, 1)
+                }
+                BinderCommand::Release(handle) => {
+                    state.apply_reference_command(thread.connection, handle, true, -1)
+                }
+                BinderCommand::DecRefs(handle) => {
+                    state.apply_reference_command(thread.connection, handle, false, -1)
+                }
+                BinderCommand::IncRefsDone { pointer, cookie } => {
+                    state.objects.acknowledge_node_command(
+                        thread.connection,
+                        pointer,
+                        cookie,
+                        NodeNotificationKind::IncRefs,
+                    )
+                }
+                BinderCommand::AcquireDone { pointer, cookie } => {
+                    state.objects.acknowledge_node_command(
+                        thread.connection,
+                        pointer,
+                        cookie,
+                        NodeNotificationKind::Acquire,
+                    )
+                }
+                BinderCommand::RequestDeath { handle, cookie } => {
+                    if handle == 0 {
+                        state.request_manager_death_watch(
+                            self.id,
+                            thread.connection,
+                            None,
+                            cookie,
+                        )?;
+                    } else {
+                        state.request_handle_death_watch(
+                            self.id,
+                            thread.connection,
+                            handle,
+                            cookie,
+                        )?;
+                    }
+                    Ok(())
+                }
+                BinderCommand::ClearDeath { handle, cookie } => {
+                    state.clear_death_command(thread.connection, handle, cookie)
+                }
+                BinderCommand::DeadBinderDone(cookie) => {
+                    state.dead_binder_done_command(thread.connection, cookie)
+                }
+                BinderCommand::EnterLooper
+                | BinderCommand::RegisterLooper
+                | BinderCommand::ExitLooper => {
+                    unreachable!("looper commands handled before locking")
+                }
+                BinderCommand::Transaction(transaction) => {
+                    state.apply_transaction_command(self.id, thread, transaction, wakes)
+                }
+                BinderCommand::Reply(transaction) => {
+                    state.apply_reply_command(thread, transaction, wakes)
+                }
+                BinderCommand::FreeBuffer(_) => Err(BinderError::Unsupported),
             }
-            BinderCommand::ClearDeath { handle, cookie } => {
-                state.clear_death_command(thread.connection, handle, cookie)
-            }
-            BinderCommand::DeadBinderDone(cookie) => {
-                state.dead_binder_done_command(thread.connection, cookie)
-            }
-            BinderCommand::EnterLooper
-            | BinderCommand::RegisterLooper
-            | BinderCommand::ExitLooper => unreachable!("looper commands handled before locking"),
-            BinderCommand::Transaction(transaction) => {
-                state.apply_transaction_command(self.id, thread, transaction)
-            }
-            BinderCommand::Reply(transaction) => state.apply_reply_command(thread, transaction),
-            BinderCommand::FreeBuffer(_) => Err(BinderError::Unsupported),
-        }
+        })
     }
 
     /// Synchronous `BINDER_THREAD_EXIT` ioctl from the current task. Validates
@@ -844,22 +905,36 @@ impl BinderDevice {
         if connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
-        let mut state = self.state.lock().unwrap();
-        let removed = {
-            let record = state.connection_mut(connection.generation)?;
-            if thread.owner != record.owner {
-                return Err(BinderError::PermissionDenied);
+        self.with_wakes(|state, wakes| {
+            let removed = {
+                let record = state.connection_mut(connection.generation)?;
+                if thread.owner != record.owner {
+                    return Err(BinderError::PermissionDenied);
+                }
+                match record
+                    .threads
+                    .get(&thread.tid)
+                    .map(|member| (member.epoch, member.membership))
+                {
+                    Some((epoch, membership)) if epoch == thread.epoch => {
+                        let handle = ThreadHandle {
+                            connection,
+                            tid: thread.tid,
+                            epoch,
+                            membership,
+                        };
+                        record.take_member_wait(handle, wakes);
+                        record.remove_member(thread.tid)
+                    }
+                    Some(_) => return Err(BinderError::Invalid),
+                    None => None,
+                }
+            };
+            if let Some(member) = removed {
+                state.cleanup_thread_member(member, wakes);
             }
-            match record.threads.get(&thread.tid).map(|member| member.epoch) {
-                Some(epoch) if epoch == thread.epoch => record.remove_member(thread.tid),
-                Some(_) => return Err(BinderError::Invalid),
-                None => None,
-            }
-        };
-        if let Some(member) = removed {
-            state.cleanup_thread_member(member);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Exact handle-based removal for asynchronous task retirement. Removes
@@ -871,16 +946,18 @@ impl BinderDevice {
         if thread.connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
-        let mut state = self.state.lock().unwrap();
-        let member = {
-            let record = state.connection_mut(thread.connection.generation)?;
-            record.exact_member(thread)?;
-            record.remove_member(thread.tid)
-        };
-        if let Some(member) = member {
-            state.cleanup_thread_member(member);
-        }
-        Ok(())
+        self.with_wakes(|state, wakes| {
+            let member = {
+                let record = state.connection_mut(thread.connection.generation)?;
+                record.exact_member(thread)?;
+                record.take_member_wait(thread, wakes);
+                record.remove_member(thread.tid)
+            };
+            if let Some(member) = member {
+                state.cleanup_thread_member(member, wakes);
+            }
+            Ok(())
+        })
     }
 }
 

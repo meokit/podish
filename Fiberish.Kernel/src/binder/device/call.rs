@@ -3,20 +3,24 @@
 //! Mirrors the synchronous transaction path of `BinderDeviceInode.cs`
 //! `SendTransaction`, `FindCallingThread`, `CanTakeIncoming`, `ReadMessages`,
 //! `DropThread` and `Release` without guest memory, parcels, buffers, one-way
-//! transactions, priority donation, wait primitives or FFI.
+//! transactions, priority donation or FFI.
 //!
 //! All call state shares the existing per-device mutex. Thread-local event
 //! queues and transaction frames live inside `ThreadRecord`; process incoming
 //! events live inside `ConnectionRecord.incoming`; per-call sender/target/
 //! parent metadata lives in `CallState`. Call events are delivered one per
-//! take; owner and death notification queues remain separate.
+//! take; `take_call_delivery` also latches one looper spawn request per
+//! connection. Publications wake only addressed local waits or the addressed
+//! connection's eligible process waiters; owner and death notification queues
+//! remain separate.
 
 use std::collections::{HashMap, VecDeque};
 
 use super::super::command::BinderTransaction;
+use super::call_wait::{CallDelivery, WakeBatch};
 use super::{
-    BinderDevice, BinderError, BinderResult, ConnectionHandle, ConnectionRecord, DeviceId,
-    LooperState, State, ThreadHandle, ThreadRecord,
+    call_readable_member, process_eligible, BinderDevice, BinderError, BinderResult,
+    ConnectionHandle, ConnectionRecord, DeviceId, LooperState, State, ThreadHandle, ThreadRecord,
 };
 
 /// Maximum queued call-protocol events per thread or connection incoming FIFO.
@@ -109,10 +113,6 @@ pub(super) struct CallState {
     records: HashMap<u64, CallRecord>,
 }
 
-fn process_eligible(member: &ThreadRecord) -> bool {
-    member.looper != LooperState::None && member.frames.is_empty()
-}
-
 impl State {
     fn member(&self, thread: ThreadHandle) -> Option<&ThreadRecord> {
         self.connections
@@ -137,16 +137,36 @@ impl State {
         Ok(member.events.len())
     }
 
-    fn push_thread_event(&mut self, thread: ThreadHandle, event: QueuedEvent) -> bool {
-        let Some(member) = self.member_mut(thread) else {
+    fn push_thread_event(
+        &mut self,
+        thread: ThreadHandle,
+        event: QueuedEvent,
+        wakes: &mut WakeBatch,
+    ) -> bool {
+        let Some(connection) = self.connections.get_mut(&thread.connection.generation()) else {
+            return false;
+        };
+        let ConnectionRecord {
+            threads,
+            eligible_waiters,
+            ..
+        } = connection;
+        let Some(member) = threads
+            .get_mut(&thread.tid)
+            .filter(|member| member.matches(thread))
+        else {
             return false;
         };
         member.events.push_back(event);
+        if let Some(wait) = member.wait.take() {
+            eligible_waiters.remove(&thread);
+            wakes.push(wait.into_waker());
+        }
         true
     }
 
-    fn push_local_event(&mut self, thread: ThreadHandle, event: CallEvent) {
-        let pushed = self.push_thread_event(thread, QueuedEvent::local(event));
+    fn push_local_event(&mut self, thread: ThreadHandle, event: CallEvent, wakes: &mut WakeBatch) {
+        let pushed = self.push_thread_event(thread, QueuedEvent::local(event), wakes);
         debug_assert!(pushed, "issuing thread membership was validated");
     }
 
@@ -253,6 +273,7 @@ impl State {
         device: DeviceId,
         thread: ThreadHandle,
         body: BinderTransaction,
+        wakes: &mut WakeBatch,
     ) -> BinderResult<()> {
         Self::validate_transaction_body(&body)?;
         if self.thread_event_len(thread)? >= MAX_CALL_MESSAGES {
@@ -282,11 +303,11 @@ impl State {
             || (body.handle != 0 && target.is_none())
             || target.is_some_and(|connection| connection == thread.connection);
         if failed {
-            self.push_local_event(thread, CallEvent::FailedReply);
+            self.push_local_event(thread, CallEvent::FailedReply, wakes);
             return Ok(());
         }
         let Some(target) = target.filter(|_| !target_closed) else {
-            self.push_local_event(thread, CallEvent::DeadReply);
+            self.push_local_event(thread, CallEvent::DeadReply, wakes);
             return Ok(());
         };
 
@@ -296,7 +317,7 @@ impl State {
             None => self.connection(target.generation())?.incoming.len(),
         };
         if destination_len >= MAX_CALL_MESSAGES {
-            self.push_local_event(thread, CallEvent::FailedReply);
+            self.push_local_event(thread, CallEvent::FailedReply, wakes);
             return Ok(());
         }
 
@@ -325,7 +346,7 @@ impl State {
                 call,
                 outgoing: true,
             });
-        self.push_local_event(thread, CallEvent::TransactionComplete);
+        self.push_local_event(thread, CallEvent::TransactionComplete, wakes);
         let routed = QueuedEvent {
             event: CallEvent::Transaction {
                 call,
@@ -335,14 +356,15 @@ impl State {
             completes: None,
         };
         if let Some(caller) = target_thread {
-            let pushed = self.push_thread_event(caller, routed);
+            let pushed = self.push_thread_event(caller, routed, wakes);
             assert!(pushed, "nested caller membership validated before routing");
         } else {
-            self.connections
+            let connection = self
+                .connections
                 .get_mut(&target.generation())
-                .expect("target connection validated before routing")
-                .incoming
-                .push_back(routed);
+                .expect("target connection validated before routing");
+            connection.incoming.push_back(routed);
+            connection.wake_process_waiters(wakes);
         }
         Ok(())
     }
@@ -351,6 +373,7 @@ impl State {
         &mut self,
         thread: ThreadHandle,
         body: BinderTransaction,
+        wakes: &mut WakeBatch,
     ) -> BinderResult<()> {
         Self::validate_transaction_body(&body)?;
         if self.thread_event_len(thread)? >= MAX_CALL_MESSAGES {
@@ -358,7 +381,7 @@ impl State {
         }
         let top = self.top_frame(thread)?;
         let Some(frame) = top.filter(|frame| !frame.outgoing) else {
-            self.push_local_event(thread, CallEvent::FailedReply);
+            self.push_local_event(thread, CallEvent::FailedReply, wakes);
             return Ok(());
         };
         let call = frame.call;
@@ -371,7 +394,7 @@ impl State {
         self.pop_top_incoming(thread, call);
         self.retire_call(call);
         let Some(sender) = sender else {
-            self.push_local_event(thread, CallEvent::DeadReply);
+            self.push_local_event(thread, CallEvent::DeadReply, wakes);
             return Ok(());
         };
         let pushed = self.push_thread_event(
@@ -383,9 +406,10 @@ impl State {
                 },
                 call,
             ),
+            wakes,
         );
         assert!(pushed, "live sender membership validated before reply");
-        self.push_local_event(thread, CallEvent::TransactionComplete);
+        self.push_local_event(thread, CallEvent::TransactionComplete, wakes);
         Ok(())
     }
 
@@ -406,7 +430,11 @@ impl State {
         }
     }
 
-    fn cleanup_queued_transactions(&mut self, events: impl IntoIterator<Item = QueuedEvent>) {
+    fn cleanup_queued_transactions(
+        &mut self,
+        events: impl IntoIterator<Item = QueuedEvent>,
+        wakes: &mut WakeBatch,
+    ) {
         for queued in events {
             let CallEvent::Transaction { call, .. } = queued.event else {
                 continue;
@@ -421,6 +449,7 @@ impl State {
                 let pushed = self.push_thread_event(
                     record.sender,
                     QueuedEvent::completion(CallEvent::DeadReply, call),
+                    wakes,
                 );
                 debug_assert!(pushed, "live sender membership was verified");
             }
@@ -432,6 +461,7 @@ impl State {
         &mut self,
         events: VecDeque<QueuedEvent>,
         frames: Vec<TransactionFrame>,
+        wakes: &mut WakeBatch,
     ) {
         // Managed `DropThread` unwinds active incoming frames first, then
         // queued thread-local messages.
@@ -449,27 +479,32 @@ impl State {
                     let pushed = self.push_thread_event(
                         record.sender,
                         QueuedEvent::completion(CallEvent::DeadReply, frame.call),
+                        wakes,
                     );
                     debug_assert!(pushed, "live sender membership was verified");
                 }
                 self.retire_call(frame.call);
             }
         }
-        self.cleanup_queued_transactions(events);
+        self.cleanup_queued_transactions(events, wakes);
     }
 
-    pub(super) fn cleanup_thread_member(&mut self, member: ThreadRecord) {
-        self.cleanup_thread_queues(member.events, member.frames);
+    pub(super) fn cleanup_thread_member(&mut self, member: ThreadRecord, wakes: &mut WakeBatch) {
+        self.cleanup_thread_queues(member.events, member.frames, wakes);
     }
 
-    pub(super) fn cleanup_connection_calls(&mut self, record: &mut ConnectionRecord) {
+    pub(super) fn cleanup_connection_calls(
+        &mut self,
+        record: &mut ConnectionRecord,
+        wakes: &mut WakeBatch,
+    ) {
         let incoming = std::mem::take(&mut record.incoming);
         for member in record.threads.values_mut() {
             let events = std::mem::take(&mut member.events);
             let frames = std::mem::take(&mut member.frames);
-            self.cleanup_thread_queues(events, frames);
+            self.cleanup_thread_queues(events, frames, wakes);
         }
-        self.cleanup_queued_transactions(incoming);
+        self.cleanup_queued_transactions(incoming, wakes);
     }
 }
 
@@ -478,32 +513,56 @@ impl BinderDevice {
     /// always precede connection incoming transactions; only an entered or
     /// registered looper with no frames may take process incoming work.
     pub fn take_call_event(&self, thread: ThreadHandle) -> BinderResult<Option<CallEvent>> {
+        Ok(self
+            .take_call_delivery(thread, false)?
+            .map(|delivery| delivery.event))
+    }
+
+    /// Pops the next call event and, when `allow_spawn` marks the first event
+    /// of a read with room for a spawn prefix, requests one looper thread.
+    pub fn take_call_delivery(
+        &self,
+        thread: ThreadHandle,
+        allow_spawn: bool,
+    ) -> BinderResult<Option<CallDelivery>> {
         if thread.connection.device != self.id {
             return Err(BinderError::PermissionDenied);
         }
         let mut state = self.state.lock().unwrap();
-        let queued = {
+        let (queued, spawn_looper) = {
             let connection = state.connection_mut(thread.connection.generation)?;
-            let ConnectionRecord {
-                threads, incoming, ..
-            } = connection;
-            let member = threads
+            let member = connection
+                .threads
                 .get_mut(&thread.tid)
                 .filter(|member| member.matches(thread))
                 .ok_or(BinderError::Invalid)?;
-            if let Some(event) = member.events.pop_front() {
+            let queued = if let Some(event) = member.events.pop_front() {
                 Some(event)
             } else if process_eligible(member) {
-                incoming.pop_front()
+                connection.incoming.pop_front()
             } else {
                 None
+            };
+            let Some(queued) = queued else {
+                return Ok(None);
+            };
+            // Taking a readable event implies this member's own wait was
+            // already detached when the event became readable.
+            let spawn_looper = allow_spawn
+                && member.looper != LooperState::None
+                && connection.eligible_waiters.is_empty()
+                && connection.registered_loopers < connection.max_registered_loopers
+                && !connection.looper_requested;
+            if spawn_looper {
+                connection.looper_requested = true;
             }
-        };
-        let Some(queued) = queued else {
-            return Ok(None);
+            (queued, spawn_looper)
         };
         state.deliver_queued_event(thread, queued);
-        Ok(Some(queued.event))
+        Ok(Some(CallDelivery {
+            event: queued.event,
+            spawn_looper,
+        }))
     }
 
     /// Nonconsuming readability check for a live member's call events.
@@ -514,8 +573,7 @@ impl BinderDevice {
         let state = self.state.lock().unwrap();
         let connection = state.connection(thread.connection.generation)?;
         let member = connection.exact_member(thread)?;
-        Ok(!member.events.is_empty()
-            || (process_eligible(member) && !connection.incoming.is_empty()))
+        Ok(call_readable_member(connection, member))
     }
 }
 

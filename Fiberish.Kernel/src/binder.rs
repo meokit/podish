@@ -2,7 +2,8 @@
 //!
 //! Per-device connection, context-manager and member-thread state behind one
 //! short device mutex, shared by Native and Browser. No managed objects, raw
-//! pointers, scheduler callbacks or locks into other kernel subsystems.
+//! pointers or locks into other kernel subsystems; waker callbacks and their
+//! destruction run only after the device lock is released.
 //!
 //! Source contract (`Fiberish.Core/VFS/BinderDeviceInode.cs`):
 //! - `BindTaskContext` creates one `Connection` per non-path-only open; copied
@@ -60,7 +61,10 @@
 //! guest address validation, transaction validation, object work or FFI.
 //!
 //! `binder/device/call.rs` implements controlled synchronous transaction and
-//! reply routing over the same device mutex. Later stages cover one-way
+//! reply routing over the same device mutex. `binder/device/call_wait.rs` adds
+//! one-shot readiness waits (`arm_call_wait`/`CallWait`) and looper spawn
+//! requests (`take_call_delivery`/`CallDelivery`) for the same call queues,
+//! keeping waker callbacks outside the device lock. Later stages cover one-way
 //! ordering, priority donation and waiting primitives (B36b), arena and FD
 //! transfer (B36c), the managed switch and checkpoint restore (B36d), and guest
 //! ioctl entry.
@@ -74,10 +78,10 @@ pub use device::object::{
     OwnerNotification, FLAT_BINDER_FLAG_SECURITY_CONTEXT, MAX_REFERENCES,
 };
 pub use device::{
-    BinderDevice, BinderError, BinderResult, CallEvent, CallId, ConnectionHandle, ConnectionInfo,
-    ContextManagerInfo, DeathEvent, DeathEventKind, DeathTarget, DeathWatchId, DeviceId,
-    DeviceMetadata, ManagerExt, ManagerId, ProcessIdentity, ThreadHandle, ThreadIdentity,
-    ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    BinderDevice, BinderError, BinderResult, CallDelivery, CallEvent, CallId, CallWait,
+    ConnectionHandle, ConnectionInfo, ContextManagerInfo, DeathEvent, DeathEventKind, DeathTarget,
+    DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId, ProcessIdentity, ThreadHandle,
+    ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -103,3 +107,9 @@ mod call_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod call_exit_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod call_wait_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod spawn_acceptance;
