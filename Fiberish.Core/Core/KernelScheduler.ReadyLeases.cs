@@ -54,6 +54,7 @@ public partial class KernelScheduler
         internal SafeHandle? SourceHandle => _handle;
         internal FiberTask PlanRoot(int slot) => _roots[slot]!;
         private readonly int[] _switchSamples = new int[64];
+        private readonly long[] _switchEmittedSubmission = new long[64];
         private long _switchEligible, _switchEmitted, _switchSkipped;
 
         internal void RecordVcpuSwitch(ulong submission, int lane, int firstTid, int nextTid,
@@ -62,11 +63,12 @@ public partial class KernelScheduler
             if (!Trace || submission == 0 || lane < 0 || lane >= 64) return;
             if (firstTid <= 0 || nextTid <= 0 || firstTid == nextTid || firstWork == 0 || nextWork == 0) return;
             ++_switchEligible;
-            if (_switchSamples[lane] >= 2)
+            if (_switchEmittedSubmission[lane] == (long)submission || _switchSamples[lane] >= 2)
             {
                 ++_switchSkipped;
                 return;
             }
+            _switchEmittedSubmission[lane] = (long)submission;
             ++_switchSamples[lane];
             ++_switchEmitted;
             Console.Error.WriteLine(

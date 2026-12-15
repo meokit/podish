@@ -11,8 +11,8 @@ namespace Fiberish.Core;
 public partial class KernelScheduler
 {
     private const int ParallelInstructionLimit = 250_000;
-#if FIBER_AARCH64_SMP
     private const ulong SharedAddressSpaceContinuationLimit = 1_000_000;
+#if FIBER_AARCH64_SMP
     private Engine? _soloAArch64Engine;
 #endif
     private readonly object _guestIngressGate = new();
@@ -441,18 +441,15 @@ public partial class KernelScheduler
                 }
             }
 #if FIBER_NATIVE_KERNEL
-            // A replacement slice must never subtract a second time from the
-            // initial lane count used by the optional extra-budget protocol.
-            if (LocalWaits.Begin(_scheduler, Slices, count)) allowContinuation = false;
-            else if (oneSharedAddressSpace) Leases.Begin(_scheduler, Slices, count);
-            if (Leases.Active) allowContinuation = false;
+            if (!LocalWaits.Begin(_scheduler, Slices, count) && oneSharedAddressSpace)
+                Leases.Begin(_scheduler, Slices, count);
             try
             {
 #endif
                 var continuationLimit = allowContinuation && oneSharedAddressSpace ? SharedAddressSpaceContinuationLimit : 0;
-                using var execution = _scheduler.BeginGuestExecution(allowContinuation ? (uint)count : 0, continuationLimit);
+                using var execution = _scheduler.BeginGuestExecution();
                 RoundStop = execution.Stop;
-                RunWorkers(count);
+                RunWorkers(count, continuationLimit);
 #if FIBER_NATIVE_KERNEL
             }
             finally
@@ -485,14 +482,17 @@ public partial class KernelScheduler
 #else
             if (!hasI386) return false;
 #endif
+            var continuationLimit = FitsHostCpuCount && count == Slices.Length &&
+                !_scheduler.HasPendingWakeWork() && !_scheduler.TimerSystem.HasLiveTimerDueWithinTwoTicks()
+                ? SharedAddressSpaceContinuationLimit : 0;
             using var execution = _scheduler.BeginGuestExecution();
             RoundStop = execution.Stop;
-            RunWorkers(count);
+            RunWorkers(count, continuationLimit);
             return true;
         }
 #endif
 
-        private void RunWorkers(int count)
+        private void RunWorkers(int count, ulong continuationLimit)
         {
             var capacity = Slices.Length;
             var submission = _pool.NextSubmission();
@@ -510,7 +510,7 @@ public partial class KernelScheduler
                         followup: false);
                 }
                 buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
-                var generation = _pool.Begin(buffers);
+                var generation = _pool.Begin(buffers, continuationLimit);
                 if (generation == 0)
                     throw new InvalidOperationException("Native Rust CPU pool rejected the round.");
                 generationOpen = true;
@@ -576,8 +576,8 @@ public partial class KernelScheduler
             {
                 var candidates = Leases.PlanCount;
                 if (candidates == 0) return null;
-                var plan = _pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, capacity, candidates, 1,
-                    (ulong)RoundStop);
+                var plan = _pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, capacity, candidates,
+                    GuestSlice.ResumeLimit, (ulong)RoundStop);
                 plan.LeasesGeneration = Leases.Generation;
                 try
                 {
@@ -889,7 +889,8 @@ public partial class KernelScheduler
                         if (plan.Mode == NativeCpuAbi.FollowupReadyLease &&
                             record.Kind == NativeCpuAbi.FollowupReadyLease &&
                             AcceptedResult(primaryResult) && acceptedFollowup &&
-                            !ReferenceEquals(primary, resumed) && primary.TID != resumed.TID &&
+                            !ReferenceEquals(primary, resumed) &&
+                            primary.TID != resumed.TID &&
                             primary.TID > 0 && resumed.TID > 0)
                         {
                             Leases.RecordVcpuSwitch(submission, lane, primary.TID, resumed.TID,

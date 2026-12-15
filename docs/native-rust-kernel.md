@@ -510,7 +510,7 @@ pool runs on a dedicated thread. Single-vCPU execution stays inline. The [Native
 and [Browser adapter](../Fiberish.Kernel/src/resident/browser.rs) drive the
 [CPU slice ABI](../libfibercpu/src/cpu_slice.h) outside the pool lock.
 Native retains event callbacks for supported faults and interrupts.
-Browser defers managed services to the owner. Each Browser job has a
+Browser defers managed services to the owner. Each job has a
 pool, lane and submission generation. Rust consumes a completed ticket
 before resubmitting that lane. It records cumulative work and elapsed time
 per target, including multiple jobs on one lane. A service, fault, wait,
@@ -577,6 +577,16 @@ tracing, filtering or signal delivery. A near timer, queued ingress,
 priority donation or foreground latency grace prevents admission. The
 ordinary and parked-task plans are mutually exclusive.
 
+The [Native coordinator](../Fiberish.Kernel/src/resident/cpu.rs) consumes
+the next available completion and can submit another job on that lane
+while other lanes are still busy. A ready lease or a local futex wake
+takes precedence over another slice of the current task. For shared
+address spaces the owner can grant up to a million extra work units.
+Rust checks the charged work, eight-slice limit and two-millisecond
+window before admitting another compute slice. An admitted slice may
+finish past these limits. A stop request or pending service can end
+admission earlier.
+
 The Rust lease table checks the round generation and allowed CPU mask
 under a mutex, marks a slot claimed and releases the lock before executing.
 Urgent ingress and deferred primary service stop further dispatch when
@@ -590,8 +600,9 @@ Use `FIBERISH_TRACE_READY_LEASES=1` on Native or `smpProfile=1` on Browser.
 The [switch guest](../tests/browser/smp/lease_switch.py) checks the guest
 CPU masks, thread IDs and checksums. For SMP it requires a peer lane to
 report nonzero charged work for two distinct workers in one submission.
-The trace samples at most two switches per physical lane. Browser reports
-only the first switch on a lane in a given submission. Use the ready lease
+Both adapters report only the first eligible switch per lane in a
+given submission. Each adapter caps the trace at two samples per
+physical lane across submissions. Use the ready lease
 claim count to include tasks omitted from the trace.
 
 ## Local dispatch of parked tasks

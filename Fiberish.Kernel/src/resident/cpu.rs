@@ -300,12 +300,12 @@ const _: () = {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
+    use crate::resident::pool::{CompletionPhase, TrackedTicket};
     use crate::resident::threads::{InlineOutcome, NativePool, StepHandler};
-    use crate::resident::worker::WorkerPhase;
     use std::cell::UnsafeCell;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const MAX_LANES: u32 = 64;
     const MAX_CANDIDATES: u32 = 65536;
@@ -367,8 +367,9 @@ mod native {
         run_counts: *mut u32,
     }
 
-    struct Invocation {
-        entry: SliceEntry,
+    const MAX_CONTINUATION_SLICES: u8 = 8;
+    const CONTINUATION_HORIZON: Duration = Duration::from_millis(2);
+    struct RoundState {
         requests: *const SliceRequest,
         results: *mut SliceResult,
         timings: *mut FkCpuLaneTimingV1,
@@ -378,7 +379,98 @@ mod native {
         live_stop: u64,
         service_stop: AtomicBool,
         urgent_stop: AtomicBool,
-        failed_mask: AtomicU64,
+        continuation_limit: u64,
+        failed: AtomicBool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct LaneRun {
+        entry: Option<SliceEntry>,
+        request: SliceRequest,
+        result: *mut SliceResult,
+        timing: *mut FkCpuLaneTimingV1,
+        kind: u8,
+        ready_slot: u32,
+        ticket: u64,
+        elapsed_ns: u64,
+        consumed_work: u32,
+        continuation_slices: u8,
+        continuation_work: u64,
+        deadline: Option<Instant>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct LaneJob {
+        run: LaneRun,
+        round: *const RoundState,
+        plan_mode: u32,
+        elapsed_ns: u64,
+        accepted: bool,
+    }
+
+    impl LaneJob {
+        fn empty() -> Self {
+            Self {
+                run: LaneRun::empty(),
+                round: std::ptr::null(),
+                plan_mode: 0,
+                elapsed_ns: 0,
+                accepted: false,
+            }
+        }
+    }
+
+    struct LaneOwnerState {
+        job: Option<LaneRun>,
+        ticket: Option<TrackedTicket>,
+        pinned_cpu: u32,
+        lane_elapsed_ns: u64,
+        lane_consumed_work: u64,
+        runs_done: u32,
+        local_runs_done: u32,
+        local_stop: bool,
+    }
+
+    impl LaneOwnerState {
+        fn empty() -> Self {
+            Self {
+                job: None,
+                ticket: None,
+                pinned_cpu: 0,
+                lane_elapsed_ns: 0,
+                lane_consumed_work: 0,
+                runs_done: 0,
+                local_runs_done: 0,
+                local_stop: false,
+            }
+        }
+
+        fn clear(&mut self) {
+            *self = Self::empty();
+        }
+    }
+
+    impl LaneRun {
+        fn empty() -> Self {
+            Self {
+                entry: None,
+                request: SliceRequest::default(),
+                result: std::ptr::null_mut(),
+                timing: std::ptr::null_mut(),
+                kind: 0,
+                ready_slot: u32::MAX,
+                ticket: 0,
+                elapsed_ns: 0,
+                consumed_work: 0,
+                continuation_slices: 0,
+                continuation_work: 0,
+                deadline: None,
+            }
+        }
+    }
+
+    struct ReadyDispatchContext {
+        slot: i32,
     }
 
     #[derive(Default)]
@@ -412,7 +504,9 @@ mod native {
         active_generation: AtomicU64,
         inline_started: AtomicBool,
         submitted_lanes: AtomicU64,
-        invocation: UnsafeCell<Invocation>,
+        round: UnsafeCell<RoundState>,
+        owner: UnsafeCell<[LaneOwnerState; MAX_LANES as usize]>,
+        lanes_job: UnsafeCell<[LaneJob; MAX_LANES as usize]>,
         validation: UnsafeCell<ValidationScratch>,
     }
 
@@ -794,10 +888,14 @@ mod native {
         }
         let max_runs = match plan.mode {
             FK_CPU_FOLLOWUP_READY_LEASE => {
-                if plan.max_runs != 1 || plan.tickets != 0 || plan.leases_generation == 0 {
+                if plan.max_runs == 0
+                    || plan.max_runs > 8
+                    || plan.tickets != 0
+                    || plan.leases_generation == 0
+                {
                     return None;
                 }
-                1
+                plan.max_runs
             }
             FK_CPU_FOLLOWUP_LOCAL_FUTEX => {
                 if plan.max_runs == 0 || plan.max_runs > 8 {
@@ -887,131 +985,48 @@ mod native {
         }
     }
 
-    struct FollowupState<'a> {
-        invocation: &'a Invocation,
-        plan: PlanState,
-        lane: u32,
-        host_thread_id: u32,
-        pinned_cpu: u32,
-        runs: u32,
-        failed: bool,
-        stop_reason: u32,
+    fn is_continuation_kind(kind: u32) -> bool {
+        kind == CPU_SLICE_KIND_AARCH64_COOPERATIVE || kind == 4
     }
 
-    unsafe extern "C" fn lease_execute(context: usize, slot: i32) -> i32 {
-        // SAFETY: synchronous callback from leases with a live stack state.
-        let state = unsafe { &mut *(context as *mut FollowupState<'_>) };
-        if slot < 0 || slot as u32 >= state.plan.candidate_count {
-            state.failed = true;
-            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
-            return 0;
+    fn kernel_round_has_activity(request: &SliceRequest) -> bool {
+        if request.kernel_enter == 0 || request.kernel_round == 0 {
+            return false;
         }
-        // READY_LEASE always dispatches at most one candidate.
-        unsafe {
-            execute_candidate(state, slot as u32, FK_CPU_FOLLOWUP_READY_LEASE, 0);
-        }
-        0
+        // SAFETY: the ABI contract requires an active kernel request to lend a
+        // live KernelRound for the synchronous call. Continuation only runs
+        // after a completed slice, while that same round is still borrowed.
+        let round = unsafe { &*(request.kernel_round as usize as *const crate::vcpu::Round) };
+        round.identities != 0
+            || round.futexes != 0
+            || round.last_pc != 0
+            || round.address != 0
+            || round.ticket != 0
+            || round.mask != 0
+            || round.created != 0
+            || round.woken != 0
+            || round.resumed != 0
+            || round.inline_wakes != 0
     }
 
-    fn record_candidate_run(
-        state: &mut FollowupState<'_>,
-        slot: u32,
-        kind: u32,
-        ticket: u64,
-        elapsed_ns: u64,
-    ) {
-        let plan = state.plan;
-        let run_index = state.lane as usize * plan.max_runs as usize + state.runs as usize;
-        // SAFETY: plan validation ensured run_index is within run_capacity.
-        unsafe {
-            *plan.runs.add(run_index) = FkCpuBorrowedRunV1 {
-                size: BORROWED_RUN_SIZE as u32,
-                lane: state.lane,
-                slot,
-                kind,
-                host_thread_id: state.host_thread_id,
-                reserved: 0,
-                ticket,
-                elapsed_ns,
-            };
-        }
-        state.runs += 1;
-    }
-
-    unsafe fn execute_candidate(state: &mut FollowupState<'_>, slot: u32, kind: u32, ticket: u64) {
-        if slot >= state.plan.candidate_count {
-            state.failed = true;
-            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
-            return;
-        }
-        let plan = state.plan;
-        // SAFETY: slot was validated against the caller-owned candidate array.
-        let candidate = unsafe { &*plan.requests.add(slot as usize) };
-        if candidate.size != CPU_SLICE_REQUEST_SIZE as u32
-            || candidate.version != CPU_SLICE_ABI_VERSION
-            || candidate.cpu == 0
-        {
-            state.failed = true;
-            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
-            return;
-        }
-        let mut request = *candidate;
-        request.lane = state.lane;
-        request.lane_count = plan.lane_count;
-        request.cache_lane = state.lane;
-        request.pinned_cpu = state.pinned_cpu;
-        request.stop = plan.stop;
-        request.flags &= !CPU_SLICE_FLAG_NATIVE_SERVICES;
-        if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
-            request.flags |= CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
-        } else {
-            request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
-        }
-        // SAFETY: slot indexes the caller-owned candidate result array.
-        let result_ptr = unsafe { plan.results.add(slot as usize) };
-        if request.kernel_task != 0 {
-            // SAFETY: candidate validation and the ABI safety contract require
-            // a nonzero kernel_task to point at a live Rust Task for the round.
-            let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
-            let claimed = if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
-                task.status.claim_waiting()
-            } else {
-                task.status.claim_ready()
-            };
-            if !claimed {
-                write_failure_result(&request, result_ptr);
-                record_candidate_run(state, slot, kind, ticket, 0);
-                state.failed = true;
-                state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
-                return;
-            }
-        }
-        let start = Instant::now();
-        // SAFETY: the entry contract forbids unwinding across the C ABI.
-        let accepted =
-            unsafe { (state.invocation.entry)(&request as *const SliceRequest, result_ptr) };
-        let elapsed_ns = elapsed_since(start);
-        let ok = accepted == 1 && {
-            // SAFETY: the entry wrote this result slot.
-            let result = unsafe { &*result_ptr };
-            result_valid(&request, result)
-        };
-        if !ok {
-            write_failure_result(&request, result_ptr);
-        }
-        record_candidate_run(state, slot, kind, ticket, elapsed_ns);
-        if !ok {
-            state.failed = true;
-            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
-            return;
-        }
-        // SAFETY: accepted entry wrote this result slot.
-        let result = unsafe { &*result_ptr };
-        if (result.stop_requested & URGENT_INGRESS) != 0 || result.exit == CPU_SLICE_EXIT_STOP {
-            state.stop_reason = FK_CPU_FOLLOWUP_STOP_URGENT;
-        } else if result.deferred_interrupts != 0 || result.deferred_faults != 0 {
-            state.stop_reason = FK_CPU_FOLLOWUP_STOP_DEFERRED;
-        }
+    fn result_pure_budget(request: &SliceRequest, result: &SliceResult) -> bool {
+        is_continuation_kind(request.kind)
+            && request.flags
+                & (CPU_SLICE_FLAG_STEPPING
+                    | CPU_SLICE_FLAG_MIXED_OWNER
+                    | CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME)
+                == 0
+            && result.exit == CPU_SLICE_EXIT_BUDGET
+            && result.flags == 0
+            && (result.stop_requested & (SERVICE_STOP | URGENT_INGRESS)) == 0
+            && result.interrupt_vector < 0
+            && result.fault_vector < 0
+            && result.deferred_interrupts == 0
+            && result.deferred_faults == 0
+            && result.deferred_mem_hooks == 0
+            && result.deferred_logs == 0
+            && (request.kind != 4 || result.i386_claim_request == u64::MAX)
+            && !kernel_round_has_activity(request)
     }
 
     fn primary_blocks_ready_followup(result: &SliceResult) -> bool {
@@ -1023,169 +1038,713 @@ mod native {
             || (result.stop_requested & SERVICE_STOP) != 0
     }
 
-    fn run_followups(
-        lane: u32,
-        invocation: &Invocation,
-        plan: &PlanState,
-        primary: &SliceRequest,
-        primary_result: &SliceResult,
-        host_thread_id: u32,
-    ) {
-        let mut state = FollowupState {
-            invocation,
-            plan: *plan,
-            lane,
-            host_thread_id,
-            pinned_cpu: primary.pinned_cpu,
-            runs: 0,
-            failed: false,
-            stop_reason: FK_CPU_FOLLOWUP_STOP_NONE,
-        };
-        let live_stop = invocation.live_stop;
-        let globally_urgent = invocation.urgent_stop.load(Ordering::Acquire)
-            || (stop_requested_bits(live_stop) & URGENT_INGRESS) != 0;
-        let primary_urgent = (primary_result.stop_requested & URGENT_INGRESS) != 0
-            || primary_result.exit == CPU_SLICE_EXIT_STOP
-            || globally_urgent;
-        if !primary_urgent && plan.candidate_count > 0 {
-            match plan.mode {
-                FK_CPU_FOLLOWUP_READY_LEASE => {
-                    let globally_service = invocation.service_stop.load(Ordering::Acquire)
-                        || (stop_requested_bits(live_stop) & SERVICE_STOP) != 0;
-                    if !globally_service && !primary_blocks_ready_followup(primary_result) {
-                        // SAFETY: READY_LEASE validates a live lease handle.
-                        let leases =
-                            unsafe { &*(plan.source as usize as *const crate::leases::Leases) };
-                        let context = &mut state as *mut FollowupState<'_> as usize;
-                        // SAFETY: synchronous lease claim executes the callback
-                        // on this same worker; the context is stack-local.
-                        let claimed = unsafe {
-                            crate::leases::fk_leases_dispatch(
-                                leases,
-                                plan.leases_generation,
-                                state.pinned_cpu,
-                                1,
-                                lease_execute,
-                                context,
-                            )
-                        };
-                        if state.stop_reason == FK_CPU_FOLLOWUP_STOP_NONE {
-                            if claimed == 0 {
-                                state.stop_reason = FK_CPU_FOLLOWUP_STOP_EMPTY;
-                            } else if state.runs >= plan.max_runs {
-                                state.stop_reason = FK_CPU_FOLLOWUP_STOP_LIMIT;
-                            }
-                        }
-                    }
-                }
-                FK_CPU_FOLLOWUP_LOCAL_FUTEX => {
-                    // SAFETY: LOCAL_FUTEX validates a live futex table handle.
-                    let table = unsafe { &*(plan.source as usize as *const crate::futex::Table) };
-                    while state.runs < plan.max_runs && state.pinned_cpu < 64 {
-                        if invocation.urgent_stop.load(Ordering::Acquire)
-                            || (stop_requested_bits(live_stop) & URGENT_INGRESS) != 0
-                        {
-                            state.stop_reason = FK_CPU_FOLLOWUP_STOP_URGENT;
-                            break;
-                        }
-                        let slot = crate::lanes::take(table, state.pinned_cpu);
-                        if slot < 0 {
-                            break;
-                        }
-                        if slot as u32 >= plan.candidate_count {
-                            state.failed = true;
-                            state.stop_reason = FK_CPU_FOLLOWUP_STOP_FAILURE;
-                            break;
-                        }
-                        // SAFETY: LOCAL_FUTEX validates tickets[slot] storage.
-                        let ticket = unsafe { *plan.tickets.add(slot as usize) };
-                        // SAFETY: slot is within candidate_count as checked above.
-                        unsafe {
-                            execute_candidate(
-                                &mut state,
-                                slot as u32,
-                                FK_CPU_FOLLOWUP_LOCAL_FUTEX,
-                                ticket,
-                            );
-                        }
-                        if state.stop_reason != FK_CPU_FOLLOWUP_STOP_NONE {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if state.stop_reason == FK_CPU_FOLLOWUP_STOP_NONE && plan.candidate_count > 0 {
-            if state.runs == 0 {
-                state.stop_reason = FK_CPU_FOLLOWUP_STOP_EMPTY;
-            } else if state.runs >= plan.max_runs {
-                state.stop_reason = FK_CPU_FOLLOWUP_STOP_LIMIT;
-            }
-        }
-        // SAFETY: lane indexes caller-owned run_counts.
-        unsafe {
-            *plan.run_counts.add(lane as usize) = state.runs;
-        }
-        if state.failed {
-            invocation
-                .failed_mask
-                .fetch_or(1u64 << lane, Ordering::Release);
+    fn saturating_add_u64(a: u64, b: u64) -> u64 {
+        a.saturating_add(b)
+    }
+
+    fn saturating_add_u32(a: u32, b: u32) -> u32 {
+        a.saturating_add(b)
+    }
+
+    fn clamp_u32(value: u64) -> u32 {
+        if value > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            value as u32
         }
     }
 
-    unsafe fn execute_lane(lane: u32, invocation: *const Invocation) {
-        // SAFETY: the pool keeps the invocation alive until every peer ends.
+    fn round_urgent(pool: &CpuPool) -> bool {
+        // SAFETY: owner reads its own round state while workers do not write it.
+        let round = unsafe { &*pool.round.get() };
+        round.urgent_stop.load(Ordering::Acquire)
+            || (stop_requested_bits(round.live_stop) & URGENT_INGRESS) != 0
+    }
+
+    fn round_service(pool: &CpuPool) -> bool {
+        // SAFETY: owner reads its own round state while workers do not write it.
+        let round = unsafe { &*pool.round.get() };
+        round.service_stop.load(Ordering::Acquire)
+            || (stop_requested_bits(round.live_stop) & SERVICE_STOP) != 0
+    }
+
+    fn stop_for_urgent(pool: &CpuPool) {
+        // SAFETY: owner mutates only its own round state.
+        let round = unsafe { &*pool.round.get() };
+        round.urgent_stop.store(true, Ordering::Release);
+        post_stop_bits(round.live_stop, URGENT_INGRESS);
+    }
+
+    fn stop_for_service(pool: &CpuPool) {
+        // SAFETY: owner mutates only its own round state.
+        let round = unsafe { &*pool.round.get() };
+        round.service_stop.store(true, Ordering::Release);
+        post_stop_bits(round.live_stop, SERVICE_STOP);
+    }
+
+    fn mark_round_failed(pool: &CpuPool) {
+        // SAFETY: owner and workers share round state; `failed` is atomic.
         unsafe {
-            let invocation = &*invocation;
-            if lane >= invocation.count {
-                return;
+            (*pool.round.get()).failed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Return a raw pointer to one owner-maintained lane record. The owner is
+    /// the only writer/reader of these fields; using element pointers avoids
+    /// creating a `&mut` to the whole lane array while tracked jobs are active.
+    unsafe fn lane_owner(pool: &CpuPool, lane: u32) -> *mut LaneOwnerState {
+        unsafe { std::ptr::addr_of_mut!((*pool.owner.get())[lane as usize]) }
+    }
+
+    /// Submit one fresh tracked job and return its ticket. Owner state is left
+    /// untouched so callers can update their existing single-lane borrow.
+    unsafe fn submit_lane_job(pool: &CpuPool, lane: u32, run: LaneRun) -> Option<TrackedTicket> {
+        // SAFETY: owner reads its own round state to copy immutable plan mode.
+        let plan_mode = unsafe { (*pool.round.get()).plan.map(|plan| plan.mode).unwrap_or(0) };
+        let job = LaneJob {
+            run,
+            round: pool.round.get() as *const RoundState,
+            plan_mode,
+            elapsed_ns: 0,
+            accepted: false,
+        };
+        let job_ptr = unsafe { std::ptr::addr_of_mut!((*pool.lanes_job.get())[lane as usize]) };
+        unsafe {
+            *job_ptr = job;
+        }
+        pool.pool
+            .pool()
+            .submit_tracked(lane as usize, job_ptr as usize)
+            .ok()
+    }
+
+    fn drain_started_jobs(pool: &CpuPool, count: u32) {
+        let mut active = 0u64;
+        // SAFETY: owner reads lane state after stop request.
+        unsafe {
+            for lane in 0..count as usize {
+                let state = lane_owner(pool, lane as u32);
+                if (*state).ticket.is_some() {
+                    active |= 1u64 << lane;
+                }
             }
-            let index = lane as usize;
-            let request_ptr = invocation.requests.add(index);
-            let result_ptr = invocation.results.add(index);
-            let timing_ptr = invocation.timings.add(index);
-            let request = &*request_ptr;
-            let start = Instant::now();
-            // No catch_unwind around the extern "C" call: the entry contract
-            // forbids panics crossing the ABI; the worker's outer panic guard
-            // remains in threads.rs.
-            let accepted = (invocation.entry)(request_ptr, result_ptr);
-            let elapsed_ns = elapsed_since(start);
-            (*timing_ptr).elapsed_ns = elapsed_ns;
-            let result = &*result_ptr;
-            let ok = accepted == 1 && result_valid(request, result);
-            if !ok {
-                write_failure_result(request, result_ptr);
-                invocation
-                    .failed_mask
-                    .fetch_or(1u64 << index, Ordering::Release);
-                if let Some(plan) = invocation.plan {
-                    *plan.run_counts.add(index) = 0;
+            while active != 0 {
+                if let Some(completion) = pool.pool.pool().take_any() {
+                    let lane = completion.lane();
+                    if lane < count && active & (1u64 << lane) != 0 {
+                        active &= !(1u64 << lane);
+                        let state = lane_owner(pool, lane);
+                        (*state).ticket = None;
+                        (*state).job = None;
+                    }
+                    continue;
                 }
-                return;
+                match pool.pool.pool().wait_any() {
+                    Some(completion) => {
+                        let lane = completion.lane();
+                        if lane < count && active & (1u64 << lane) != 0 {
+                            active &= !(1u64 << lane);
+                            let state = lane_owner(pool, lane);
+                            (*state).ticket = None;
+                            (*state).job = None;
+                        }
+                    }
+                    None => break,
+                }
             }
-            if let Some(plan) = invocation.plan {
-                let primary_urgent = (result.stop_requested & URGENT_INGRESS) != 0
-                    || result.exit == CPU_SLICE_EXIT_STOP;
-                if primary_urgent {
-                    invocation.urgent_stop.store(true, Ordering::Release);
-                    post_stop_bits(invocation.live_stop, URGENT_INGRESS);
+        }
+    }
+
+    fn clear_round(pool: &CpuPool) {
+        // SAFETY: owner clears round state only after all tracked jobs ended.
+        unsafe {
+            let round = &mut *pool.round.get();
+            round.requests = std::ptr::null();
+            round.results = std::ptr::null_mut();
+            round.timings = std::ptr::null_mut();
+            round.count = 0;
+            round.active_mask = 0;
+            round.plan = None;
+            round.live_stop = 0;
+            round.service_stop.store(false, Ordering::Release);
+            round.urgent_stop.store(false, Ordering::Release);
+            round.continuation_limit = 0;
+            round.failed.store(false, Ordering::Release);
+            for lane in 0..MAX_LANES {
+                let state = lane_owner(pool, lane);
+                (*state).clear();
+            }
+        }
+    }
+
+    fn continuation_allowed(
+        pool: &CpuPool,
+        lane: u32,
+        run: &LaneRun,
+        result: &SliceResult,
+    ) -> bool {
+        // SAFETY: owner reads round state between job completions.
+        let round = unsafe { &*pool.round.get() };
+        if round.continuation_limit == 0
+            || round.failed.load(Ordering::Acquire)
+            || round.urgent_stop.load(Ordering::Acquire)
+            || round.service_stop.load(Ordering::Acquire)
+            || (stop_requested_bits(round.live_stop) & (URGENT_INGRESS | SERVICE_STOP)) != 0
+        {
+            return false;
+        }
+        let mut request = run.request;
+        request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        if !result_pure_budget(&request, result) {
+            return false;
+        }
+        if run.continuation_slices >= MAX_CONTINUATION_SLICES {
+            return false;
+        }
+        if run.continuation_work >= round.continuation_limit {
+            return false;
+        }
+        if let Some(deadline) = run.deadline {
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+        let _ = lane;
+        true
+    }
+
+    fn prepare_continuation(run: &mut LaneRun) {
+        run.request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        if run.continuation_slices == 0 && run.deadline.is_none() {
+            run.deadline = Some(Instant::now() + CONTINUATION_HORIZON);
+        }
+        run.continuation_slices = run.continuation_slices.saturating_add(1);
+    }
+
+    unsafe fn finalize_primary(
+        pool: &CpuPool,
+        lane: u32,
+        state: &mut LaneOwnerState,
+        run: &LaneRun,
+        accepted: bool,
+    ) {
+        let _ = pool;
+        let _ = lane;
+        // SAFETY: result/timing pointers belong to this lane's lent buffers.
+        unsafe {
+            if let Some(result) = run.result.as_mut() {
+                if accepted {
+                    result.consumed_work = clamp_u32(state.lane_consumed_work);
                 }
-                if plan.mode == FK_CPU_FOLLOWUP_READY_LEASE && primary_blocks_ready_followup(result)
-                {
-                    invocation.service_stop.store(true, Ordering::Release);
-                    post_stop_bits(invocation.live_stop, SERVICE_STOP);
+            }
+            if let Some(timing) = run.timing.as_mut() {
+                timing.elapsed_ns = state.lane_elapsed_ns;
+            }
+        }
+    }
+
+    unsafe fn retire_candidate(
+        pool: &CpuPool,
+        lane: u32,
+        state: &mut LaneOwnerState,
+        run: &LaneRun,
+        accepted: bool,
+    ) -> bool {
+        // SAFETY: owner reads round plan and writes caller-owned run storage.
+        let round = unsafe { &*pool.round.get() };
+        let Some(plan) = round.plan else {
+            mark_round_failed(pool);
+            return false;
+        };
+        if state.runs_done >= plan.max_runs {
+            mark_round_failed(pool);
+            return false;
+        }
+        let run_index = lane as usize * plan.max_runs as usize + state.runs_done as usize;
+        // SAFETY: plan validation covered `count * max_runs` run records.
+        unsafe {
+            if accepted {
+                if let Some(result) = run.result.as_mut() {
+                    result.consumed_work = clamp_u32(run.consumed_work as u64);
                 }
-                run_followups(
-                    lane,
-                    invocation,
-                    &plan,
+            }
+            *plan.runs.add(run_index) = FkCpuBorrowedRunV1 {
+                size: BORROWED_RUN_SIZE as u32,
+                lane,
+                slot: run.ready_slot,
+                kind: run.kind as u32,
+                host_thread_id: (*round.timings.add(lane as usize)).host_thread_id,
+                reserved: 0,
+                ticket: run.ticket,
+                elapsed_ns: run.elapsed_ns,
+            };
+            *plan.run_counts.add(lane as usize) = state.runs_done + 1;
+        }
+        state.runs_done += 1;
+        if run.kind as u32 == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+            state.local_runs_done += 1;
+        }
+        true
+    }
+
+    fn claim_ready_candidate(pool: &CpuPool, pinned_cpu: u32) -> Result<Option<u32>, ()> {
+        // SAFETY: owner reads round plan; validation guarantees live handles.
+        let round = unsafe { &*pool.round.get() };
+        let Some(plan) = round.plan else {
+            return Ok(None);
+        };
+        if pinned_cpu >= 64 {
+            return Ok(None);
+        }
+        let ctx = ReadyDispatchContext { slot: -1 };
+        let context = &ctx as *const ReadyDispatchContext as usize;
+        // SAFETY: dispatch callback only records the claimed slot.
+        let claimed = unsafe {
+            let leases = &*(plan.source as usize as *const crate::leases::Leases);
+            crate::leases::fk_leases_dispatch(
+                leases,
+                plan.leases_generation,
+                pinned_cpu,
+                1,
+                ready_claim_callback,
+                context,
+            )
+        };
+        let ctx = unsafe { &*(context as *const ReadyDispatchContext) };
+        if claimed == 0 {
+            return Ok(None);
+        }
+        if ctx.slot < 0 || ctx.slot as u32 >= plan.candidate_count {
+            return Err(());
+        }
+        Ok(Some(ctx.slot as u32))
+    }
+
+    unsafe extern "C" fn ready_claim_callback(context: usize, slot: i32) -> i32 {
+        unsafe {
+            let ctx = &mut *(context as *mut ReadyDispatchContext);
+            ctx.slot = slot;
+        }
+        0
+    }
+
+    fn take_local_candidate(pool: &CpuPool, pinned_cpu: u32) -> Result<Option<(u32, u64)>, ()> {
+        // SAFETY: owner reads round plan; validation guarantees live handles.
+        let round = unsafe { &*pool.round.get() };
+        let Some(plan) = round.plan else {
+            return Ok(None);
+        };
+        if pinned_cpu >= 64 {
+            return Ok(None);
+        }
+        // SAFETY: LOCAL_FUTEX validated the live table handle.
+        let table = unsafe { &*(plan.source as usize as *const crate::futex::Table) };
+        let slot = crate::lanes::take(table, pinned_cpu);
+        if slot < 0 {
+            return Ok(None);
+        }
+        if slot as u32 >= plan.candidate_count {
+            return Err(());
+        }
+        // SAFETY: plan validation validated tickets[slot] storage.
+        let ticket = unsafe { *plan.tickets.add(slot as usize) };
+        Ok(Some((slot as u32, ticket)))
+    }
+
+    unsafe fn start_candidate_job(
+        pool: &CpuPool,
+        lane: u32,
+        state: &mut LaneOwnerState,
+        slot: u32,
+        kind: u32,
+        ticket: u64,
+    ) -> bool {
+        // SAFETY: owner reads round plan and writes candidate result slot.
+        let round = unsafe { &*pool.round.get() };
+        let Some(plan) = round.plan else {
+            mark_round_failed(pool);
+            return false;
+        };
+        // SAFETY: validated slot indexes candidate arrays.
+        let candidate = unsafe { &*plan.requests.add(slot as usize) };
+        if candidate.size != CPU_SLICE_REQUEST_SIZE as u32
+            || candidate.version != CPU_SLICE_ABI_VERSION
+            || candidate.cpu == 0
+        {
+            mark_round_failed(pool);
+            return false;
+        }
+        let mut request = *candidate;
+        request.lane = lane;
+        request.lane_count = plan.lane_count;
+        request.cache_lane = lane;
+        request.pinned_cpu = state.pinned_cpu;
+        request.stop = plan.stop;
+        request.flags &= !CPU_SLICE_FLAG_NATIVE_SERVICES;
+        if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+            request.flags |= CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        } else {
+            request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        }
+        // SAFETY: validated slot indexes caller-owned result array.
+        let result_ptr = unsafe { plan.results.add(slot as usize) };
+        if request.kernel_task != 0 {
+            // SAFETY: validation and ABI contract require a live Task.
+            let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
+            let claimed = if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+                task.status.claim_waiting()
+            } else {
+                task.status.claim_ready()
+            };
+            if !claimed {
+                write_failure_result(&request, result_ptr);
+                let run = LaneRun {
+                    entry: Some(pool.entry),
                     request,
-                    result,
-                    (*timing_ptr).host_thread_id,
-                );
+                    result: result_ptr,
+                    timing: std::ptr::null_mut(),
+                    kind: kind as u8,
+                    ready_slot: slot,
+                    ticket,
+                    elapsed_ns: 0,
+                    consumed_work: 0,
+                    continuation_slices: 0,
+                    continuation_work: 0,
+                    deadline: None,
+                };
+                let _ = unsafe { retire_candidate(pool, lane, state, &run, false) };
+                mark_round_failed(pool);
+                return false;
             }
+        }
+        let run = LaneRun {
+            entry: Some(pool.entry),
+            request,
+            result: result_ptr,
+            timing: std::ptr::null_mut(),
+            kind: kind as u8,
+            ready_slot: slot,
+            ticket,
+            elapsed_ns: 0,
+            consumed_work: 0,
+            continuation_slices: 0,
+            continuation_work: 0,
+            deadline: None,
+        };
+        match unsafe { submit_lane_job(pool, lane, run) } {
+            Some(ticket) => {
+                state.ticket = Some(ticket);
+                state.job = Some(run);
+                true
+            }
+            None => {
+                mark_round_failed(pool);
+                false
+            }
+        }
+    }
+
+    fn run_inline_if_inline(pool: &CpuPool, lane: u32) -> bool {
+        if !pool.inline_lane_zero || lane != 0 {
+            return true;
+        }
+        matches!(pool.pool.run_inline(), Ok(InlineOutcome::Completed))
+    }
+
+    unsafe fn process_completion(
+        pool: &CpuPool,
+        completion: crate::resident::pool::TrackedCompletion,
+    ) {
+        let lane = completion.lane();
+        if lane >= pool.lanes || lane >= MAX_LANES {
+            mark_round_failed(pool);
+            return;
+        }
+        let state_ptr = unsafe { lane_owner(pool, lane) };
+        let state = unsafe { &mut *state_ptr };
+        let expected = state.ticket.take();
+        state.job = None;
+        let job_ptr = unsafe { std::ptr::addr_of!((*pool.lanes_job.get())[lane as usize]) };
+        if completion.phase() != CompletionPhase::Completed
+            || expected != Some(completion.ticket())
+            || completion.payload() as *const LaneJob != job_ptr
+        {
+            mark_round_failed(pool);
+            return;
+        }
+        // SAFETY: only owner writes this lane descriptor, after completion.
+        let job = unsafe { (*pool.lanes_job.get())[lane as usize] };
+        let mut run = job.run;
+        let elapsed_ns = job.elapsed_ns;
+        let accepted_slice = job.accepted;
+        // SAFETY: round state and pointers stay live until end.
+        let round = unsafe { &*pool.round.get() };
+        let plan = round.plan;
+        if run.kind == 0 {
+            state.lane_elapsed_ns = saturating_add_u64(state.lane_elapsed_ns, elapsed_ns);
+        } else {
+            run.elapsed_ns = saturating_add_u64(run.elapsed_ns, elapsed_ns);
+        }
+        // SAFETY: result pointer belongs to the completed job's lent slot.
+        let result = unsafe { &mut *run.result };
+        if !accepted_slice {
+            mark_round_failed(pool);
+            if run.kind == 0 {
+                unsafe {
+                    finalize_primary(pool, lane, state, &run, false);
+                }
+            } else {
+                let _ = unsafe { retire_candidate(pool, lane, state, &run, false) };
+            }
+            return;
+        }
+        if run.kind == 0 {
+            state.lane_consumed_work =
+                saturating_add_u64(state.lane_consumed_work, result.consumed_work as u64);
+        } else {
+            run.consumed_work = saturating_add_u32(run.consumed_work, result.consumed_work);
+        }
+        if run.continuation_slices > 0 {
+            run.continuation_work = run
+                .continuation_work
+                .saturating_add(result.consumed_work as u64);
+        }
+        let urgent =
+            (result.stop_requested & URGENT_INGRESS) != 0 || result.exit == CPU_SLICE_EXIT_STOP;
+        if urgent {
+            stop_for_urgent(pool);
+        }
+        let mut blocks_ready = false;
+        if let Some(plan) = plan {
+            if plan.mode == FK_CPU_FOLLOWUP_READY_LEASE && primary_blocks_ready_followup(result) {
+                blocks_ready = true;
+                stop_for_service(pool);
+            }
+            if plan.mode == FK_CPU_FOLLOWUP_LOCAL_FUTEX
+                && run.kind != 0
+                && (result.deferred_interrupts != 0 || result.deferred_faults != 0)
+            {
+                state.local_stop = true;
+            }
+        }
+        if run.kind == 0 {
+            // Primary completion: prefer owner-granted ready/local follow-up,
+            // then continue ordinary pure BUDGET compute in a fresh tracked
+            // job when no other work is available on this lane.
+            let primary_urgent = urgent || round_urgent(pool);
+            let mut candidate_started = false;
+            if let Some(plan) = plan {
+                if !primary_urgent
+                    && plan.candidate_count > 0
+                    && !round.failed.load(Ordering::Acquire)
+                {
+                    match plan.mode {
+                        FK_CPU_FOLLOWUP_READY_LEASE => {
+                            if !round_service(pool) && !primary_blocks_ready_followup(result) {
+                                match claim_ready_candidate(pool, state.pinned_cpu) {
+                                    Ok(Some(slot)) => {
+                                        unsafe {
+                                            finalize_primary(pool, lane, state, &run, true);
+                                        }
+                                        if !unsafe {
+                                            start_candidate_job(
+                                                pool,
+                                                lane,
+                                                state,
+                                                slot,
+                                                FK_CPU_FOLLOWUP_READY_LEASE,
+                                                0,
+                                            )
+                                        } {
+                                            mark_round_failed(pool);
+                                        }
+                                        candidate_started = true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        mark_round_failed(pool);
+                                        candidate_started = true;
+                                    }
+                                }
+                            }
+                        }
+                        FK_CPU_FOLLOWUP_LOCAL_FUTEX if state.local_runs_done < plan.max_runs => {
+                            match take_local_candidate(pool, state.pinned_cpu) {
+                                Ok(Some((slot, ticket))) => {
+                                    unsafe {
+                                        finalize_primary(pool, lane, state, &run, true);
+                                    }
+                                    if !unsafe {
+                                        start_candidate_job(
+                                            pool,
+                                            lane,
+                                            state,
+                                            slot,
+                                            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+                                            ticket,
+                                        )
+                                    } {
+                                        mark_round_failed(pool);
+                                    }
+                                    candidate_started = true;
+                                }
+                                Ok(None) => {}
+                                Err(()) => {
+                                    mark_round_failed(pool);
+                                    candidate_started = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if candidate_started {
+                let _ = run_inline_if_inline(pool, lane);
+                return;
+            }
+            if continuation_allowed(pool, lane, &run, result) {
+                prepare_continuation(&mut run);
+                match unsafe { submit_lane_job(pool, lane, run) } {
+                    Some(ticket) => {
+                        state.ticket = Some(ticket);
+                        state.job = Some(run);
+                        let _ = run_inline_if_inline(pool, lane);
+                        return;
+                    }
+                    None => mark_round_failed(pool),
+                }
+            }
+            unsafe {
+                finalize_primary(pool, lane, state, &run, true);
+            }
+            return;
+        }
+
+        // Candidate completion.
+        let Some(plan) = plan else {
+            mark_round_failed(pool);
+            return;
+        };
+        let candidate_kind = run.kind as u32;
+        let chain_budget = result.exit == CPU_SLICE_EXIT_BUDGET
+            && result.deferred_interrupts == 0
+            && result.deferred_faults == 0
+            && !urgent
+            && !round_urgent(pool)
+            && !round.failed.load(Ordering::Acquire);
+        if candidate_kind == FK_CPU_FOLLOWUP_READY_LEASE {
+            if !chain_budget || blocks_ready {
+                let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+                return;
+            }
+            if state.runs_done + 2 <= plan.max_runs {
+                match claim_ready_candidate(pool, state.pinned_cpu) {
+                    Ok(Some(slot)) => {
+                        if !unsafe { retire_candidate(pool, lane, state, &run, true) } {
+                            mark_round_failed(pool);
+                            return;
+                        }
+                        if !unsafe {
+                            start_candidate_job(
+                                pool,
+                                lane,
+                                state,
+                                slot,
+                                FK_CPU_FOLLOWUP_READY_LEASE,
+                                0,
+                            )
+                        } {
+                            mark_round_failed(pool);
+                        }
+                        let _ = run_inline_if_inline(pool, lane);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        mark_round_failed(pool);
+                        let _ = unsafe { retire_candidate(pool, lane, state, &run, false) };
+                        return;
+                    }
+                }
+            }
+            if continuation_allowed(pool, lane, &run, result) {
+                prepare_continuation(&mut run);
+                match unsafe { submit_lane_job(pool, lane, run) } {
+                    Some(ticket) => {
+                        state.ticket = Some(ticket);
+                        state.job = Some(run);
+                        let _ = run_inline_if_inline(pool, lane);
+                        return;
+                    }
+                    None => mark_round_failed(pool),
+                }
+            }
+            let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+            return;
+        }
+
+        if candidate_kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+            // Local futex resume runs a pinned wake batch on the lane: a
+            // resumed waiter may immediately re-park in another futex syscall
+            // (YIELD/WAIT), which C++ marks with the shared service-stop bit.
+            // That normal re-park is not an owner/MM rendezvous, but explicit
+            // FAULT/SERVICE exits with zero deferred counts still stop the
+            // chain.
+            let repark_exit = matches!(
+                result.exit,
+                CPU_SLICE_EXIT_BUDGET | CPU_SLICE_EXIT_YIELD | CPU_SLICE_EXIT_WAIT
+            );
+            let local_chain = repark_exit
+                && !urgent
+                && !round_urgent(pool)
+                && !state.local_stop
+                && result.deferred_interrupts == 0
+                && result.deferred_faults == 0
+                && !round.failed.load(Ordering::Acquire);
+            if local_chain && state.local_runs_done + 2 <= plan.max_runs {
+                match take_local_candidate(pool, state.pinned_cpu) {
+                    Ok(Some((slot, ticket))) => {
+                        if !unsafe { retire_candidate(pool, lane, state, &run, true) } {
+                            mark_round_failed(pool);
+                            return;
+                        }
+                        if !unsafe {
+                            start_candidate_job(
+                                pool,
+                                lane,
+                                state,
+                                slot,
+                                FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+                                ticket,
+                            )
+                        } {
+                            mark_round_failed(pool);
+                        }
+                        let _ = run_inline_if_inline(pool, lane);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        mark_round_failed(pool);
+                        let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+                        return;
+                    }
+                }
+            }
+            if local_chain && continuation_allowed(pool, lane, &run, result) {
+                prepare_continuation(&mut run);
+                match unsafe { submit_lane_job(pool, lane, run) } {
+                    Some(ticket) => {
+                        state.ticket = Some(ticket);
+                        state.job = Some(run);
+                        let _ = run_inline_if_inline(pool, lane);
+                        return;
+                    }
+                    None => mark_round_failed(pool),
+                }
+            }
+            let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
         }
     }
 
@@ -1194,45 +1753,46 @@ mod native {
             return crate::resident::StepOutcome::Failed;
         }
         // SAFETY: only this module submits steps with a pointer to the live
-        // pool-owned Invocation for the active generation.
+        // pool-owned per-lane LaneJob for the active generation.
         unsafe {
-            execute_lane(lane, step.payload as *const Invocation);
-        }
-        crate::resident::StepOutcome::Complete
-    }
-
-    fn wait_submitted_lanes(pool: &CpuPool, submitted: u64) -> bool {
-        let mut ok = true;
-        for lane in 0..pool.lanes as usize {
-            if submitted & (1u64 << lane) == 0 {
-                continue;
+            let job = &mut *(step.payload as *mut LaneJob);
+            let start = Instant::now();
+            let Some(entry) = job.run.entry else {
+                job.accepted = false;
+                return crate::resident::StepOutcome::Complete;
+            };
+            let accepted = entry(&job.run.request as *const SliceRequest, job.run.result);
+            job.elapsed_ns = elapsed_since(start);
+            let ok = accepted == 1 && result_valid(&job.run.request, &*job.run.result);
+            if !ok {
+                write_failure_result(&job.run.request, job.run.result);
             }
-            match pool.pool.wait_job(lane) {
-                Ok(WorkerPhase::Done) => {}
-                _ => {
-                    ok = false;
-                    pool.pool.request_stop();
+            job.accepted = ok;
+            if ok && !job.round.is_null() {
+                let round = &*job.round;
+                let result = &*job.run.result;
+                if (result.stop_requested & URGENT_INGRESS) != 0
+                    || result.exit == CPU_SLICE_EXIT_STOP
+                {
+                    round.urgent_stop.store(true, Ordering::Release);
+                    post_stop_bits(round.live_stop, URGENT_INGRESS);
+                    post_stop_bits(job.run.request.stop, URGENT_INGRESS);
+                }
+                if job.plan_mode == FK_CPU_FOLLOWUP_READY_LEASE
+                    && (result.exit == CPU_SLICE_EXIT_SERVICE
+                        || result.exit == CPU_SLICE_EXIT_FAULT
+                        || result.exit == CPU_SLICE_EXIT_WAIT
+                        || result.deferred_interrupts != 0
+                        || result.deferred_faults != 0
+                        || (result.stop_requested & SERVICE_STOP) != 0)
+                {
+                    round.service_stop.store(true, Ordering::Release);
+                    post_stop_bits(round.live_stop, SERVICE_STOP);
                 }
             }
+            let _ = lane;
         }
-        ok
-    }
-
-    fn clear_invocation(pool: &CpuPool) {
-        // SAFETY: owner clears the invocation only after all peers have ended.
-        unsafe {
-            let invocation = &mut *pool.invocation.get();
-            invocation.requests = std::ptr::null();
-            invocation.results = std::ptr::null_mut();
-            invocation.timings = std::ptr::null_mut();
-            invocation.count = 0;
-            invocation.active_mask = 0;
-            invocation.plan = None;
-            invocation.live_stop = 0;
-            invocation.service_stop.store(false, Ordering::Release);
-            invocation.urgent_stop.store(false, Ordering::Release);
-            invocation.failed_mask.store(0, Ordering::Release);
-        }
+        crate::resident::StepOutcome::Complete
     }
 
     /// Create a Native CPU pool with `total_lanes` logical lanes.
@@ -1277,8 +1837,7 @@ mod native {
                 *token = next_lane_token();
             }
         }
-        let invocation = Invocation {
-            entry,
+        let round = RoundState {
             requests: std::ptr::null(),
             results: std::ptr::null_mut(),
             timings: std::ptr::null_mut(),
@@ -1288,8 +1847,12 @@ mod native {
             live_stop: 0,
             service_stop: AtomicBool::new(false),
             urgent_stop: AtomicBool::new(false),
-            failed_mask: AtomicU64::new(0),
+            continuation_limit: 0,
+            failed: AtomicBool::new(false),
         };
+        let owners: [LaneOwnerState; MAX_LANES as usize] =
+            std::array::from_fn(|_| LaneOwnerState::empty());
+        let jobs = [LaneJob::empty(); MAX_LANES as usize];
         Box::into_raw(Box::new(CpuPool {
             pool,
             lanes: total_lanes,
@@ -1300,36 +1863,21 @@ mod native {
             active_generation: AtomicU64::new(0),
             inline_started: AtomicBool::new(false),
             submitted_lanes: AtomicU64::new(0),
-            invocation: UnsafeCell::new(invocation),
+            round: UnsafeCell::new(round),
+            owner: UnsafeCell::new(owners),
+            lanes_job: UnsafeCell::new(jobs),
             validation: UnsafeCell::new(ValidationScratch::default()),
         }))
     }
 
-    /// Begin one split round. Validates the fixed indexed primary buffers and
-    /// optional follow-up plan, initializes per-lane timing records, starts
-    /// every active hosted lane and returns a nonzero monotonic generation.
-    /// For a single-lane inline pool, lane zero waits for `fk_cpu_pool_inline_v1`.
-    /// Returns 0 on failure with no outstanding borrowed state.
-    ///
-    /// # Safety
-    /// `pool` must be a live pool from `fk_cpu_pool_new_v1` with no active
-    /// round. `requests`, `results` and `timings` must point to `count` valid
-    /// non-overlapping slots kept fixed until `fk_cpu_pool_end_v1`. Active
-    /// requests obey the same lane/count/alias rules as the CPU ABI, and the
-    /// optional plan plus all its candidate/run pointers must remain valid
-    /// until end. `timings[0].host_thread_id` may carry the managed owner id.
-    /// For a nonzero candidate `kernel_task`, the referenced Rust `Task` must
-    /// remain live until end and its status must not be concurrently mutated
-    /// by a conflicting owner; Rust performs the Ready/Waiting-to-Running CAS
-    /// only after a route is acquired and before entry.
-    #[no_mangle]
-    pub unsafe extern "C" fn fk_cpu_pool_begin_v1(
+    unsafe fn begin_round(
         pool: *mut CpuPool,
         requests: *const SliceRequest,
         results: *mut SliceResult,
         timings: *mut FkCpuLaneTimingV1,
         count: u32,
         plan: *const FkCpuPoolFollowupV1,
+        continuation_limit: u64,
     ) -> u64 {
         if pool.is_null() || requests.is_null() || results.is_null() || timings.is_null() {
             return 0;
@@ -1402,6 +1950,7 @@ mod native {
                 }
             }
         }
+        clear_round(pool);
         let generation = loop {
             let next = pool
                 .next_generation
@@ -1411,14 +1960,11 @@ mod native {
                 break next;
             }
         };
-        let invocation_ptr = pool.invocation.get();
-        // SAFETY: no peer is running yet; this writes the stable pool-owned
-        // invocation context for the round.
+        // SAFETY: no peer is running yet; owner writes the stable round state.
         unsafe {
             std::ptr::write(
-                invocation_ptr,
-                Invocation {
-                    entry: pool.entry,
+                pool.round.get(),
+                RoundState {
                     requests,
                     results,
                     timings,
@@ -1428,22 +1974,37 @@ mod native {
                     live_stop: plan_state.map(|state| state.stop).unwrap_or(0),
                     service_stop: AtomicBool::new(false),
                     urgent_stop: AtomicBool::new(false),
-                    failed_mask: AtomicU64::new(0),
+                    continuation_limit,
+                    failed: AtomicBool::new(false),
                 },
             );
+            for lane in 0..MAX_LANES {
+                let owner = lane_owner(pool, lane);
+                (*owner).clear();
+            }
+            for lane in 0..count as usize {
+                if active_mask & (1u64 << lane) != 0 {
+                    let request = &*requests.add(lane);
+                    let owner = lane_owner(pool, lane as u32);
+                    (*owner).pinned_cpu = request.pinned_cpu;
+                }
+            }
+            for lane in 0..MAX_LANES {
+                let job = std::ptr::addr_of_mut!((*pool.lanes_job.get())[lane as usize]);
+                *job = LaneJob::empty();
+            }
         }
         if pool
             .active_generation
             .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            clear_invocation(pool);
+            clear_round(pool);
             return 0;
         }
         pool.inline_started.store(false, Ordering::Release);
         pool.submitted_lanes.store(0, Ordering::Release);
 
-        let context = invocation_ptr as usize;
         let mut submitted = 0u64;
         let mut failed = false;
         let first_lane = usize::from(pool.inline_lane_zero);
@@ -1451,32 +2012,83 @@ mod native {
             if active_mask & (1u64 << lane) == 0 {
                 continue;
             }
-            if pool.pool.submit(lane, context) {
-                submitted |= 1u64 << lane;
-            } else {
-                failed = true;
+            // SAFETY: validated active primary request/result/timing slots.
+            let request = unsafe { *requests.add(lane) };
+            let run = LaneRun {
+                entry: Some(pool.entry),
+                request,
+                result: unsafe { results.add(lane) },
+                timing: unsafe { timings.add(lane) },
+                kind: 0,
+                ready_slot: u32::MAX,
+                ticket: 0,
+                elapsed_ns: 0,
+                consumed_work: 0,
+                continuation_slices: 0,
+                continuation_work: 0,
+                deadline: None,
+            };
+            match unsafe { submit_lane_job(pool, lane as u32, run) } {
+                Some(ticket) => {
+                    submitted |= 1u64 << lane;
+                    let state = unsafe { lane_owner(pool, lane as u32) };
+                    unsafe {
+                        (*state).ticket = Some(ticket);
+                        (*state).job = Some(run);
+                    }
+                }
+                None => failed = true,
             }
         }
         pool.submitted_lanes.store(submitted, Ordering::Release);
         if failed {
             pool.pool.request_stop();
-            let _ = wait_submitted_lanes(pool, submitted);
-            clear_invocation(pool);
+            drain_started_jobs(pool, count);
+            clear_round(pool);
             pool.active_generation.store(0, Ordering::Release);
             return 0;
         }
         generation
     }
 
-    /// Execute active lane zero inline on the owner exactly once for a
-    /// single-lane pool. Returns 1 when lane zero is empty or its entry/result
-    /// succeeded; returns 0 on an SMP pool, stale generation, duplicate inline
-    /// call, submission failure or lane failure. The round stays active until
-    /// `fk_cpu_pool_end_v1`.
-    ///
-    /// # Safety
-    /// `pool` must be a live pool with an active round matching `generation`;
-    /// no concurrent owner calls may run.
+    /// Begin one independent-retirement split round with an optional owner
+    /// continuation grant in consumed-work units (0 disables fresh BUDGET
+    /// continuation). See `fk_cpu_pool_begin_v1` for validation and safety.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_begin_v2(
+        pool: *mut CpuPool,
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        timings: *mut FkCpuLaneTimingV1,
+        count: u32,
+        plan: *const FkCpuPoolFollowupV1,
+        continuation_limit: u64,
+    ) -> u64 {
+        unsafe {
+            begin_round(
+                pool,
+                requests,
+                results,
+                timings,
+                count,
+                plan,
+                continuation_limit,
+            )
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_begin_v1(
+        pool: *mut CpuPool,
+        requests: *const SliceRequest,
+        results: *mut SliceResult,
+        timings: *mut FkCpuLaneTimingV1,
+        count: u32,
+        plan: *const FkCpuPoolFollowupV1,
+    ) -> u64 {
+        unsafe { begin_round(pool, requests, results, timings, count, plan, 0) }
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn fk_cpu_pool_inline_v1(pool: *mut CpuPool, generation: u64) -> i32 {
         if pool.is_null() || generation == 0 {
@@ -1497,40 +2109,53 @@ mod native {
         {
             return 0;
         }
-        // SAFETY: active invocation is stable until end.
-        let invocation = unsafe { &*pool.invocation.get() };
-        if invocation.active_mask & 1 == 0 {
+        // SAFETY: active round is stable until end.
+        let round = unsafe { &*pool.round.get() };
+        if round.active_mask & 1 == 0 {
             return 1;
         }
-        let context = pool.invocation.get() as usize;
-        if !pool.pool.submit(0, context) {
-            invocation.failed_mask.fetch_or(1, Ordering::Release);
+        // SAFETY: active lane zero owns slot zero in the fixed buffers.
+        let request = unsafe { *round.requests };
+        let run = LaneRun {
+            entry: Some(pool.entry),
+            request,
+            result: round.results,
+            timing: round.timings,
+            kind: 0,
+            ready_slot: u32::MAX,
+            ticket: 0,
+            elapsed_ns: 0,
+            consumed_work: 0,
+            continuation_slices: 0,
+            continuation_work: 0,
+            deadline: None,
+        };
+        let Some(ticket) = (unsafe { submit_lane_job(pool, 0, run) }) else {
+            mark_round_failed(pool);
             return 0;
+        };
+        let state = unsafe { lane_owner(pool, 0) };
+        unsafe {
+            (*state).ticket = Some(ticket);
+            (*state).job = Some(run);
         }
         match pool.pool.run_inline() {
             Ok(InlineOutcome::Completed) => {
-                if invocation.failed_mask.load(Ordering::Acquire) & 1 == 0 {
+                // SAFETY: job descriptor is owned by lane zero and finished.
+                let accepted = unsafe { (*pool.lanes_job.get())[0].accepted };
+                if accepted {
                     1
                 } else {
                     0
                 }
             }
             _ => {
-                invocation.failed_mask.fetch_or(1, Ordering::Release);
+                mark_round_failed(pool);
                 0
             }
         }
     }
 
-    /// Wait for every submitted lane, validate inline lane zero completion for
-    /// a single-lane pool and release the invocation context. Returns 1 only
-    /// when all active lanes succeeded; always releases the context for a
-    /// matching active generation.
-    ///
-    /// # Safety
-    /// `pool` must be a live pool with no concurrent owner calls; any matching
-    /// generated round still owns caller-pinned request/result/timing/plan
-    /// buffers until this call returns.
     #[no_mangle]
     pub unsafe extern "C" fn fk_cpu_pool_end_v1(pool: *mut CpuPool, generation: u64) -> i32 {
         if pool.is_null() || generation == 0 {
@@ -1541,27 +2166,79 @@ mod native {
         if pool.active_generation.load(Ordering::Acquire) != generation {
             return 0;
         }
-        // SAFETY: active invocation is stable until this call releases it.
-        let invocation = unsafe { &*pool.invocation.get() };
-        let mut ok = wait_submitted_lanes(pool, pool.submitted_lanes.load(Ordering::Acquire));
+        // SAFETY: active round is stable until this call releases it.
+        let round = unsafe { &*pool.round.get() };
         if pool.inline_lane_zero
-            && invocation.active_mask & 1 != 0
+            && round.active_mask & 1 != 0
             && !pool.inline_started.load(Ordering::Acquire)
         {
-            ok = false;
+            mark_round_failed(pool);
             // SAFETY: active lane zero owns slot zero in the fixed buffers.
             unsafe {
-                write_failure_result(&*invocation.requests, invocation.results);
+                write_failure_result(&*round.requests, round.results);
+                let state = lane_owner(pool, 0);
+                (*state).ticket = None;
+                (*state).job = None;
             }
         }
-        if invocation.failed_mask.load(Ordering::Acquire) != 0 {
-            ok = false;
+        loop {
+            while let Some(completion) = pool.pool.pool().take_any() {
+                unsafe {
+                    process_completion(pool, completion);
+                }
+            }
+            if pool.inline_lane_zero {
+                // A fresh inline lane-zero job submitted by completion
+                // scheduling needs one owner inline step. Completed jobs have
+                // already been drained above.
+                let pending = unsafe { (*lane_owner(pool, 0)).ticket.is_some() };
+                if pending {
+                    match pool.pool.run_inline() {
+                        Ok(InlineOutcome::Completed) => continue,
+                        _ => {
+                            mark_round_failed(pool);
+                            // A failed inline step publishes a Failed completion;
+                            // drain it before stopping.
+                            if let Some(completion) = pool.pool.pool().take_any() {
+                                unsafe {
+                                    process_completion(pool, completion);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            let mut active = false;
+            // SAFETY: owner alone inspects lane tickets between completions.
+            unsafe {
+                for lane in 0..pool.lanes as usize {
+                    if (*lane_owner(pool, lane as u32)).ticket.is_some() {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+            if !active {
+                break;
+            }
+            match pool.pool.pool().wait_any() {
+                Some(completion) => unsafe {
+                    process_completion(pool, completion);
+                },
+                None => {
+                    mark_round_failed(pool);
+                    break;
+                }
+            }
         }
-        clear_invocation(pool);
+        // SAFETY: no tracked job remains active after the completion loop.
+        let failed = unsafe { (*pool.round.get()).failed.load(Ordering::Acquire) };
+        clear_round(pool);
         pool.inline_started.store(false, Ordering::Release);
         pool.submitted_lanes.store(0, Ordering::Release);
         pool.active_generation.store(0, Ordering::Release);
-        if ok {
+        if !failed {
             1
         } else {
             0
@@ -1632,8 +2309,8 @@ mod native {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::native::{
-        fk_cpu_pool_begin_v1, fk_cpu_pool_drop_v1, fk_cpu_pool_end_v1, fk_cpu_pool_inline_v1,
-        fk_cpu_pool_new_v1, fk_cpu_pool_run_v1, CpuPool,
+        fk_cpu_pool_begin_v1, fk_cpu_pool_begin_v2, fk_cpu_pool_drop_v1, fk_cpu_pool_end_v1,
+        fk_cpu_pool_inline_v1, fk_cpu_pool_new_v1, fk_cpu_pool_run_v1, CpuPool,
     };
     use super::*;
     use std::sync::atomic::{
@@ -1691,6 +2368,9 @@ mod tests {
         deferred_faults: AtomicU64,
         gate_lane: AtomicI32,
         gate_open: AtomicBool,
+        urgent_after_calls: AtomicU32,
+        delay_lane: AtomicI32,
+        delay_nanos: AtomicU64,
         observed: Mutex<Vec<CallRecord>>,
         ids: Mutex<Vec<(u32, ThreadId, String)>>,
     }
@@ -1717,6 +2397,9 @@ mod tests {
                 deferred_faults: AtomicU64::new(0),
                 gate_lane: AtomicI32::new(-1),
                 gate_open: AtomicBool::new(false),
+                urgent_after_calls: AtomicU32::new(0),
+                delay_lane: AtomicI32::new(-1),
+                delay_nanos: AtomicU64::new(0),
                 observed: Mutex::new(Vec::new()),
                 ids: Mutex::new(Vec::new()),
             }
@@ -1806,6 +2489,25 @@ mod tests {
             kernel_futex: request.kernel_futex,
             kernel_round: request.kernel_round,
         });
+        let urgent_after = context.urgent_after_calls.load(Ordering::Relaxed);
+        if urgent_after > 0 {
+            let calls = context
+                .observed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.lane == lane)
+                .count() as u32;
+            if calls >= urgent_after {
+                context.stop_requested.store(2, Ordering::Relaxed);
+            }
+        }
+        let delay_lane = context.delay_lane.load(Ordering::Relaxed);
+        if delay_lane >= 0 && delay_lane == lane as i32 {
+            thread::sleep(Duration::from_nanos(
+                context.delay_nanos.load(Ordering::Relaxed),
+            ));
+        }
         let thread = thread::current();
         context.ids.lock().unwrap().push((
             lane,
@@ -3217,6 +3919,237 @@ mod tests {
     }
 
     #[test]
+    fn local_futex_chain_continues_after_wait_repark_exit() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(3);
+        // A re-parking WAIT slice sets the shared service-stop bit in C++;
+        // the pinned wake chain must still drain the remaining waiters.
+        let stop = AtomicU32::new(1);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let candidate_requests: Vec<_> = (0..3)
+            .map(|slot| {
+                let mut request = candidate.request(slot as u32, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request
+            })
+            .collect();
+        let mut candidate_results = [SliceResult::default(); 3];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+        let mut run_counts = [0u32; 2];
+        let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+        requests[1].pinned_cpu = 1;
+        requests[1].dispatch_generation = 0x900;
+        requests[1].stop = stop_handle;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let tickets = [0x111u64, 0x222u64, 0x333u64];
+        let routes = [
+            FakeLaneRoute {
+                ticket: 0x111,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x222,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x333,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+        ];
+        let table = crate::futex::Table::default();
+        assert_eq!(
+            unsafe {
+                crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), routes.len(), 2)
+            },
+            1
+        );
+        candidate
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_YIELD as i32, Ordering::Relaxed);
+        primary.context.gate_lane.store(1, Ordering::Relaxed);
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results,
+            8,
+            16,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            &table as *const crate::futex::Table as usize as u64,
+            tickets.as_ptr() as usize as u64,
+            0,
+        );
+        let pool = new_pool(lanes);
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        table.lanes.get().unwrap().publish(0x111);
+        table.lanes.get().unwrap().publish(0x222);
+        table.lanes.get().unwrap().publish(0x333);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(run_counts, [0, 3]);
+        for slot in 0..3 {
+            let run = runs[8 + slot];
+            assert_eq!(run.size, BORROWED_RUN_SIZE as u32);
+            assert_eq!(run.lane, 1);
+            assert_eq!(run.slot, slot as u32);
+            assert_eq!(run.kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+            assert_eq!(run.ticket, tickets[slot]);
+            assert_eq!(run.host_thread_id, timings[1].host_thread_id);
+            assert!(run.elapsed_ns > 0);
+        }
+        let observed = candidate.context.observed.lock().unwrap().clone();
+        assert_eq!(observed.len(), 3);
+        assert!(observed.iter().all(|record| {
+            record.lane == 1
+                && record.flags == CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME
+                && record.kind == CPU_SLICE_KIND_AARCH64_COOPERATIVE
+        }));
+        assert!(candidate_results[..3]
+            .iter()
+            .all(|result| result.exit == CPU_SLICE_EXIT_YIELD));
+        crate::lanes::fk_lanes_end(&table);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    fn local_futex_chain_case(
+        exit: u32,
+        initial_stop: u32,
+    ) -> ([u32; 2], [SliceResult; 3], Vec<FkCpuBorrowedRunV1>, usize) {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(3);
+        let stop = AtomicU32::new(initial_stop);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let candidate_requests: Vec<_> = (0..3)
+            .map(|slot| {
+                let mut request = candidate.request(slot as u32, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request
+            })
+            .collect();
+        let mut candidate_results = [SliceResult::default(); 3];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+        let mut run_counts = [0u32; 2];
+        let mut requests = [SliceRequest::default(), primary.request(1, lanes)];
+        requests[1].pinned_cpu = 1;
+        requests[1].dispatch_generation = 0x900;
+        requests[1].stop = stop_handle;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let tickets = [0x111u64, 0x222u64, 0x333u64];
+        let routes = [
+            FakeLaneRoute {
+                ticket: 0x111,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x222,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+            FakeLaneRoute {
+                ticket: 0x333,
+                allowed: 2,
+                preferred: 1,
+                rank: 0,
+            },
+        ];
+        let table = crate::futex::Table::default();
+        assert_eq!(
+            unsafe {
+                crate::lanes::fk_lanes_begin(&table, routes.as_ptr().cast(), routes.len(), 2)
+            },
+            1
+        );
+        candidate
+            .context
+            .exit_override
+            .store(exit as i32, Ordering::Relaxed);
+        primary.context.gate_lane.store(1, Ordering::Relaxed);
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+            &candidate_requests,
+            &mut candidate_results,
+            8,
+            16,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            &table as *const crate::futex::Table as usize as u64,
+            tickets.as_ptr() as usize as u64,
+            0,
+        );
+        let pool = new_pool(lanes);
+        let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        assert_ne!(generation, 0);
+        table.lanes.get().unwrap().publish(0x111);
+        table.lanes.get().unwrap().publish(0x222);
+        table.lanes.get().unwrap().publish(0x333);
+        primary.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        let observed_len = candidate.context.observed.lock().unwrap().len();
+        crate::lanes::fk_lanes_end(&table);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+        (
+            run_counts,
+            candidate_results,
+            runs[8..11].to_vec(),
+            observed_len,
+        )
+    }
+
+    #[test]
+    fn local_futex_chain_accepts_wait_repark_with_ambient_service_stop() {
+        let (run_counts, results, runs, observed) = local_futex_chain_case(CPU_SLICE_EXIT_WAIT, 1);
+        assert_eq!(run_counts, [0, 3]);
+        assert_eq!(observed, 3);
+        assert!(results
+            .iter()
+            .all(|result| result.exit == CPU_SLICE_EXIT_WAIT));
+        for (slot, run) in runs.iter().enumerate() {
+            assert_eq!(run.size, BORROWED_RUN_SIZE as u32);
+            assert_eq!(run.slot, slot as u32);
+            assert_eq!(run.kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+            assert!(run.elapsed_ns > 0);
+        }
+    }
+
+    #[test]
+    fn local_futex_chain_stops_after_fault_or_service_without_deferred() {
+        for exit in [CPU_SLICE_EXIT_FAULT, CPU_SLICE_EXIT_SERVICE] {
+            let (run_counts, results, runs, observed) = local_futex_chain_case(exit, 1);
+            assert_eq!(run_counts, [0, 1], "exit={exit}");
+            assert_eq!(observed, 1, "exit={exit}");
+            assert_eq!(results[0].exit, exit);
+            assert_eq!(runs[0].size, BORROWED_RUN_SIZE as u32);
+            assert_eq!(runs[0].slot, 0);
+            assert_eq!(runs[0].kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+        }
+    }
+
+    #[test]
     fn global_ready_service_and_local_urgent_suppress_peer_claims() {
         let lanes = 2u32;
         let primary = TestSetup::new(lanes as usize);
@@ -3773,5 +4706,366 @@ mod tests {
             crate::lanes::fk_lanes_end(&table);
             unsafe { fk_cpu_pool_drop_v1(pool) };
         }
+    }
+
+    #[test]
+    fn independent_pure_budget_continuation_runs_before_blocked_primary_release() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let pool = new_pool(lanes);
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        requests[0].kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+        requests[0].flags = CPU_SLICE_FLAG_STEPPING;
+        requests[0].pinned_cpu = 0;
+        requests[1].kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+        requests[1].pinned_cpu = 1;
+        primary.context.gate_lane.store(0, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        primary.context.consumed_work.store(100, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let observed = &primary.context.observed;
+        let gate_open = &primary.context.gate_open;
+        let fresh_before_release = AtomicBool::new(false);
+        let (_generation, end) = thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let lane1_calls = observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 1 && record.task == 0x101)
+                        .count();
+                    if lane1_calls >= 2 {
+                        fresh_before_release
+                            .store(!gate_open.load(Ordering::Acquire), Ordering::Release);
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                gate_open.store(true, Ordering::Release);
+            });
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    100,
+                )
+            };
+            assert_ne!(generation, 0);
+            let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
+            watcher.join().unwrap();
+            (generation, end)
+        });
+        assert_eq!(end, 1);
+        assert!(fresh_before_release.load(Ordering::Acquire));
+        assert!(!primary.context.timed_out.load(Ordering::Acquire));
+        assert_eq!(results[0].consumed_work, 100);
+        assert_eq!(results[1].consumed_work, 200);
+        assert!(timings[1].elapsed_ns > 0);
+        let lane1_calls = primary
+            .context
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.lane == 1)
+            .count();
+        assert_eq!(lane1_calls, 2);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn independent_ready_lease_fresh_jobs_steal_before_blocked_primary_release() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let candidate = TestSetup::new(lanes as usize);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        for request in &mut requests {
+            request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            request.pinned_cpu = request.lane;
+            request.dispatch_generation = 0x900;
+            request.stop = stop_handle;
+        }
+        primary.context.gate_lane.store(0, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        let candidate_requests: Vec<_> = (0..2)
+            .map(|slot| {
+                let mut request = candidate.request(slot, lanes);
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.task = 0x200 + slot as u64;
+                request.dispatch_generation = 0x900;
+                request.stop = stop_handle;
+                request
+            })
+            .collect();
+        let leases = crate::leases::fk_leases_new();
+        let routes = [
+            crate::leases::Route {
+                allowed: 2,
+                slot: 0,
+                rank: 0,
+            },
+            crate::leases::Route {
+                allowed: 2,
+                slot: 1,
+                rank: 0,
+            },
+        ];
+        let lease_generation =
+            unsafe { crate::leases::fk_leases_begin(&*leases, routes.as_ptr(), routes.len(), 2) };
+        assert_ne!(lease_generation, 0);
+        let mut candidate_results = [SliceResult::default(); 2];
+        let mut runs = [FkCpuBorrowedRunV1::default(); 4];
+        let mut run_counts = [0u32; 2];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &candidate_requests,
+            &mut candidate_results,
+            2,
+            4,
+            &mut runs,
+            &mut run_counts,
+            lanes,
+            stop_handle,
+            leases as usize as u64,
+            0,
+            lease_generation,
+        );
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let pool = new_pool(lanes);
+        let observed = &candidate.context.observed;
+        let gate_open = &primary.context.gate_open;
+        let fresh_before_release = AtomicBool::new(false);
+        let (_generation, end) = thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let records = observed.lock().unwrap();
+                    let saw_first = records.iter().any(|record| record.task == 0x200);
+                    let saw_second = records.iter().any(|record| record.task == 0x201);
+                    drop(records);
+                    if saw_first && saw_second {
+                        fresh_before_release
+                            .store(!gate_open.load(Ordering::Acquire), Ordering::Release);
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                gate_open.store(true, Ordering::Release);
+            });
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    &plan,
+                    0,
+                )
+            };
+            assert_ne!(generation, 0);
+            let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
+            watcher.join().unwrap();
+            (generation, end)
+        });
+        assert_eq!(end, 1);
+        assert!(fresh_before_release.load(Ordering::Acquire));
+        assert_eq!(run_counts, [0, 2]);
+        let executed = candidate.context.observed.lock().unwrap().clone();
+        assert_eq!(executed.len(), 2);
+        assert!(executed.iter().all(|record| record.lane == 1));
+        let mut slots: Vec<_> = runs[2..4].iter().map(|run| run.slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, vec![0, 1]);
+        assert!(runs[2..4]
+            .iter()
+            .all(|run| run.kind == 1 && run.lane == 1 && run.elapsed_ns > 0));
+        assert_eq!(candidate_results[0].exit, CPU_SLICE_EXIT_BUDGET);
+        assert_eq!(candidate_results[1].exit, CPU_SLICE_EXIT_BUDGET);
+        assert_eq!(
+            unsafe { crate::leases::fk_leases_end(&*leases, lease_generation) },
+            2
+        );
+        unsafe { crate::leases::fk_leases_drop(leases) };
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn independent_continuation_stops_on_urgent_ingress_before_release() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let stop = AtomicU32::new(0);
+        let stop_handle = &stop as *const AtomicU32 as usize as u64;
+        let pool = new_pool(lanes);
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        for request in &mut requests {
+            request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            request.stop = stop_handle;
+        }
+        requests[0].flags = CPU_SLICE_FLAG_STEPPING;
+        requests[0].pinned_cpu = 0;
+        requests[1].pinned_cpu = 1;
+        primary.context.gate_lane.store(0, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        primary.context.consumed_work.store(10, Ordering::Relaxed);
+        primary
+            .context
+            .urgent_after_calls
+            .store(2, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let observed = &primary.context.observed;
+        let gate_open = &primary.context.gate_open;
+        let fresh_before_release = AtomicBool::new(false);
+        let (_generation, end) = thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let calls = observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 1)
+                        .count();
+                    if calls >= 2 {
+                        fresh_before_release
+                            .store(!gate_open.load(Ordering::Acquire), Ordering::Release);
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                gate_open.store(true, Ordering::Release);
+            });
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1_000_000,
+                )
+            };
+            assert_ne!(generation, 0);
+            let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
+            watcher.join().unwrap();
+            (generation, end)
+        });
+        assert_eq!(end, 1);
+        assert!(fresh_before_release.load(Ordering::Acquire));
+        assert!(!primary.context.timed_out.load(Ordering::Acquire));
+        let lane1_calls = primary
+            .context
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.lane == 1)
+            .count();
+        assert_eq!(lane1_calls, 2);
+        assert_eq!(results[1].consumed_work, 20);
+        assert_ne!(results[1].stop_requested & 2, 0);
+        assert_ne!(stop.load(Ordering::Acquire) & 2, 0);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn independent_continuation_honors_deadline_before_release() {
+        let lanes = 2u32;
+        let primary = TestSetup::new(lanes as usize);
+        let pool = new_pool(lanes);
+        let mut requests = [primary.request(0, lanes), primary.request(1, lanes)];
+        for request in &mut requests {
+            request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+        }
+        requests[0].flags = CPU_SLICE_FLAG_STEPPING;
+        requests[0].pinned_cpu = 0;
+        requests[1].pinned_cpu = 1;
+        primary.context.gate_lane.store(0, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        primary.context.consumed_work.store(100, Ordering::Relaxed);
+        primary.context.delay_lane.store(1, Ordering::Relaxed);
+        primary
+            .context
+            .delay_nanos
+            .store(5_000_000, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let observed = &primary.context.observed;
+        let gate_open = &primary.context.gate_open;
+        let fresh_before_release = AtomicBool::new(false);
+        let (_generation, end) = thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let calls = observed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|record| record.lane == 1)
+                        .count();
+                    if calls >= 2 {
+                        fresh_before_release
+                            .store(!gate_open.load(Ordering::Acquire), Ordering::Release);
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                gate_open.store(true, Ordering::Release);
+            });
+            let generation = unsafe {
+                fk_cpu_pool_begin_v2(
+                    pool,
+                    requests.as_ptr(),
+                    results.as_mut_ptr(),
+                    timings.as_mut_ptr(),
+                    lanes,
+                    std::ptr::null(),
+                    1_000_000,
+                )
+            };
+            assert_ne!(generation, 0);
+            let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
+            watcher.join().unwrap();
+            (generation, end)
+        });
+        assert_eq!(end, 1);
+        assert!(fresh_before_release.load(Ordering::Acquire));
+        assert!(!primary.context.timed_out.load(Ordering::Acquire));
+        let lane1_calls = primary
+            .context
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.lane == 1)
+            .count();
+        assert_eq!(lane1_calls, 2);
+        assert_eq!(results[1].consumed_work, 200);
+        assert!(timings[1].elapsed_ns >= 5_000_000);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
     }
 }

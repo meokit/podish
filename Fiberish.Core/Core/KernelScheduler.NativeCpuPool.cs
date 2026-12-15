@@ -181,9 +181,10 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_drop_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern void fk_cpu_pool_drop_v1(nint pool);
 
-    [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_begin_v1", CallingConvention = CallingConvention.Cdecl)]
-    private static extern ulong fk_cpu_pool_begin_v1(nint pool, NativeSliceRequest* requests,
-        NativeSliceResult* results, NativeLaneTiming* timings, uint count, NativePoolFollowup* plan);
+    [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_begin_v2", CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong fk_cpu_pool_begin_v2(nint pool, NativeSliceRequest* requests,
+        NativeSliceResult* results, NativeLaneTiming* timings, uint count, NativePoolFollowup* plan,
+        ulong continuationLimit);
 
     [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_inline_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int fk_cpu_pool_inline_v1(nint pool, ulong generation);
@@ -313,7 +314,9 @@ internal sealed unsafe class NativeCpuPool : IDisposable
         if (disposeHandle) _handle.Dispose();
     }
 
-    internal ulong Begin(NativeRoundBuffers buffers)
+    internal ulong Begin(NativeRoundBuffers buffers) => Begin(buffers, 0);
+
+    internal ulong Begin(NativeRoundBuffers buffers, ulong continuationLimit)
     {
         lock (_gate)
         {
@@ -329,8 +332,9 @@ internal sealed unsafe class NativeCpuPool : IDisposable
         ulong generation;
         try
         {
-            generation = fk_cpu_pool_begin_v1(_handle.DangerousGetHandle(), buffers.RequestsPtr,
-                buffers.ResultsPtr, buffers.TimingsPtr, (uint)buffers.Count, buffers.PlanPtr);
+            generation = fk_cpu_pool_begin_v2(_handle.DangerousGetHandle(), buffers.RequestsPtr,
+                buffers.ResultsPtr, buffers.TimingsPtr, (uint)buffers.Count, buffers.PlanPtr,
+                continuationLimit);
         }
         catch
         {
