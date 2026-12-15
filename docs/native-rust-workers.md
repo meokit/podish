@@ -101,6 +101,19 @@ Rust 维护每个 MM 的代次和活跃 lane 集合。破坏性修改先阻止�
 | B37 | Rust 接管宽原子保护、JIT 失效、回收及缓存压力协调，删除剩余的整轮并发控制 | 共享别名和旧代码均安全，独立资源仍可前进。记录任何仍需全池同步的路径和原因 |
 | B38 | Rust 建立 checkpoint 和停机的一致性边界。删除旧 round、lease、托管调度及重复状态实现，复查 Native、Browser、单核和混合 ISA | 冷恢复与长期压力通过，普通服务无全局停机。C# 仅保留平台服务及适配，Rust 是唯一 guest 调度和 Binder 状态来源 |
 
+### B29 服务调用基线
+
+[基线脚本](../tests/browser/smp/stop_baseline.py)用 Zig 编译一次 [AArch64 测试程序](../tests/browser/smp/stop_baseline.c)，分别交给开启 SMP 的 Browser 发布包和 Native CLI。默认覆盖 2 核和 4 核。运行前将 `SITE` 指向发布包的 `wwwroot`，将 `CLI` 指向 Native 可执行文件。
+
+```sh
+python3 -B -m unittest discover -s tests/browser/smp -p test_stop_baseline.py
+python3 -B tests/browser/smp/stop_baseline.py "$SITE" --cli "$CLI" --out /tmp/stop-baseline.json
+```
+
+每个 guest CPU 固定一个线程。计算阶段结束后，CPU 0 每轮发布序号并对私有 memfd 执行一次 `lseek`，等所有同伴写入该轮进度后才开始下一轮。测试校验每个线程的计算结果、每次调用的返回值和最终偏移。
+
+B28 上连续四次运行，两端的计算结果均一致。Browser 每次报告 66 次 `lseek`，其中准备和收尾各一次走单任务路径，另外 64 次由调度线程处理，直接处理和未服务调用均为零。Native 在此阶段仅校验 guest 行为。进度标记能证明同伴完成了对应轮次，无法确定它们在服务执行期间是否停下。全局汇合次数和等待时长需要独立的停机事件记录。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
