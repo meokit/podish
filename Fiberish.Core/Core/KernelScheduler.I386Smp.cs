@@ -68,14 +68,13 @@ public partial class KernelScheduler
             {
                 var slice = cpus.Slices[lane];
                 var task = slice.Task!;
-                if (task.Status != FiberTaskStatus.Ready || task.IsReadyQueued)
+                if (!task.TryClaimReady())
                 {
                     slice.Clear();
                     continue;
                 }
                 if (slice.ForegroundI386Selection || IsInteractiveDispatch(task))
                     task.ConsumeInteractiveBurstDispatch();
-                task.Status = FiberTaskStatus.Running;
                 using var context = EnterGuestTaskContext(task);
                 slice.CaptureAddressSpace(task);
                 task.PrepareGuestSlice(out var ready, out var stepping);

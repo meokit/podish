@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -69,4 +68,3 @@ public sealed class ResourceLimitTable : IReadOnlyList<ResourceLimit>
     }
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
-#endif

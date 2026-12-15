@@ -31,6 +31,26 @@ class KernelAbiTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             abi.projection('fk_task_status', 'task', '&Unrecognized')
 
+    def test_browser_task_and_registry_imports_are_shared(self):
+        cs = abi.bindings(abi.exports())
+        # Read the Browser half of the generated file, omitting native devices.
+        browser = []
+        native = False
+        for line in cs.splitlines():
+            if line == '#if FIBER_NATIVE_KERNEL':
+                native = True
+            elif line == '#endif':
+                native = False
+            elif not native:
+                browser.append(line)
+        shared = '\n'.join(browser)
+        for name in ('fk_task_ready_slot', 'fk_task_claim_ready', 'fk_task_make_ready',
+                     'fk_wait_set', 'fk_process_read', 'fk_registry_register'):
+            self.assertIn(name + '(', shared)
+        self.assertIn('in ResourceLimit @limit', shared)
+        self.assertNotIn('fk_pipe_', shared)
+        self.assertNotIn('fk_event_', shared)
+
     def test_unparsed_import_does_not_disappear_from_audit(self):
         with TemporaryDirectory() as tmp, patch.object(abi, "ROOT", Path(tmp)):
             folder = Path(tmp) / "Fiberish.Core"

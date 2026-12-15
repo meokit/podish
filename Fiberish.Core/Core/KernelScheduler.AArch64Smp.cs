@@ -142,11 +142,10 @@ public partial class KernelScheduler
         {
             do
             {
-                if (task.Status == FiberTaskStatus.Ready)
+                if (task.TryClaimReady())
                 {
                     var interactive = foregroundDispatch || IsInteractiveDispatch(task);
                     if (interactive) task.ConsumeInteractiveBurstDispatch();
-                    task.Status = FiberTaskStatus.Running;
                     using var context = EnterGuestTaskContext(task);
                     var slice = cpus.Slices[count];
                     slice.CaptureAddressSpace(task);

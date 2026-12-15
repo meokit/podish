@@ -120,7 +120,7 @@ def projection(name, arg, rust):
         if rust.startswith('*') and target in SCALAR:
             return SCALAR[target] + '*'
     return {'&mut Ids': 'ref NativeIds', '&Credentials': 'in NativeCredentials',
-            '&mut Credentials': 'out NativeCredentials', 'Limit': 'ResourceLimit',
+            '&mut Credentials': 'out NativeCredentials', '&Limit': 'in ResourceLimit',
             '&mut Limit': 'out ResourceLimit', '&[Limit; 16]': 'ResourceLimit*',
             '&mut Timer': 'out TimerFdState', '&Timer': 'in TimerFdState',
             '&mut u64': 'out ulong', '&mut i64': 'out long', '&mut i32': 'out int'}[rust]
@@ -142,11 +142,16 @@ def bindings(functions):
         access = 'private' if private else 'internal'
         groups.setdefault((MODULES[module], owner), []).append(
             f'        [DllImport(NativeKernel.Library)]\n        {access} static extern {ret} {name}({params});')
-    text = BANNER + '#if FIBER_NATIVE_KERNEL\nusing System.Runtime.InteropServices;\nusing Fiberish.Core;\n'
+    text = BANNER + 'using System.Runtime.InteropServices;\nusing Fiberish.Core;\n'
     for (namespace, owner), methods in groups.items():
+        shared = owner in ('NativeProcess', 'NativeTask', 'RegistryHandle')
+        if not shared:
+            text += '#if FIBER_NATIVE_KERNEL\n'
         text += f'\nnamespace Fiberish.{namespace}\n{{\n    internal sealed unsafe partial class {owner}\n    {{\n'
         text += '\n'.join(methods) + '\n    }\n}\n'
-    return text + '#endif\n'
+        if not shared:
+            text += '#endif\n'
+    return text
 
 
 def pascal(key):

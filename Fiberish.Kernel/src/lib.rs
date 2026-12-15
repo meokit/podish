@@ -2,7 +2,7 @@
 mod browser;
 
 // Browser workers borrow a round snapshot and stable futex and descriptor tables.
-// Keep native task ownership and scheduling out of the shared Wasm archive.
+// Tasks and ready queues are shared. Resident dispatch remains Native-only.
 #[cfg(not(target_arch = "wasm32"))]
 mod coherence;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,7 +54,6 @@ mod path_bytes;
 mod pipe;
 #[cfg(not(target_arch = "wasm32"))]
 mod pressure;
-#[cfg(not(target_arch = "wasm32"))]
 mod registry;
 #[cfg(not(target_arch = "wasm32"))]
 mod resident;
@@ -64,7 +63,6 @@ mod restore_mm;
 mod restore_vfs;
 #[cfg(not(target_arch = "wasm32"))]
 mod rmap;
-#[cfg(not(target_arch = "wasm32"))]
 mod scheduler;
 mod shmem;
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,7 +74,6 @@ mod silk_sync;
 mod superblock;
 #[cfg(not(target_arch = "wasm32"))]
 mod sysv_shm;
-#[cfg(not(target_arch = "wasm32"))]
 mod task;
 #[cfg(not(target_arch = "wasm32"))]
 mod timer;

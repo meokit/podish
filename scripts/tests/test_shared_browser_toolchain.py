@@ -74,6 +74,12 @@ class BrowserAbiTests(unittest.TestCase):
     def test_qualified(self):
         self.assertEqual(audit.audit(self.site)["shared_count"], len(audit.EXPECTED))
 
+    def test_smp_uses_shared_registry_inventory(self):
+        self.assertEqual(audit.audit(self.site, smp=True)["shared_count"], len(audit.EXPECTED))
+        self.file("System.Collections.Immutable").write_bytes(module("webcil"))
+        with self.assertRaisesRegex(ValueError, "unexpected=.*Immutable"):
+            audit.audit(self.site, smp=True)
+
     def test_silk_db_owns_private_memory(self):
         self.assertFalse(audit.audit(self.site)["silk_db"]["memory"]["shared"])
         for owner, flags in (("env", 1), (None, 3)):

@@ -36,7 +36,7 @@ public class FiberTaskAsyncSyscallTests
     }
 
     [Fact]
-    public void Schedule_WhenReadyQueuedStateDriftsWithoutActualRunQueueEntry_MustRepairByReenqueuingTask()
+    public void Schedule_AfterFormerSlotIsReused_AdmitsOneFreshToken()
     {
         var scheduler = new KernelScheduler();
         var process = TestRuntimeFactory.CreateProcess(392);
@@ -44,10 +44,19 @@ public class FiberTaskAsyncSyscallTests
         var engine = new MockEngine();
         var task = new FiberTask(393, process, engine, scheduler);
 
-        SetIsReadyQueued(task, true);
+        var previous = task.ReadySlot;
+        Assert.Same(task, TryDequeueTask(scheduler));
         task.Status = FiberTaskStatus.Waiting;
+        var other = new FiberTask(394, process, new MockEngine(), scheduler);
+        Assert.Equal(previous, other.ReadySlot);
+        Assert.False(task.IsReadyQueued);
+        DrainSchedulerEvents(scheduler);
 
         scheduler.Schedule(task);
+        scheduler.Schedule(task);
+        Assert.NotEqual(previous, task.ReadySlot);
+        Assert.Same(other, TryDequeueTask(scheduler));
+        Assert.True(task.IsReadyQueued);
 
         Assert.Equal(FiberTaskStatus.Ready, task.Status);
         Assert.True(DrainSchedulerEvents(scheduler));
@@ -55,6 +64,7 @@ public class FiberTaskAsyncSyscallTests
         var dequeued = TryDequeueTask(scheduler);
         Assert.Same(task, dequeued);
         Assert.False(task.IsReadyQueued);
+        Assert.Null(TryDequeueTask(scheduler));
     }
 
     [Fact]
@@ -111,7 +121,12 @@ public class FiberTaskAsyncSyscallTests
             Assert.True(DrainSchedulerEvents(scheduler));
             task.Status = FiberTaskStatus.Waiting;
         }
-        else SetIsReadyQueued(task, true);
+        else
+        {
+            Assert.Same(task, TryDequeueTask(scheduler));
+            DrainSchedulerEvents(scheduler);
+        }
+        Assert.Equal(existingEntry, task.IsReadyQueued);
 
         var finalize = typeof(FiberTask).GetMethod("FinalizeAsyncSyscall",
             BindingFlags.Instance | BindingFlags.NonPublic);
@@ -459,14 +474,6 @@ public class FiberTaskAsyncSyscallTests
         var args = new object?[] { null };
         var dequeued = (bool)method!.Invoke(scheduler, args)!;
         return dequeued ? Assert.IsType<FiberTask>(args[0]) : null;
-    }
-
-    private static void SetIsReadyQueued(FiberTask task, bool value)
-    {
-        var property = typeof(FiberTask).GetProperty("IsReadyQueued",
-            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        Assert.NotNull(property);
-        property!.SetValue(task, value);
     }
 
     private static SyscallManager CreateFakeSyscallManager()

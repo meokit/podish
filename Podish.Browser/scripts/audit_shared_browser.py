@@ -55,8 +55,9 @@ def private_module(directory, module, *scripts):
 
 
 def audit(site, angle=None, smp=False):
-    # KernelScheduler.ParallelRegistry retains ImmutableDictionary in the SMP build only.
-    expected = EXPECTED | {"System.Collections.Immutable"} if smp else EXPECTED
+    # Both CPU modes use the Rust process registry and have the same exact
+    # inventory. Keep accepting smp for existing CI and toolchain callers.
+    expected = EXPECTED
     framework = site / "_framework"
     files = {}
     for p in sorted(framework.glob("*.wasm")):

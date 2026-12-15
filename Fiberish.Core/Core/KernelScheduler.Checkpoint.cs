@@ -77,10 +77,9 @@ public partial class KernelScheduler
         // Registration schedules each restored task before parked waits and the
         // saved queues are installed. Discard those provisional tokens together
         // with their queue entries, including tokens for restored waiting tasks.
-        foreach (var task in _runQueue) task.IsReadyQueued = false;
         _runQueue.Clear();
-        foreach (var task in foreground) { task.IsReadyQueued = true; StampReady(task, true); _runQueue.Enqueue(task); }
-        foreach (var task in normal) { task.IsReadyQueued = true; StampReady(task, false); _runQueue.Enqueue(task); }
+        foreach (var task in foreground) { StampReady(task, true); _runQueue.Enqueue(task); }
+        foreach (var task in normal) { StampReady(task, false); _runQueue.Enqueue(task); }
     }
 
     internal FiberTask[] CaptureCheckpointTasks()

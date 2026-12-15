@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -11,6 +10,7 @@ public partial class KernelScheduler
     [StructLayout(LayoutKind.Sequential)]
     private struct Candidate
     {
+        internal ulong Generation;
         internal long Order, Since;
         internal ulong Allowed;
         internal int Rank, Slot, Cpu, Sequence;
@@ -76,7 +76,7 @@ public partial class KernelScheduler
     [DllImport(NativeKernel.Library)] private static extern nint fk_ready_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_ready_drop(nint handle);
     [DllImport(NativeKernel.Library)] private static extern void fk_ready_clear(ReadyHandle handle);
-    [DllImport(NativeKernel.Library)] private static extern int fk_ready_push(ReadyHandle handle);
+    [DllImport(NativeKernel.Library)] private static extern int fk_ready_push(ReadyHandle handle, NativeTask task);
     [DllImport(NativeKernel.Library)] private static extern int fk_ready_pop(ReadyHandle handle);
     [DllImport(NativeKernel.Library)]
     [return: MarshalAs(UnmanagedType.I1)]
@@ -97,18 +97,29 @@ public partial class KernelScheduler
         // iteration. Pops trim the prefix. Any other mutation invalidates it.
         private int _start = -1;
         public int Count { get; private set; }
-        public void Dispose() => _handle.Dispose();
+        public void Dispose()
+        {
+            _handle.Dispose();
+            Array.Clear(_roots);
+            Count = 0;
+            _start = -1;
+        }
 
-        public bool Contains(FiberTask task) =>
-            (uint)task.ReadySlot < (uint)_roots.Length && ReferenceEquals(_roots[task.ReadySlot], task);
+        public bool Contains(FiberTask task)
+        {
+            var slot = task.ReadySlot;
+            if (slot < 0) return false;
+            if ((uint)slot >= (uint)_roots.Length || !ReferenceEquals(_roots[slot], task))
+                throw new InvalidOperationException("Ready token belongs to a different queue or task.");
+            return true;
+        }
 
         public void Enqueue(FiberTask task)
         {
-            if (task.ReadySlot != -1) throw new InvalidOperationException("Duplicate ready token.");
             if (_roots.Length == Count) Array.Resize(ref _roots, Math.Max(8, Count * 2));
-            var slot = fk_ready_push(_handle);
+            var slot = fk_ready_push(_handle, task.NativeState);
+            if (slot < 0) throw new InvalidOperationException("Rust rejected ready token admission.");
             _roots[slot] = task;
-            task.ReadySlot = slot;
             Count++;
             _start = -1;
         }
@@ -117,7 +128,6 @@ public partial class KernelScheduler
         {
             var task = _roots[slot]!;
             _roots[slot] = null;
-            task.ReadySlot = -1;
             Count--;
             return task;
         }
@@ -139,7 +149,6 @@ public partial class KernelScheduler
 
         public void Clear()
         {
-            foreach (var task in this) task.ReadySlot = -1;
             fk_ready_clear(_handle);
             Array.Clear(_roots);
             _start = -1;
@@ -196,7 +205,7 @@ public partial class KernelScheduler
                 if (!fk_ready_take(_handle, ptr, (nuint)positions.Length))
                     throw new InvalidOperationException("Invalid ready queue selection.");
             _start = -1;
-            foreach (var slot in positions) Release(slot).IsReadyQueued = false;
+            foreach (var slot in positions) Release(slot);
         }
 
         public Enumerator GetEnumerator() => new(Snapshot(), _roots);
@@ -228,4 +237,3 @@ public partial class KernelScheduler
 #endif
     }
 }
-#endif

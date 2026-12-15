@@ -16,13 +16,19 @@ public partial class FiberTask
     internal int PlannedCpu { get; set; } = -1;
     internal long RrUsedNs { get; set; }
     internal bool RetainRealtimePosition { get; set; }
-#if FIBER_NATIVE_KERNEL
-    internal int ReadySlot { get; set; } = -1;
-#endif
     internal long ReadyOrder { get; set; }
     internal long ReadySince { get; set; }
     internal bool InteractiveSelection { get; set; }
     internal bool IsRealtime => Policy is LinuxConstants.SCHED_FIFO or LinuxConstants.SCHED_RR;
+
+    // Only the scheduler owner claims a dequeued token. Native peer
+    // execution uses a separate, generation-checked lease until join.
+    internal bool TryClaimReady()
+    {
+        if (NativeTask.fk_task_claim_ready(NativeState) == 0) return false;
+        RetainRealtimePosition = IsRealtime;
+        return true;
+    }
 
     internal void InheritScheduling(FiberTask parent)
     {

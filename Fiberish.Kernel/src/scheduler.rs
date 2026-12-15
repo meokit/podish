@@ -1,11 +1,17 @@
 //! One run queue per scheduler. The owner serializes admission, selection and
 //! removal. Only root slots cross the ABI, never managed pointers or TIDs.
+use crate::task::Task;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicI32, Ordering},
+    Arc,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Candidate {
+    generation: u64,
     order: i64,
     since: i64,
     allowed: u64,
@@ -71,10 +77,61 @@ fn plan(items: &mut [Candidate], now: i64, cpus: u32) {
     items.sort_unstable_by_key(|c| (c.cpu < 0, Reverse(c.rank), c.order, c.sequence));
 }
 
+// Keep order separate from token ownership. A detached task's TID and
+// managed root may be recycled independently of outstanding observations.
+struct ReadyToken {
+    generation: u64,
+    membership: Arc<AtomicI32>,
+}
+
+impl Drop for ReadyToken {
+    fn drop(&mut self) {
+        self.membership.store(-1, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 pub struct ReadyQueue {
     slots: VecDeque<i32>,
+    tokens: Vec<Option<ReadyToken>>,
     free: Vec<i32>,
+    last_generation: u64,
+}
+
+impl ReadyQueue {
+    fn push(&mut self, membership: &Arc<AtomicI32>) -> i32 {
+        let Some(generation) = self.last_generation.checked_add(1) else {
+            return -1;
+        };
+        let slot = match self.free.last() {
+            Some(&slot) => slot,
+            None => match i32::try_from(self.tokens.len()) {
+                Ok(slot) => slot,
+                Err(_) => return -1,
+            },
+        };
+        // Only one queue can admit this exact task, including across schedulers.
+        if membership
+            .compare_exchange(-1, slot, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return -1;
+        }
+        if self.free.pop().is_none() {
+            self.tokens.push(None);
+        }
+        self.last_generation = generation;
+        self.tokens[slot as usize] = Some(ReadyToken {
+            generation,
+            membership: membership.clone(),
+        });
+        self.slots.push_back(slot);
+        slot
+    }
+
+    fn generation(&self, slot: i32) -> u64 {
+        self.tokens[slot as usize].as_ref().unwrap().generation
+    }
 }
 
 #[no_mangle]
@@ -90,14 +147,13 @@ pub unsafe extern "C" fn fk_ready_drop(queue: *mut ReadyQueue) {
 #[no_mangle]
 pub extern "C" fn fk_ready_clear(queue: &mut ReadyQueue) {
     queue.slots.clear();
+    queue.tokens.clear();
     queue.free.clear();
 }
 
 #[no_mangle]
-pub extern "C" fn fk_ready_push(queue: &mut ReadyQueue) -> i32 {
-    let slot = queue.free.pop().unwrap_or(queue.slots.len() as i32);
-    queue.slots.push_back(slot);
-    slot
+pub extern "C" fn fk_ready_push(queue: &mut ReadyQueue, task: &Task) -> i32 {
+    queue.push(&task.ready_slot)
 }
 
 #[no_mangle]
@@ -105,6 +161,7 @@ pub extern "C" fn fk_ready_pop(queue: &mut ReadyQueue) -> i32 {
     let Some(slot) = queue.slots.pop_front() else {
         return -1;
     };
+    queue.tokens[slot as usize] = None;
     queue.free.push(slot);
     slot
 }
@@ -123,6 +180,7 @@ pub unsafe extern "C" fn fk_ready_snapshot(
     let items = std::slice::from_raw_parts_mut(ptr, count);
     for (item, &slot) in items.iter_mut().zip(&queue.slots) {
         item.slot = slot;
+        item.generation = queue.generation(slot);
     }
     true
 }
@@ -140,7 +198,7 @@ pub unsafe extern "C" fn fk_ready_order(
     }
     let items = std::slice::from_raw_parts_mut(ptr, count);
     for (i, (item, &slot)) in items.iter_mut().zip(&queue.slots).enumerate() {
-        if item.slot != slot {
+        if item.slot != slot || item.generation != queue.generation(slot) {
             return false;
         }
         // Slot reuse must never influence equal-rank FIFO order.
@@ -179,6 +237,7 @@ pub unsafe extern "C" fn fk_ready_take(
         let take = positions.get(selected) == Some(&index);
         if take {
             positions[selected] = slot;
+            queue.tokens[slot as usize] = None;
             queue.free.push(slot);
             selected += 1;
         }
@@ -218,6 +277,68 @@ pub unsafe extern "C" fn fk_inherit(ranks: *mut i32, count: usize, edges: *const
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn push(queue: &mut ReadyQueue) -> i32 {
+        queue.push(&Arc::new(AtomicI32::new(-1)))
+    }
+
+    #[test]
+    fn membership_lasts_until_release_and_stale_snapshots_cannot_match_recycled_slots() {
+        use crate::task::{fk_task_new, fk_task_ready_slot, Process};
+        let process = Process::default();
+        let new_task = || unsafe { Box::from_raw(fk_task_new(&process, 17)) };
+        let task = new_task();
+        let replacement = new_task();
+        let mut a = ReadyQueue::default();
+        let mut b = ReadyQueue::default();
+        assert_eq!(fk_ready_push(&mut a, &task), 0);
+        assert_eq!(fk_ready_push(&mut a, &task), -1);
+        assert_eq!(fk_ready_push(&mut b, &task), -1);
+        assert_eq!(fk_task_ready_slot(&task), 0);
+        let mut snapshot = Candidate::default();
+        unsafe { assert!(fk_ready_snapshot(&a, &mut snapshot, 1)) };
+        assert_eq!(fk_ready_pop(&mut a), 0);
+        assert_eq!(fk_task_ready_slot(&task), -1);
+        assert_eq!(fk_ready_push(&mut a, &replacement), 0);
+        unsafe { assert!(!fk_ready_order(&mut a, &mut snapshot, 1, 0, 1)) };
+        fk_ready_clear(&mut a);
+        assert_eq!(fk_task_ready_slot(&replacement), -1);
+        assert_eq!(fk_ready_push(&mut a, &task), 0);
+        unsafe { assert!(!fk_ready_order(&mut a, &mut snapshot, 1, 0, 1)) };
+        drop(a);
+        assert_eq!(fk_task_ready_slot(&task), -1);
+        assert_eq!(fk_ready_push(&mut b, &task), 0);
+        drop(task);
+        assert_eq!(fk_ready_pop(&mut b), 0);
+    }
+
+    #[test]
+    fn simultaneous_admission_has_one_owner() {
+        let membership = Arc::new(AtomicI32::new(-1));
+        let start = std::sync::Barrier::new(4);
+        let mut queues = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut queue = ReadyQueue::default();
+                        start.wait();
+                        queue.push(&membership);
+                        queue
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(queues.iter().map(|q| q.slots.len()).sum::<usize>(), 1);
+        let q = queues.iter_mut().find(|q| !q.slots.is_empty()).unwrap();
+        let mut pos = 0;
+        unsafe { assert!(fk_ready_take(q, &mut pos, 1)) };
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+    }
+
     #[test]
     fn pinned_candidate_can_relocate_but_not_displace() {
         let mut items = [Candidate::default(); 4];
@@ -236,11 +357,11 @@ mod tests {
         let mut b = ReadyQueue::default();
         for queue in [&mut a, &mut b] {
             for i in 0..4 {
-                assert_eq!(fk_ready_push(queue), i);
+                assert_eq!(push(queue), i);
             }
         }
         assert_eq!(fk_ready_pop(&mut a), 0);
-        assert_eq!(fk_ready_push(&mut a), 0);
+        assert_eq!(push(&mut a), 0);
         let mut items = [Candidate::default(); 4];
         unsafe {
             assert!(fk_ready_snapshot(&a, items.as_mut_ptr(), 4));
@@ -255,14 +376,14 @@ mod tests {
         }
         assert_eq!(fk_ready_pop(&mut b), -1);
         fk_ready_clear(&mut a);
-        assert_eq!(fk_ready_push(&mut a), 0);
+        assert_eq!(push(&mut a), 0);
     }
 
     #[test]
     fn take_validates_before_releasing_and_preserves_skipped_tasks() {
         let mut queue = ReadyQueue::default();
         for _ in 0..6 {
-            fk_ready_push(&mut queue);
+            push(&mut queue);
         }
         for mut invalid in [[0, 0], [-1, 2], [1, 6], [2, 1]] {
             unsafe { assert!(!fk_ready_take(&mut queue, invalid.as_mut_ptr(), 2)) };
@@ -276,7 +397,7 @@ mod tests {
         assert_eq!(fk_ready_pop(&mut queue), -1);
         let mut slots = [0; 7];
         for slot in &mut slots {
-            *slot = fk_ready_push(&mut queue);
+            *slot = push(&mut queue);
         }
         slots.sort_unstable();
         assert_eq!(slots, [0, 1, 2, 3, 4, 5, 6]);

@@ -316,6 +316,28 @@ public class KernelSchedulerTests
 #endif
 
     [Fact]
+    public void OnlyOneDispatchCanClaimADequeuedTaskAndLateWakeCannotReviveIt()
+    {
+        using var kernel = new KernelScheduler();
+        var task = new FiberTask(101, CreateMockProcess(100), new MockEngine(), kernel);
+        Assert.False(task.TryClaimReady());
+        Assert.Same(task, TryDequeueTask(kernel));
+        Assert.True(task.TryClaimReady());
+        Assert.False(task.TryClaimReady());
+        Assert.Equal(FiberTaskStatus.Running, task.Status);
+
+        task.Status = FiberTaskStatus.Waiting;
+        kernel.Schedule(task);
+        Assert.Same(task, TryDequeueTask(kernel));
+        Assert.True(task.TryClaimReady());
+        task.Status = FiberTaskStatus.Terminated;
+        kernel.Schedule(task);
+        Assert.Equal(FiberTaskStatus.Terminated, task.Status);
+        Assert.False(task.IsReadyQueued);
+        Assert.Null(TryDequeueTask(kernel));
+    }
+
+    [Fact]
     public void ReadyTokensSurviveTidReuseAndCheckpointReordering()
     {
         using var kernel = new KernelScheduler();

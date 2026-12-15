@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
@@ -92,4 +91,3 @@ internal sealed class NativeRegistry<T> where T : class
         public void Dispose() { }
     }
 }
-#endif

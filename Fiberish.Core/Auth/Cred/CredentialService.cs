@@ -76,26 +76,10 @@ public static class CredentialService
 
     public static void CopyCredentials(Process source, Process destination)
     {
-#if FIBER_NATIVE_KERNEL
         NativeProcess.fk_credentials_read(source.NativeState, out var credentials);
         NativeProcess.fk_credentials_commit(destination.NativeState, credentials, out _);
-#else
-        destination.UID = source.UID;
-        destination.EUID = source.EUID;
-        destination.SUID = source.SUID;
-        destination.FSUID = source.FSUID;
-
-        destination.GID = source.GID;
-        destination.EGID = source.EGID;
-        destination.SGID = source.SGID;
-        destination.FSGID = source.FSGID;
-
-#endif
         destination.SupplementaryGroups.Clear();
         destination.SupplementaryGroups.AddRange(source.SupplementaryGroups);
-#if !FIBER_NATIVE_KERNEL
-        destination.Umask = source.Umask;
-#endif
         destination.KeepCapabilities = source.KeepCapabilities;
         destination.UseLinuxCapabilityTransitions = source.UseLinuxCapabilityTransitions;
         destination.StrictIdentityCapabilities = source.StrictIdentityCapabilities;
@@ -111,7 +95,6 @@ public static class CredentialService
 
     public static Cred Get(Process process)
     {
-#if FIBER_NATIVE_KERNEL
         NativeProcess.fk_credentials_read(process.NativeState, out var c);
         return new Cred
         {
@@ -119,26 +102,10 @@ public static class CredentialService
             Rgid = c.Gid.Real, Egid = c.Gid.Effective, Sgid = c.Gid.Saved, Fsgid = c.Gid.Fs,
             Groups = new GroupInfo(process.SupplementaryGroups), Umask = c.Umask
         };
-#else
-        return new Cred
-        {
-            Ruid = process.UID,
-            Euid = process.EUID,
-            Suid = process.SUID,
-            Fsuid = process.FSUID,
-            Rgid = process.GID,
-            Egid = process.EGID,
-            Sgid = process.SGID,
-            Fsgid = process.FSGID,
-            Groups = new GroupInfo(process.SupplementaryGroups),
-            Umask = process.Umask
-        };
-#endif
     }
 
     public static void Commit(Process process, Cred cred)
     {
-#if FIBER_NATIVE_KERNEL
         var next = new NativeCredentials
         {
             Uid = new(cred.Ruid, cred.Euid, cred.Suid, cred.Fsuid),
@@ -148,25 +115,8 @@ public static class CredentialService
         NativeProcess.fk_credentials_commit(process.NativeState, next, out var previous);
         var oldEffectiveUid = previous.Uid.Effective;
         var hadRootUid = previous.Uid.Real == 0 || oldEffectiveUid == 0 || previous.Uid.Saved == 0;
-#else
-        var oldEffectiveUid = process.EUID;
-        var hadRootUid = process.UID == 0 || process.EUID == 0 || process.SUID == 0;
-        process.UID = cred.Ruid;
-        process.EUID = cred.Euid;
-        process.SUID = cred.Suid;
-        process.FSUID = cred.Fsuid;
-
-        process.GID = cred.Rgid;
-        process.EGID = cred.Egid;
-        process.SGID = cred.Sgid;
-        process.FSGID = cred.Fsgid;
-
-#endif
         process.SupplementaryGroups.Clear();
         process.SupplementaryGroups.AddRange(cred.Groups.Groups);
-#if !FIBER_NATIVE_KERNEL
-        process.Umask = cred.Umask;
-#endif
         bool leavingRoot = hadRootUid && cred.Ruid != 0 && cred.Euid != 0 && cred.Suid != 0;
         if (leavingRoot && process.StrictIdentityCapabilities)
         {
@@ -279,7 +229,6 @@ public static class CredentialService
         return process.EUID == 0 || (rangeFiltered && HasIdentityCapabilityConstraint(process));
     }
 
-#if FIBER_NATIVE_KERNEL
     private enum IdOperation { Set, SetRe, SetRes, SetFs }
 
     // The scheduler owns credential changes. Rust validates the proposed values
@@ -317,217 +266,6 @@ public static class CredentialService
     public static int SetFsUid(Process process, int uid) => ChangeIds(process, false, IdOperation.SetFs, uid);
     public static int SetFsGid(Process process, int gid) => ChangeIds(process, true, IdOperation.SetFs, gid);
 
-#else
-    public static int SetUid(Process process, int uid)
-    {
-        if (uid < 0) return -(int)Errno.EINVAL;
-
-        var cred = Get(process);
-        if (CanChangeIdentity(process, Process.CapabilitySetUid))
-        {
-            cred.Ruid = uid;
-            cred.Euid = uid;
-            cred.Suid = uid;
-            cred.Fsuid = uid;
-            Commit(process, cred);
-            return 0;
-        }
-
-        if (uid == cred.Ruid || uid == cred.Suid)
-        {
-            cred.Euid = uid;
-            cred.Fsuid = uid;
-            Commit(process, cred);
-            return 0;
-        }
-
-        return -(int)Errno.EPERM;
-    }
-
-    public static int SetGid(Process process, int gid)
-    {
-        if (gid < 0) return -(int)Errno.EINVAL;
-
-        var cred = Get(process);
-        if (CanChangeIdentity(process, Process.CapabilitySetGid))
-        {
-            cred.Rgid = gid;
-            cred.Egid = gid;
-            cred.Sgid = gid;
-            cred.Fsgid = gid;
-            Commit(process, cred);
-            return 0;
-        }
-
-        if (gid == cred.Rgid || gid == cred.Sgid)
-        {
-            cred.Egid = gid;
-            cred.Fsgid = gid;
-            Commit(process, cred);
-            return 0;
-        }
-
-        return -(int)Errno.EPERM;
-    }
-
-    public static int SetReUid(Process process, int ruid, int euid)
-    {
-        var cred = Get(process);
-        var privileged = CanChangeIdentity(process, Process.CapabilitySetUid);
-        var oldRuid = cred.Ruid;
-
-        if (ruid < -1 || euid < -1) return -(int)Errno.EINVAL;
-        // Validate both IDs against the original credential before mutating
-        // either one: setreuid(other, old_ruid) is a legal unprivileged swap.
-        if (!privileged)
-        {
-            if (ruid != -1 && !MatchesAnyUid(cred, ruid)) return -(int)Errno.EPERM;
-            if (euid != -1 && !MatchesAnyUid(cred, euid)) return -(int)Errno.EPERM;
-        }
-
-        if (ruid != -1) cred.Ruid = ruid;
-        if (euid != -1)
-        {
-            cred.Euid = euid;
-            cred.Fsuid = euid;
-        }
-
-        // setreuid(2): the saved UID follows the new effective UID only when
-        // the real UID changes or the effective UID changes away from the old
-        // real UID. Privilege alone must not overwrite it.
-        if ((ruid != -1 && ruid != oldRuid) || (euid != -1 && euid != oldRuid))
-            cred.Suid = cred.Euid;
-
-        Commit(process, cred);
-        return 0;
-    }
-
-    public static int SetReGid(Process process, int rgid, int egid)
-    {
-        var cred = Get(process);
-        var privileged = CanChangeIdentity(process, Process.CapabilitySetGid);
-        var oldRgid = cred.Rgid;
-
-        if (rgid < -1 || egid < -1) return -(int)Errno.EINVAL;
-        if (!privileged)
-        {
-            if (rgid != -1 && !MatchesAnyGid(cred, rgid)) return -(int)Errno.EPERM;
-            if (egid != -1 && !MatchesAnyGid(cred, egid)) return -(int)Errno.EPERM;
-        }
-
-        if (rgid != -1) cred.Rgid = rgid;
-        if (egid != -1)
-        {
-            cred.Egid = egid;
-            cred.Fsgid = egid;
-        }
-
-        if ((rgid != -1 && rgid != oldRgid) || (egid != -1 && egid != oldRgid))
-            cred.Sgid = cred.Egid;
-
-        Commit(process, cred);
-        return 0;
-    }
-
-    public static int SetResUid(Process process, int ruid, int euid, int suid)
-    {
-        var cred = Get(process);
-        var privileged = CanChangeIdentity(process, Process.CapabilitySetUid, rangeFiltered: true);
-        if (privileged && process.StrictIdentityCapabilities && process.EUID != 0 &&
-            !DelegatedIdentityIdsAllowed(process, ruid, euid, suid))
-            return -(int)Errno.EPERM;
-
-        if (ruid != -1)
-        {
-            if (ruid < 0) return -(int)Errno.EINVAL;
-            if (!privileged && !MatchesAnyUid(cred, ruid)) return -(int)Errno.EPERM;
-            cred.Ruid = ruid;
-        }
-
-        if (euid != -1)
-        {
-            if (euid < 0) return -(int)Errno.EINVAL;
-            if (!privileged && !MatchesAnyUid(cred, euid)) return -(int)Errno.EPERM;
-            cred.Euid = euid;
-            cred.Fsuid = euid;
-        }
-
-        if (suid != -1)
-        {
-            if (suid < 0) return -(int)Errno.EINVAL;
-            if (!privileged && !MatchesAnyUid(cred, suid)) return -(int)Errno.EPERM;
-            cred.Suid = suid;
-        }
-
-        Commit(process, cred);
-        return 0;
-    }
-
-    public static int SetResGid(Process process, int rgid, int egid, int sgid)
-    {
-        var cred = Get(process);
-        var privileged = CanChangeIdentity(process, Process.CapabilitySetGid, rangeFiltered: true);
-        if (privileged && process.StrictIdentityCapabilities && process.EUID != 0 &&
-            !DelegatedIdentityIdsAllowed(process, rgid, egid, sgid))
-            return -(int)Errno.EPERM;
-
-        if (rgid != -1)
-        {
-            if (rgid < 0) return -(int)Errno.EINVAL;
-            if (!privileged && !MatchesAnyGid(cred, rgid)) return -(int)Errno.EPERM;
-            cred.Rgid = rgid;
-        }
-
-        if (egid != -1)
-        {
-            if (egid < 0) return -(int)Errno.EINVAL;
-            if (!privileged && !MatchesAnyGid(cred, egid)) return -(int)Errno.EPERM;
-            cred.Egid = egid;
-            cred.Fsgid = egid;
-        }
-
-        if (sgid != -1)
-        {
-            if (sgid < 0) return -(int)Errno.EINVAL;
-            if (!privileged && !MatchesAnyGid(cred, sgid)) return -(int)Errno.EPERM;
-            cred.Sgid = sgid;
-        }
-
-        Commit(process, cred);
-        return 0;
-    }
-
-    public static int SetFsUid(Process process, int uid)
-    {
-        var cred = Get(process);
-        var old = cred.Fsuid;
-
-        if (uid < 0) return old;
-        if (CanChangeIdentity(process, Process.CapabilitySetUid) || uid == cred.Ruid || uid == cred.Euid || uid == cred.Suid || uid == cred.Fsuid)
-        {
-            cred.Fsuid = uid;
-            Commit(process, cred);
-        }
-
-        return old;
-    }
-
-    public static int SetFsGid(Process process, int gid)
-    {
-        var cred = Get(process);
-        var old = cred.Fsgid;
-
-        if (gid < 0) return old;
-        if (CanChangeIdentity(process, Process.CapabilitySetGid) || gid == cred.Rgid || gid == cred.Egid || gid == cred.Sgid || gid == cred.Fsgid)
-        {
-            cred.Fsgid = gid;
-            Commit(process, cred);
-        }
-
-        return old;
-    }
-
-#endif
     public static int SetGroups(Process process, IReadOnlyList<int> groups)
     {
         var cred = Get(process);
@@ -553,13 +291,7 @@ public static class CredentialService
 
     public static int SetUmask(Process process, int newUmask)
     {
-#if FIBER_NATIVE_KERNEL
         return NativeProcess.fk_process_write(process.NativeState, NativeProcess.Field.Umask, newUmask & 0x1FF);
-#else
-        var old = process.Umask;
-        process.Umask = newUmask & 0x1FF;
-        return old;
-#endif
     }
 
     public static bool IsPrivileged(Cred cred)

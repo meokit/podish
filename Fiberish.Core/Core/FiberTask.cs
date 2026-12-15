@@ -63,17 +63,12 @@ public partial class FiberTask
     private readonly Lock _asyncSyscallCompletionGate = new();
     private readonly Lock _waitStateGate = new();
     private Action? _activeWaitContinuation;
-#if FIBER_NATIVE_KERNEL
     private long _activeWaitId => NativeTask.fk_wait_active(NativeState);
     private WakeReason _activeWaitReason
     {
         get => NativeTask.fk_wait_reason(NativeState);
         set => NativeTask.fk_wait_set(NativeState, _activeWaitId, value, 1);
     }
-#else
-    private long _activeWaitId;
-    private WakeReason _activeWaitReason;
-#endif
     private ulong _deferredSignalMaskRestore;
     private int _engineDisposed;
     private int _faultDiagnosticsDepth;
@@ -81,9 +76,6 @@ public partial class FiberTask
     private bool _hasPendingAsyncSyscallCompletion;
     private bool _yieldAfterFutexWake;
     private int _interactiveBurstBudget;
-#if !FIBER_NATIVE_KERNEL
-    private long _nextWaitTokenId;
-#endif
     private int _pageFaultDepth;
     private Exception? _pendingAsyncSyscallError;
     private int _pendingAsyncSyscallResult;
@@ -105,12 +97,7 @@ public partial class FiberTask
 
     public FiberTask(int tid, Process process, Engine cpu, KernelScheduler kernel)
     {
-#if FIBER_NATIVE_KERNEL
         NativeState = new NativeTask(process.NativeState, tid);
-#else
-        TID = tid;
-        PID = process.TGID;
-#endif
         Process = process;
         CommonKernel = kernel;
         kernel.AssertSchedulerThread();
@@ -138,28 +125,26 @@ public partial class FiberTask
 #endif
     }
 
-#if FIBER_NATIVE_KERNEL
     internal NativeTask NativeState { get; }
-    internal ulong FileTableKey => (ulong)(nuint)NativeState.DangerousGetHandle();
     public int TID => NativeState[NativeProcess.Field.TID];
     public int PID => NativeState[NativeProcess.Field.PID];
+#if FIBER_NATIVE_KERNEL
+    internal ulong FileTableKey => (ulong)(nuint)NativeState.DangerousGetHandle();
 #else
     // Guest TIDs can be recycled. Keep a stable, full-width key on Wasm32.
     private static long _nextTableKey;
     internal ulong FileTableKey { get; } = (ulong)Interlocked.Increment(ref _nextTableKey);
-    public int TID { get; }
-    public int PID { get; }
 #endif
     public Engine CPU { get; }
     public KernelScheduler CommonKernel { get; }
     public Action? Continuation { get; set; }
-    internal bool IsReadyQueued { get; set; }
+    internal int ReadySlot => NativeTask.fk_task_ready_slot(NativeState);
+    internal bool IsReadyQueued => ReadySlot >= 0;
     internal FiberTaskAsyncScope AsyncScope { get; }
     public bool IsRetiring => AsyncScope.IsClosing;
 
     public FiberTaskStatus Status
     {
-#if FIBER_NATIVE_KERNEL
         get => NativeTask.fk_task_status(NativeState);
         set
         {
@@ -168,16 +153,6 @@ public partial class FiberTask
             NativeTask.fk_task_set_status(NativeState, value);
         }
     }
-#else
-        get;
-        set
-        {
-            if (value == FiberTaskStatus.Running) RetainRealtimePosition = IsRealtime;
-            else if (value == FiberTaskStatus.Waiting) RetainRealtimePosition = false;
-            field = value;
-        }
-    } = FiberTaskStatus.Ready;
-#endif
 
     public Process Process { get; }
 
@@ -357,13 +332,7 @@ public partial class FiberTask
     {
         lock (_waitStateGate)
         {
-#if FIBER_NATIVE_KERNEL
             var waitId = NativeTask.fk_wait_begin(NativeState);
-#else
-            var waitId = ++_nextWaitTokenId;
-            _activeWaitId = waitId;
-            _activeWaitReason = WakeReason.None;
-#endif
             _activeWaitContinuation = null;
             return new WaitToken(this, waitId);
         }
@@ -443,14 +412,7 @@ public partial class FiberTask
         Action? continuationToRun = null;
         lock (_waitStateGate)
         {
-#if FIBER_NATIVE_KERNEL
             if (!ReferenceEquals(token.Owner, this) || NativeTask.fk_wait_set(NativeState, token.Id, reason, 0) == 0) return false;
-#else
-            if (!token.Matches(this, _activeWaitId)) return false;
-            if (_activeWaitReason != WakeReason.None) return false;
-
-            _activeWaitReason = reason;
-#endif
             if (_activeWaitContinuation != null)
             {
                 continuationToRun = _activeWaitContinuation;
@@ -474,14 +436,7 @@ public partial class FiberTask
         Action? continuationToRun = null;
         lock (_waitStateGate)
         {
-#if FIBER_NATIVE_KERNEL
             if (NativeTask.fk_wait_set(NativeState, _activeWaitId, reason, 0) == 0) return false;
-#else
-            if (_activeWaitId == 0) return false;
-            if (_activeWaitReason != WakeReason.None) return false;
-
-            _activeWaitReason = reason;
-#endif
             if (_activeWaitContinuation != null)
             {
                 continuationToRun = _activeWaitContinuation;
@@ -594,16 +549,8 @@ public partial class FiberTask
                 _signalWaitKind = SignalWaitKind.None;
             }
 
-#if FIBER_NATIVE_KERNEL
             _activeWaitContinuation = null;
             return NativeTask.fk_wait_complete(NativeState, token.Id);
-#else
-            var reason = _activeWaitReason;
-            _activeWaitContinuation = null;
-            _activeWaitReason = WakeReason.None;
-            _activeWaitId = 0;
-            return reason;
-#endif
         }
     }
 

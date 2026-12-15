@@ -1,7 +1,10 @@
 //! The runtime owns one SafeHandle per process/task. A task holds an Arc to
 //! its process so late completions cannot observe a recycled process ID.
 use crate::lane_status::LaneStatus;
-use std::sync::{atomic::Ordering, Arc, Mutex, RwLock};
+use std::sync::{
+    atomic::{AtomicI32, Ordering},
+    Arc, Mutex, RwLock,
+};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,7 @@ struct ProcessState {
 #[derive(Default)]
 pub struct Process(Arc<RwLock<ProcessState>>);
 impl Process {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn credentials(&self) -> Credentials {
         self.0.read().unwrap().credentials
     }
@@ -51,6 +55,9 @@ pub struct Task {
     tid: i32,
     pid: i32,
     pub(crate) status: LaneStatus,
+    // A wake can reuse an existing token even while status is Waiting.
+    // The queue retains this cell independently of the task handle.
+    pub(crate) ready_slot: Arc<AtomicI32>,
     wait: Mutex<Wait>,
 }
 
@@ -71,12 +78,30 @@ pub extern "C" fn fk_task_new(process: &Process, tid: i32) -> *mut Task {
         tid,
         pid: process.0.read().unwrap().tgid,
         status: LaneStatus::default(),
+        ready_slot: Arc::new(AtomicI32::new(-1)),
         wait: Mutex::default(),
     }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn fk_task_drop(ptr: *mut Task) {
     drop(Box::from_raw(ptr));
+}
+
+#[no_mangle]
+pub extern "C" fn fk_task_ready_slot(task: &Task) -> i32 {
+    task.ready_slot.load(Ordering::Acquire)
+}
+// The queue owner serializes wake and dispatch. A detached token may
+// have been replaced while the scheduler prepared another member of a
+// cohort. Never claim a task already scheduled for a later turn.
+#[no_mangle]
+pub extern "C" fn fk_task_make_ready(task: &Task) -> i32 {
+    i32::from(task.status.make_ready())
+}
+
+#[no_mangle]
+pub extern "C" fn fk_task_claim_ready(task: &Task) -> i32 {
+    i32::from(fk_task_ready_slot(task) < 0 && task.status.claim_ready())
 }
 
 #[no_mangle]
@@ -292,12 +317,12 @@ pub struct Limit {
 }
 
 #[no_mangle]
-pub extern "C" fn fk_limits_write(process: &Process, resource: i32, limit: Limit) -> i32 {
+pub extern "C" fn fk_limits_write(process: &Process, resource: i32, limit: &Limit) -> i32 {
     if limit.soft > limit.hard {
         return 0;
     }
     if let Some(slot) = process.0.write().unwrap().limits.get_mut(resource as usize) {
-        *slot = limit;
+        *slot = *limit;
         return 1;
     }
     0
@@ -364,6 +389,36 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn owner_claim_requires_dequeue_and_cannot_revive_retired_tasks() {
+        use crate::scheduler::{fk_ready_pop, fk_ready_push, ReadyQueue};
+        let task = unsafe { Box::from_raw(fk_task_new(&Process::default(), 9)) };
+        let mut queue = ReadyQueue::default();
+        assert_eq!(fk_ready_push(&mut queue, &task), 0);
+        assert_eq!(fk_task_claim_ready(&task), 0);
+        assert_eq!(fk_ready_pop(&mut queue), 0);
+        std::thread::scope(|scope| {
+            let claims: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| fk_task_claim_ready(&task)))
+                .collect();
+            assert_eq!(
+                claims.into_iter().map(|c| c.join().unwrap()).sum::<i32>(),
+                1
+            );
+        });
+        assert!(task.status.park());
+        assert_eq!(fk_task_claim_ready(&task), 0);
+        assert_eq!(fk_task_make_ready(&task), 1);
+        assert_eq!(fk_task_claim_ready(&task), 1);
+        assert_eq!(fk_task_make_ready(&task), 1);
+        for status in [3, 4] {
+            fk_task_set_status(&task, status);
+            assert_eq!(fk_task_make_ready(&task), 0);
+            assert_eq!(fk_task_claim_ready(&task), 0);
+            assert_eq!(fk_task_status(&task), status);
+        }
+    }
+
     #[test]
     fn late_wake_cannot_win_next_wait() {
         let process = Process::default();

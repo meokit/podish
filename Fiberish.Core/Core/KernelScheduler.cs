@@ -49,29 +49,18 @@ public partial class KernelScheduler : IDisposable
         });
 
     // Process Management
-#if FIBER_NATIVE_KERNEL
     private readonly NativeRegistry<Process> _processes = new();
-#else
-    private readonly Dictionary<int, Process> _processes = [];
-#endif
 
-#if FIBER_NATIVE_KERNEL
     private readonly NativeReadyQueue _runQueue = new();
     // Before Run binds the owner, several producers may all observe
     // IsSchedulerThread == true. Serialize their admissions with the bind.
     private readonly Lock _readyStartupGate = new();
-#else
-    private readonly Queue<FiberTask> _runQueue = new();
-#endif
+
     // At most one guest slice can request this cooperative handoff.
     private FiberTask? _deferredFutexWaker;
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly KernelSyncContext _synchronizationContext;
-#if FIBER_NATIVE_KERNEL
     private readonly NativeRegistry<FiberTask> _tasks = new();
-#else
-    private readonly Dictionary<int, FiberTask> _tasks = [];
-#endif
     private readonly TimeWheel _timerSystem = new();
     private readonly AutoResetEvent _wakeSignal = new(false);
     private readonly HighResolutionWait _preciseWait = new();
@@ -83,11 +72,7 @@ public partial class KernelScheduler : IDisposable
     private bool _synchronousBrowserHostRun;
 #endif
     private int _cooperativeHostOperations;
-#if FIBER_NATIVE_KERNEL
     private int _nextTaskId { get => _tasks.LastId; set => _tasks.LastId = value; }
-#else
-    private int _nextTaskId;
-#endif
     private int _ownerThreadId;
     private long _runStartTick;
     private int _waitingForWake;
@@ -153,9 +138,7 @@ public partial class KernelScheduler : IDisposable
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
         ReleaseGuestRoundStop();
 #endif
-#if FIBER_NATIVE_KERNEL
         _runQueue.Dispose();
-#endif
         _preciseWait.Dispose();
         _wakeSignal.Dispose();
         GC.SuppressFinalize(this);
@@ -289,10 +272,8 @@ public partial class KernelScheduler : IDisposable
     private void BindOwnerThreadIfNeeded()
     {
         var currentThreadId = Environment.CurrentManagedThreadId;
-#if FIBER_NATIVE_KERNEL
         if (OwnerThreadId == currentThreadId) return;
         using var startup = _readyStartupGate.EnterScope();
-#endif
         var previous = Interlocked.CompareExchange(ref _ownerThreadId, currentThreadId, 0);
         if (previous != 0 && previous != currentThreadId)
             throw new InvalidOperationException(
@@ -318,18 +299,12 @@ public partial class KernelScheduler : IDisposable
         AssertSchedulerThread();
         p.BindScheduler(this);
         _processes[p.TGID] = p;
-#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-        PublishProcess(p.TGID, p);
-#endif
     }
 
     public void RegisterTask(FiberTask t)
     {
         AssertSchedulerThread();
         _tasks[t.TID] = t;
-#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-        PublishTask(t.TID, t);
-#endif
 
         ScheduleLocal(t);
     }
@@ -337,11 +312,7 @@ public partial class KernelScheduler : IDisposable
     public Process? GetProcess(int pid)
     {
 #if FIBER_AARCH64_SMP
-#if FIBER_NATIVE_KERNEL
         if (ParallelSyscallTask != null) return _processes.TryGetValue(pid, out var entry) ? entry : null;
-#else
-        if (ParallelSyscallTask != null) return Volatile.Read(ref _parallelRegistry).Processes.GetValueOrDefault(pid);
-#endif
 #endif
         AssertSchedulerThread();
         return _processes.TryGetValue(pid, out var p) ? p : null;
@@ -422,11 +393,7 @@ public partial class KernelScheduler : IDisposable
     public bool UnregisterProcess(int pid)
     {
         AssertSchedulerThread();
-        if (!_processes.Remove(pid)) return false;
-#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-        PublishProcess(pid, null);
-#endif
-        return true;
+        return _processes.Remove(pid);
     }
 
     public void CleanupDeadProcess(Process process)
@@ -559,11 +526,7 @@ public partial class KernelScheduler : IDisposable
     public FiberTask? GetTask(int tid)
     {
 #if FIBER_AARCH64_SMP
-#if FIBER_NATIVE_KERNEL
         if (ParallelSyscallTask != null) return _tasks.TryGetValue(tid, out var entry) ? entry : null;
-#else
-        if (ParallelSyscallTask != null) return Volatile.Read(ref _parallelRegistry).Tasks.GetValueOrDefault(tid);
-#endif
 #endif
         AssertSchedulerThread();
         return _tasks.TryGetValue(tid, out var t) ? t : null;
@@ -571,21 +534,13 @@ public partial class KernelScheduler : IDisposable
 
     private void RemoveRegisteredTask(int tid)
     {
-#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-        if (_tasks.Remove(tid)) PublishTask(tid, null);
-#else
         _tasks.Remove(tid);
-#endif
     }
 
     public int AllocateTaskId()
     {
         AssertSchedulerThread();
-#if FIBER_NATIVE_KERNEL
         return _tasks.Allocate();
-#else
-        return Interlocked.Increment(ref _nextTaskId);
-#endif
     }
 
     public void SetInitPid(int pid)
@@ -798,7 +753,6 @@ public partial class KernelScheduler : IDisposable
 
     private void EnqueueTask(FiberTask task)
     {
-#if FIBER_NATIVE_KERNEL
         var owner = OwnerThreadId;
         if (owner == 0)
         {
@@ -819,90 +773,35 @@ public partial class KernelScheduler : IDisposable
             EnqueueWorkItem(SchedulerWorkItem.ResumeTask(task), ShouldScheduleUrgent(task));
             return;
         }
-#else
-        AssertSchedulerThread();
-#endif
         EnqueueOwnedTask(task);
     }
 
     private void EnqueueOwnedTask(FiberTask task)
     {
-        if (task.Status == FiberTaskStatus.Terminated)
-            return;
-
-        if (task.IsRetiring)
+        if (task.IsRetiring || NativeTask.fk_task_make_ready(task.NativeState) == 0)
             return;
 
         // A signal or another event may encounter the just-yielded waker
         // during the ingress drain. Keep its one pending admission deferred.
-        if (ReferenceEquals(_deferredFutexWaker, task))
-        {
-            task.Status = FiberTaskStatus.Ready;
-            return;
-        }
+        if (ReferenceEquals(_deferredFutexWaker, task)) return;
 
 #if FIBER_AARCH64_SMP
         if (_soloAArch64Engine is { } engine && !ReferenceEquals(engine, task.CPU) && task.CPU.IsAArch64)
             engine.Yield();
 #endif
-        if (task.IsReadyQueued)
+        // A task may have returned to Waiting before its previous token
+        // was consumed. Reuse that token and signal the owner on every wake.
+        if (!_runQueue.Contains(task))
         {
-            // We allow stale queue entries: a task can already have a run-queue slot reserved
-            // and later transition back to Waiting before that slot is consumed. In that state
-            // IsReadyQueued only means "a dequeue token exists", not "the task is currently Ready".
-            //
-            // A fresh wakeup must still make forward progress, so if the task is no longer Ready
-            // we re-mark it as Ready and let the existing queue entry carry the wake. Skipping
-            // here would drop the wakeup entirely until some unrelated event re-schedules it.
-            if (task.Status != FiberTaskStatus.Ready)
-                task.Status = FiberTaskStatus.Ready;
-
-            if (!RunQueueContainsTask(task))
-            {
-                Logger.LogWarningDeferred(
-                    "Ready-queue token state drift detected for TID={Tid}: IsReadyQueued=true but task missing from run queue. Re-enqueuing.",
-                    $"{task.TID}");
-                EnqueueReadyTask(task);
-                AssertReadyQueueInvariant(task, "EnqueueTask.repair");
-                EnqueueWake();
-                return;
-            }
-
-            AssertReadyQueueInvariant(task, "EnqueueTask.reuse");
-            // The reserved queue token may already exist while the scheduler is asleep or spinning
-            // on unrelated work. Re-signal the scheduler so this wakeup cannot be lost.
-            EnqueueWake();
-            return;
+#if PODISH_BOOT_PROFILE
+            task.BootProfileReadySince = Stopwatch.GetTimestamp();
+#endif
+            StampReady(task, IsInteractiveDispatch(task));
+            _runQueue.Enqueue(task);
         }
 
-        task.IsReadyQueued = true;
-        task.Status = FiberTaskStatus.Ready;
-        EnqueueReadyTask(task);
-        AssertReadyQueueInvariant(task, "EnqueueTask.new");
-
+        AssertReadyQueueInvariant(task, nameof(EnqueueOwnedTask));
         EnqueueWake();
-    }
-
-    private void EnqueueReadyTask(FiberTask task)
-    {
-#if PODISH_BOOT_PROFILE
-        task.BootProfileReadySince = Stopwatch.GetTimestamp();
-#endif
-        StampReady(task, IsInteractiveDispatch(task));
-        _runQueue.Enqueue(task);
-    }
-
-    private bool RunQueueContainsTask(FiberTask task)
-    {
-#if FIBER_NATIVE_KERNEL
-        return _runQueue.Contains(task);
-#else
-        foreach (var queued in _runQueue)
-            if (ReferenceEquals(queued, task))
-                return true;
-
-        return false;
-#endif
     }
 
     private static bool IsForegroundTask(FiberTask? task)
@@ -1475,10 +1374,9 @@ public partial class KernelScheduler : IDisposable
                         if (TryRunMixedGuestRound(virtualCpus, task, interactiveDispatch)) continue;
                     }
 #endif
+                    if (!task.TryClaimReady()) continue;
                     if (interactiveDispatch)
                         task.ConsumeInteractiveBurstDispatch();
-
-                    task.Status = FiberTaskStatus.Running;
 
                     // Execute a slice
                     // We advance time based on how much work the task did
@@ -1871,11 +1769,9 @@ public partial class KernelScheduler : IDisposable
     {
         foregroundDispatch = false;
         if (!_runQueue.TryDequeue(out task)) return false;
+        // Popping the Rust token leaves task status untouched. Callers
+        // check for a stale wait or exit before running the task.
         foregroundDispatch = task.InteractiveSelection;
-
-        // The token can be stale. Callers check Status before execution.
-        task.IsReadyQueued = false;
-
         return true;
     }
 

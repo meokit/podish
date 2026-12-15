@@ -118,11 +118,7 @@ public partial class Process
         SUID = s.Suid; SGID = s.Sgid; FSUID = s.Fsuid; FSGID = s.Fsgid; SupplementaryGroups.AddRange(s.Groups);
         s.Effective.CopyTo(CapEffective, 0); s.Permitted.CopyTo(CapPermitted, 0); s.Inheritable.CopyTo(CapInheritable, 0);
         s.Bounding.CopyTo(CapBounding, 0);
-#if FIBER_NATIVE_KERNEL
         ResourceLimits.Replace(s.Limits);
-#else
-        s.Limits.CopyTo(ResourceLimits, 0);
-#endif
         UTS = s.Uts.Clone(); Umask = s.Umask;
         ParentDeathSignal = s.ParentDeathSignal; IsChildSubreaper = s.ChildSubreaper; Dumpable = s.Dumpable;
         NoNewPrivs = s.NoNewPrivs; KeepCapabilities = s.KeepCapabilities; UseLinuxCapabilityTransitions = s.LinuxCapabilityTransitions;
