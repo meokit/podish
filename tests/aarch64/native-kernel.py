@@ -11,6 +11,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 CASES = [
     ("native-kernel", ()),
+    ("native-host-io", ()),
     ("native-vfs-mm", ("/dev/shm",)),
     ("native-vfs-mm", ("/tmp",)),
     ("native-vfs-mm", ("/data",)),

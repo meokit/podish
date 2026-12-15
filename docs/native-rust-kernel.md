@@ -13,9 +13,9 @@ also runs in both builds. Native validates the address-space generation.
 Browser uses a per-VMA generation to avoid retrying unrelated reads.
 The [shared host I/O queue](../Fiberish.Kernel/src/io_queue.rs) owns
 admission, ordered dispatch and completions for
-[Browser OPFS](browser-rust-syscalls.md#silkfs-外置文件异步读取) and
-[Native SilkFS](../Fiberish.Core/VFS/NativeSilkPayloadReader.cs) software-cache
-misses. Each volume has 32 tickets, 16 active slots and a 64 KiB Rust buffer
+[Browser OPFS](browser-rust-syscalls.md#silkfs-外置文件异步读取),
+[Native SilkFS](../Fiberish.Core/VFS/NativeSilkPayloadReader.cs) in Software mode
+and [Native Hostfs](../Fiberish.Core/VFS/HostInode.NativeIo.cs). Each volume has 32 tickets, 16 active slots and a 64 KiB Rust buffer
 budget including undelivered results. Earlier reads of an inode may overlap.
 Any other operation on that inode waits for its predecessors, including a
 dispatched write whose task has exited. Other inodes can pass that barrier.
@@ -23,7 +23,7 @@ A busy backend keeps the original ticket queued until the next wakeup.
 
 The [scheduler adapter](../Fiberish.Core/Core/HostIoQueue.cs) borrows Rust
 buffers only during submission and polling. Each worker owns its bytes.
-On Native, the .NET thread pool opens and reads external payload files.
+On Native, four dedicated background threads serve all volumes in the process.
 A canceled read retains its physical slot until the worker reports completion.
 The scheduler checks the ticket before copying data. SilkFS and the pager
 check inode and mapping versions before publishing pages. The default Auto
@@ -44,10 +44,40 @@ before clearing dirty state. The [Rust flush policy](../Fiberish.Kernel/src/silk
 allows one more pass for a racing writer. Persistent dirty pages cause EIO
 and defer metadata publication until a later successful flush.
 
-Native currently queues reads only. Native Hostfs, writeback, SQLite calls
-and synchronous lifecycle paths can still occupy the scheduler thread.
-See [the OPFS guest test](browser-rust-syscalls.md#silkfs-外置文件异步写回)
-for the exact Browser coverage.
+### Dedicated Native I/O workers
+
+[NativeHostIoTransport](../Fiberish.Core/Core/NativeHostIoTransport.cs)
+starts the four threads on demand. Its process-wide queue holds up to 64
+waiting operations. If full, the transport leaves the ticket in the Rust
+queue and wakes affected schedulers when a worker frees a slot. The .NET
+adapter retains the original handle until physical completion. The worker
+only posts a reply to the owning scheduler. It never writes a guest buffer
+or calls into the Rust ticket table.
+
+* SilkFS Software mode uses the same operations as [Browser OPFS](browser-rust-syscalls.md#silkfs-外置文件异步写回).
+  Each Native worker opens the payload by inode number for one operation.
+  Close orders earlier calls on the inode. Volume shutdown drains issued
+  operations before the final synchronous writeback. Auto and HostMapped
+  continue to use the mapped backend.
+* On Hostfs, a scheduled vector read uses resident pages locally and
+  requests cold bytes from the original open file. A short read returns
+  its prefix. A mapped store or truncate can invalidate a pending reply.
+  Cold bytes are transient so that a subsequent mapping still aliases
+  the host file. For fsync and fdatasync the owner gathers mapped changes
+  and runs page writeback before a worker flushes the mapped windows and
+  the open handle. Unix retains the handle across unlink. Windows retains
+  shared state and verifies file identity on the transient handle.
+* Hostfs opens, writes, file-backed faults and metadata can still run on
+  the scheduler. SQLite transactions and synchronous lifecycle operations
+  remain potential stalls. The worker count bounds concurrency, so four
+  stalled host calls can delay new work on any volume.
+
+[Transport tests](../Fiberish.Tests/Core/NativeHostIoTransportTests.cs)
+exercise saturation, detached writes, cancellation and cross-file progress.
+[Hostfs tests](../Fiberish.Tests/VFS/HostfsPageCacheWritebackTests.cs) hold a
+flush open while reusing its fd for a different file, reading a short prefix
+and flushing the second file. [SilkFS tests](../Fiberish.Tests/VFS/NativeSilkPayloadReaderTests.cs)
+exercise promotion, resize, remount and worker errors.
 
 The [LayerFS index](../Fiberish.Kernel/src/layer_index.rs) assigns stable
 slots to normalized paths and indexes raw child names in insertion order.
@@ -539,6 +569,9 @@ unlink before mmap, private and shared faults after close, fork, COW,
 writeback and a partial unmap. After the CLI exits, the runner reopens the
 SilkFS database read-only with Python's sqlite3 module and verifies database
 integrity, foreign keys and that only the root inode remains.
+The [Hostfs guest](../tests/aarch64/native-host-io.c) reuses the pathname
+and descriptor number of an unlinked file, then checks readv, a short pread
+at EOF, shared position and independent contents through the surviving dup.
 The [cold-read guest](../tests/aarch64/native-silk-read.c) starts twice
 with software caching. The first boot persists a 24 KiB external file.
 The second boot checks separate pages via read, pread and mmap after

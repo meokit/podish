@@ -1044,7 +1044,7 @@ python3 "$D/extract.py" "$D/audio-probe/capture"
 | `Syscalls/SyscallHandlers.Select.cs:214`、SysVSemManager.cs:252,330–331 | 不改 | select 诊断耗时/semtimedop 相对等待；raw 起止同域 |
 | `Memory/{MonotonicTime,MemoryStatsSnapshot,AddressSpacePolicy}.cs` | 不改 | LRU、cache TTL、内存统计内部时间，非 guest 时钟 |
 | `VFS/FuseFileSystem.cs:174,180`、FuseDevice.cs:61,72,81,285 | 不改 | FUSE TTL/roundtrip 内部域 |
-| `VFS/BinderDeviceInode.cs:376`、BlockingHostOperationAwaitable.cs:152 | 不改 | profile/诊断时间，非 guest deadline |
+| `VFS/BinderDeviceInode.cs:376`、BlockingHostOperationDebug.cs:12 | 不改 | profile/诊断时间，非 guest deadline |
 | `Net/LoopbackNetNamespace.cs:850,953`、VFS/NetstackSocketInode.cs:1658,1686,1702、HostSocketProbeEngine.cs:174,637 | 不改 | smoltcp/host sockets polling 与内部 timeout，网络时间源一致且不作为 guest timestamp |
 | `Syscalls/SysVShmManager.cs:127,262,305,408,459,552`、SysVSemManager.cs:204,318,421,459,499,630；Filesystem.Utimes.cs:32；VFS/{DevPts,Structs,ProcFs}.cs | 不改 | IPC/文件 stat 时间戳是 realtime |
 | `Podish.Core/Graphics/KmsEglWindow.cs:95–98`、DesktopWaylandCompositor.cs:2176、BrowserAndroidDesktop.cs:72、BrowserExports.TunnelPump.cs:115 | 不改 | host physical timestamp 校验/动画时间/协议 origin 未指定的 wl_callback.done / smoltcp 内部时钟；实际 frame presentation guest timestamp 已在 Wayland 边界转换 |

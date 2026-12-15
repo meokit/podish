@@ -234,7 +234,7 @@ Native 另有 [SQLite 事务中止与硬链接恢复](../Fiberish.Tests/VFS/Silk
 
 [托管层](../Fiberish.SilkFS/SilkMetadataStore.cs)把目录操作、链接数和白化标记等编辑按顺序组成一条请求。回调只收集编辑，回调结束后才统一提交。名称、属性和内联数据按字节复制，区分空值与缺失记录。Rust 使用 rusqlite 完成连接管理、迁移、查询、提交和回滚。打开 OPFS 时先设置独占锁，再访问 schema。保持外键、WAL 和 `synchronous=FULL`，遇锁立即报错，避免在调度线程上睡眠重试。
 
-本批仍同步调用 Rust。后续会把整个事务交给存储执行器，等待期间只挂起发起请求的任务。当前 Browser SQLite 使用 `SQLITE_THREADSAFE=0`，同一份 SQLite 实例的初始化、事务和关闭都要在同一个执行线程完成。
+第 18 批接入的 [Native 专用线程](native-rust-kernel.md#dedicated-native-io-workers)处理 SilkFS 软件缓存的外置文件操作，以及 Hostfs 的冷读和刷盘。两端仍同步调用 Rust 的 SQLite 接口。第 19 批计划将整个事务交给存储线程，等待期间只挂起发起请求的任务。当前 Browser SQLite 使用 `SQLITE_THREADSAFE=0`，同一份 SQLite 实例的初始化、事务和关闭都要在同一个执行线程完成。
 
 [兼容性样本](../tests/storage/silkfs/generate.py)覆盖 v2 拒绝、v3 升级和 v4 事务中止。测试直接解压已提交的数据库样本。运行 `dotnet test Fiberish.SilkFS.Tests -c Release` 验证存储接口。上面的四次启动测试可交换新旧发布目录，验证相同 v4 卷在两版驱动之间重开。此处只验证格式兼容性。性能对照仍使用 `main`。
 
@@ -286,7 +286,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 18 批，为 Native SilkFS 和 Hostfs 接入有界的独立 I/O 线程，验证独立文件并行、短传输和 fd 复用。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 19 批，让存储线程持有 SQLite 连接和 VFS 句柄，以完整事务为单位提交。验证卷独占、WAL 恢复和提交后调用者退出。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

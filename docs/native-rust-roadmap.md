@@ -35,8 +35,9 @@ completion, VFS drivers and address-space changes.
 | 14 | [OverlayFS](browser-rust-syscalls.md#overlayfs-复制与重命名) shares Rust copy-up staging, whiteout state, marker decoding, rename validation and publication decisions | The owner still calls the upper driver, merges directory entries, rebinds open files and migrates mappings. Async lower reads release the namespace gate |
 | 15 | [SilkFS](browser-rust-syscalls.md#silkfs-元数据和持久化) shares Rust mount validation, orphan recovery plans, raw name indexes, link accounting, quota, payload selection and flush ordering | C# still holds the per-volume session gate and calls the payload driver. Batch 17 queues guest payload writeback |
 | 16a | [Rust SQLite store](browser-rust-syscalls.md#silkfs-和-rusqlite) owns connections, schema checks, migration, cached statements and complete metadata transactions | Metadata calls are synchronous. The managed adapter sends typed operations and decodes owned results. The emulator worker owns the OPFS metadata handles |
-| 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Native uses the .NET thread pool for these reads |
+| 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Batch 18 supplies dedicated Native workers |
 | 17 | [Queued OPFS mutations](browser-rust-syscalls.md#silkfs-外置文件异步写回) cover guest opens, writes, truncation, flush, explicit close and unlink. Rust orders barriers and retries redirtied pages | The scheduler submits requests and publishes state. SQLite, volume recovery and teardown can still block it |
+| 18 | [Dedicated Native workers](native-rust-kernel.md#dedicated-native-io-workers) run SilkFS Software payload I/O and Hostfs cold vector reads and durability barriers | Native Auto and HostMapped retain mapped I/O. Hostfs opens, writes and faults plus SQLite calls can still occupy the owner |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -86,16 +87,18 @@ removal verify the durable contents and the number of external files. This
 test establishes scheduler progress. The single Browser payload worker still
 processes requests in order, so a stalled operation can delay another OPFS file.
 
-Batch 18 moves Native SilkFS and Hostfs I/O to dedicated workers behind the
-[shared queue](../Fiberish.Kernel/src/io_queue.rs). Keep cache hits local,
-retain an open file identity across descriptor reuse and copy or pin the
-request bytes. Exercise parallel work on independent files while one worker
-is stalled. Keep an issued mutation ordered through completion even if its
-waiter exits. Measure queue delay, service time and scheduler wakeup separately.
+Batch 18 shares four [Native workers](../Fiberish.Core/Core/NativeHostIoTransport.cs)
+between volumes. [Hostfs tests](../Fiberish.Tests/VFS/HostfsPageCacheWritebackTests.cs)
+block the first file's flush and complete I/O on a second file after descriptor
+reuse. Keep the shared Rust queue's per-inode ordering when extending Hostfs
+writeback and file-backed faults in batch 20.
 
 Batch 19 moves SQLite transactions off the scheduler. The OPFS SQLite build
 is single-threaded, so a dedicated Browser executor must own all calls to
-that SQLite instance, including initialization and close.
+that SQLite instance, including initialization and close. Transfer an entire
+transaction to its owner. Cancel only before execution and preserve a committed
+result through task exit. Verify lock ownership and recovery with an interrupted
+WAL transaction on both platforms.
 Keep testing [SilkFS recovery](browser-rust-syscalls.md#silkfs-元数据和持久化)
 against a volume populated by the previous release.
 
