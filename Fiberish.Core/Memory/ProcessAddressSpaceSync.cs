@@ -392,7 +392,7 @@ internal static class ProcessAddressSpaceSync
         SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
     }
 
-    internal static void SyncMappedFile(VMAManager vmaManager, Engine engine, LinuxFile file, Process? process = null)
+    internal static void SyncMappedFile(VMAManager vmaManager, Engine engine, LinuxFile file, Process? process = null, bool captureOnly = false)
     {
         using var scope = EnterAddressSpaceScope(engine, process);
         var inode = file.OpenedInode;
@@ -400,7 +400,7 @@ internal static class ProcessAddressSpaceSync
         {
             using var snapshot = RentEngineSnapshot();
             FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
-            vmaManager.SyncMappedFile(file, snapshot.Engines);
+            vmaManager.SyncMappedFile(file, snapshot.Engines, captureOnly);
             return;
         }
 
@@ -409,7 +409,7 @@ internal static class ProcessAddressSpaceSync
         {
             using var snapshot = RentEngineSnapshot();
             FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
-            vmaManager.SyncMappedFile(file, snapshot.Engines.Count == 0 ? [engine] : snapshot.Engines);
+            vmaManager.SyncMappedFile(file, snapshot.Engines.Count == 0 ? [engine] : snapshot.Engines, captureOnly);
             return;
         }
 
@@ -420,11 +420,11 @@ internal static class ProcessAddressSpaceSync
             FillAddressSpaceEngineSnapshot(target, snapshot.Engines, snapshot.SeenStates, fallback);
             if (snapshot.Engines.Count == 0)
             {
-                target.SyncMappedFile(file, [engine]);
+                target.SyncMappedFile(file, [engine], captureOnly);
                 continue;
             }
 
-            target.SyncMappedFile(file, snapshot.Engines);
+            target.SyncMappedFile(file, snapshot.Engines, captureOnly);
         }
     }
 

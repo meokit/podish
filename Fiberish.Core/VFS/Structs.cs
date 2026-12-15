@@ -1560,6 +1560,24 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         if ((uint)writable < chunkLen) chunkLen = (uint)writable;
                     }
 
+                    if (task != null && this is SilkInode { UsesAsyncPayload: true } silk)
+                    {
+                        var start = updatePosition
+                            ? file.ResumeOffset(currentOffset, totalWritten, true, (long)Size)
+                            : currentOffset;
+                        var length = start < 0 || start >= preLimit ? 0 : (int)Math.Min((long)chunkLen, preLimit - start);
+                        var ready = silk.PrepareChunkAsync(task, start, length, (flags & 8) != 0);
+                        if (!ready.IsCompletedSuccessfully)
+                        {
+                            ptr = IntPtr.Zero;
+                            var error = await ready;
+                            if (error < 0) return FinalizeWriteResult(PartialIoResult(totalWritten, error));
+                            continue; // Both the source translation and position may have changed.
+                        }
+                        var status = ready.Result;
+                        if (status < 0) return FinalizeWriteResult(PartialIoResult(totalWritten, status));
+                    }
+
                     if (updatePosition && !file.TryBeginPosition())
                     {
                         if (!await PausePositionContention(task))
@@ -5027,6 +5045,7 @@ public class LinuxFile : IDisposable
     internal PipeInode? NamedPipe { get; set; }
     internal ulong FifoPeerGeneration { get; set; }
     internal bool SuppressCloseNotification { get; set; }
+    internal bool PayloadCloseHandled { get; set; }
     public int DebugId { get; }
     public string DebugOrigin { get; }
     private Lock? _positionGate;

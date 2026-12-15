@@ -48,11 +48,11 @@ public partial class SyscallManager
             FifoOpenFaultForTesting?.Invoke(FifoOpenCheckpoint.Attached);
             if (pipe.NeedsOpenPeer(file))
             {
-                var pending = new PendingFifoOpen(table, task, file, fd);
+                var pending = new PendingOpen(table, task, file, fd);
                 transferred = true;
-                return CompleteFifoOpen(pending, pipe);
+                return CompleteReservedOpen(pending, truncate: false);
             }
-            PublishFifo(table, file, fd);
+            PublishReservedOpen(table, file, fd);
             file = null;
             return ValueTask.FromResult(fd);
         }
@@ -65,91 +65,6 @@ public partial class SyscallManager
                 table.Unreserve(fd);
                 ReleaseFdTable(table, task.Process);
             }
-        }
-    }
-
-    private void PublishFifo(SharedFdTable table, LinuxFile file, int fd)
-    {
-        FifoOpenFaultForTesting?.Invoke(FifoOpenCheckpoint.BeforePublish);
-        table.PublishReserved(fd, file, (file.Flags & FileFlags.O_CLOEXEC) != 0);
-        try { InotifyEvents.RaiseChild(file.Dentry, file.OpenedInode, LinuxConstants.IN_OPEN); }
-        catch
-        {
-            table.Remove(fd);
-            throw;
-        }
-        file.SuppressCloseNotification = false;
-    }
-
-    private async ValueTask<int> CompleteFifoOpen(PendingFifoOpen pending, PipeInode pipe)
-    {
-        var task = pending.Task;
-        TaskAsyncOperationHandle? operation = null;
-        try
-        {
-            // A retiring task does not resume its async state machine. Register
-            // resource ownership separately so retirement still rolls back open.
-            if (!task.TryEnterAsyncOperation(null, out operation) || operation == null)
-                return -(int)Errno.ERESTARTSYS;
-            if (!operation.TryAddRegistration(pending)) return -(int)Errno.ERESTARTSYS;
-            var rc = await pending.StartWait(pipe);
-            if (rc != 0) return rc;
-            return pending.TryPublish(this) ? pending.Fd : -(int)Errno.ERESTARTSYS;
-        }
-        catch (Exception ex)
-        {
-            return MapSyscallExceptionToErrno(ex);
-        }
-        finally
-        {
-            operation?.TryCompleteWithoutScheduling();
-            pending.Dispose();
-        }
-    }
-
-    private sealed class PendingFifoOpen(SharedFdTable table,
-        FiberTask task, LinuxFile file, int fd) : ITaskAsyncRegistration
-    {
-        private readonly Lock _gate = new();
-        private SharedFdTable? _table = table;
-        private LinuxFile? _file = file;
-        public FiberTask Task { get; } = task;
-        public int Fd { get; } = fd;
-        public bool IsActive { get { lock (_gate) return _table != null; } }
-        public void Cancel() => Dispose();
-
-        public ValueTask<int> StartWait(PipeInode pipe)
-        {
-            lock (_gate)
-                return _file == null ? ValueTask.FromResult(-(int)Errno.ERESTARTSYS) : pipe.WaitForOpenPeer(_file, Task);
-        }
-
-        public bool TryPublish(SyscallManager manager)
-        {
-            lock (_gate)
-            {
-                if (_table == null || _file == null || Task.Exited || Task.IsRetiring) return false;
-                manager.PublishFifo(_table, _file, Fd);
-                _file = null; // descriptor table owns the reference
-                return true;
-            }
-        }
-
-        public void Dispose()
-        {
-            SharedFdTable? ownedTable;
-            LinuxFile? ownedFile;
-            lock (_gate)
-            {
-                ownedTable = _table;
-                if (ownedTable == null) return;
-                _table = null;
-                ownedFile = _file;
-                _file = null;
-            }
-            ownedFile?.Close();
-            ownedTable.Unreserve(Fd);
-            ReleaseFdTable(ownedTable, Task.Process);
         }
     }
 }

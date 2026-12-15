@@ -7,7 +7,7 @@ namespace Fiberish.VFS;
 internal sealed class NativeSilkSync : SafeHandleZeroOrMinusOneIsInvalid
 {
     [Flags]
-    internal enum Facts { File = 1, External = 2, Full = 4, Force = 8, MappingDirty = 16 }
+    internal enum Facts { File = 1, External = 2, Full = 4, Force = 8, MappingDirty = 16, RetryDirty = 32 }
     internal enum Step { Done, Pages, Windows, Payload, Metadata }
 
     internal NativeSilkSync() : base(true) => SetHandle(fk_silk_sync_new());

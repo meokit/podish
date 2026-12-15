@@ -671,6 +671,16 @@ public partial class SyscallManager
 
         try
         {
+            if (!isPathOnly && task != null && dentry?.Inode is SilkInode { UsesAsyncPayload: true })
+            {
+                if (createdHere && dentry.Parent?.Inode != null)
+                    InotifyEvents.Raise(dentry.Parent.Inode, LinuxConstants.IN_CREATE, dentry.Name.Bytes);
+                var silkFlags = (FileFlags)flags & ~FileFlags.O_TRUNC;
+                if (createdHere) silkFlags &= ~(FileFlags.O_CREAT | FileFlags.O_EXCL);
+                pending = sm.OpenSilkFile(dentry, silkFlags, mount ?? sm.RootMount!, task, !createdHere && wantTrunc);
+                return 0;
+            }
+
             if (!createdHere && wantTrunc && dentry?.Inode?.Type == InodeType.File)
             {
                 var truncateRc = dentry.Inode.Truncate(0, sm.CreateFileMutationContext(sm.CurrentSyscallEngine));
@@ -1130,30 +1140,36 @@ public partial class SyscallManager
         // IN_CLOSE happens when the last reference to the open file description goes
         // away, which LinuxFile.Close reports; closing one dup'd descriptor must not.
         var task = engine.Owner as FiberTask;
-#if FIBER_NATIVE_KERNEL
-        if (task != null)
+        if (task == null) return TryFreeFD((int)a1) ? 0 : -(int)Errno.EBADF;
+        if (!FileIoLease.TryAcquire(this, (int)a1, out var file, out var lease, task)) return -(int)Errno.EBADF;
+        SilkInode silk;
+        int result;
+        try
         {
-            if (!FileIoLease.TryAcquire(this, (int)a1, out var file, out var lease, task)) return -(int)Errno.EBADF;
-            try
-            {
-                // Do not remove a replacement published after this description was pinned.
-                if (!TryFreeMatchingFD((int)a1, file!, task)) return -(int)Errno.EBADF;
-                if (file!.OpenedInode is FuseInode inode)
-                    return await lease.Complete(inode.FlushAsync(task, file), task);
+            // The descriptor is reusable as soon as it is removed. Its last
+            // reference stays pinned until the original file finishes I/O.
+            if (!TryFreeMatchingFD((int)a1, file!, task)) return -(int)Errno.EBADF;
+            if (file!.OpenedInode is FuseInode inode)
+                return await lease.Complete(inode.FlushAsync(task, file), task);
+            if (file.ReferenceCount != 1 || file.OpenedInode is not SilkInode { UsesAsyncPayload: true } target)
                 return 0;
-            }
-            finally { lease.Dispose(); }
+            silk = target;
+            result = await lease.Complete(CloseSilkAsync(task, file, silk), task);
         }
-#else
-        if (task != null && GetFD((int)a1, task) is { OpenedInode: FuseInode inode } file)
-        {
-            using var lease = new FileIoLease(file);
-            if (!TryFreeFD((int)a1, task)) return -(int)Errno.EBADF;
-            return await lease.Complete(inode.FlushAsync(task, file), task);
-        }
-#endif
-        if (!TryFreeFD((int)a1)) return -(int)Errno.EBADF;
-        return 0;
+        finally { lease.Dispose(); }
+
+        // Last release can finalize an unlinked inode, including O_TMPFILE.
+        var remove = await silk.DrainRemovalAsync(task);
+        return result < 0 ? result : remove;
+    }
+
+    private static async ValueTask<int> CloseSilkAsync(FiberTask task, LinuxFile file, SilkInode inode)
+    {
+        var rc = file.IsPathOnly ? 0 : await inode.ClosePayloadAsync(task, file);
+        // Complete() releases a suspended lease before its caller resumes.
+        inode.DeferRemoval();
+        // A restart would act on a descriptor already available for reuse.
+        return rc == -(int)Errno.ERESTARTSYS ? -(int)Errno.EINTR : rc;
     }
 
     // --- IO Awaiter ---

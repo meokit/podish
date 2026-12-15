@@ -1,5 +1,5 @@
-//! Per-inode SilkFS writeback. The driver holds its metadata session across a
-//! sequence, but no Rust lock is held while the driver performs host I/O.
+//! Per-inode SilkFS writeback. No Rust lock is held during host I/O.
+//! Queued writeback opens its metadata session only at publication.
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -20,6 +20,7 @@ const EXTERNAL: i32 = 2;
 const FULL: i32 = 4;
 const FORCE: i32 = 8;
 const MAPPING_DIRTY: i32 = 16;
+const RETRY_DIRTY: i32 = 32;
 
 const DONE: i32 = 0;
 const PAGES: i32 = 1;
@@ -37,6 +38,12 @@ impl State {
             return result;
         }
         let dirty = !self.pages.is_empty() || facts & MAPPING_DIRTY != 0;
+        // A queued write or barrier may have raced a mapped store. Only
+        // retry on success and while the caller has a retry available.
+        if dirty && facts & RETRY_DIRTY != 0 && matches!(previous, PAGES | PAYLOAD) {
+            self.pending_barrier = true;
+            return PAGES;
+        }
         match previous {
             DONE => {
                 if facts & FILE != 0 {
@@ -182,6 +189,25 @@ mod tests {
         reach_metadata();
         assert_eq!(next(METADATA, 0), DONE);
         assert_eq!(next(DONE, 0), DONE);
+    }
+
+    #[test]
+    fn queued_redirty_requires_new_pages_and_barrier_before_publication() {
+        let mut state = State {
+            metadata_dirty: true,
+            ..State::default()
+        };
+        let changed = CLOSE | RETRY_DIRTY | MAPPING_DIRTY;
+        assert_eq!(state.next(changed, DONE, 0), PAGES);
+        assert_eq!(state.next(changed, PAGES, -28), -28);
+        assert_eq!(state.next(changed, PAGES, 0), PAGES);
+        assert_eq!(state.next(CLOSE | MAPPING_DIRTY, PAGES, 0), EIO);
+        assert_eq!(state.next(CLOSE, PAGES, 0), WINDOWS);
+        assert_eq!(state.next(CLOSE, WINDOWS, 0), PAYLOAD);
+        assert_eq!(state.next(changed, PAYLOAD, 0), PAGES);
+        assert_eq!(state.next(CLOSE, PAGES, 0), WINDOWS);
+        assert_eq!(state.next(CLOSE, WINDOWS, 0), PAYLOAD);
+        assert_eq!(state.next(CLOSE, PAYLOAD, 0), METADATA);
     }
 
     #[test]

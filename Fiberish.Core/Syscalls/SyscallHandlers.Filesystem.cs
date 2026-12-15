@@ -261,6 +261,11 @@ public partial class SyscallManager
         var inode = loc.Dentry.Inode;
         if (inode is FuseInode fuse && engine.Owner is FiberTask task)
             return fuse.ResizeAsync(task, length);
+        if (inode is SilkInode { UsesAsyncPayload: true } && engine.Owner is FiberTask)
+        {
+            using var pin = new LinuxFile(loc, FileFlags.O_PATH);
+            return sm.TruncateOpenFile(engine, pin, inode, length, false);
+        }
         if (length != 0 && inode is OverlayInode { SupportsAsyncRead: true } && engine.Owner is FiberTask)
         {
             using var file = new LinuxFile(loc, FileFlags.O_RDONLY);
@@ -312,6 +317,8 @@ public partial class SyscallManager
                 if (prepare < 0) return prepare;
             }
             if (onlyExtend && (ulong)length <= inode.Size) return 0;
+            if (task != null && inode is SilkInode { UsesAsyncPayload: true } silk)
+                return await silk.ResizePayloadAsync(task, length, context);
             return inode.Truncate(length, context);
         }
     }
@@ -831,25 +838,12 @@ public partial class SyscallManager
             if (stickyRc != 0) return stickyRc;
         }
 
-        var unlinkRuntime = removedFileInodeAt.SuperBlock?.MemoryContext?.Inotify;
-        using var unlinkSuppress = unlinkRuntime?.SuspendFinalization(removedFileInodeAt) ?? default;
         if (parentLoc.Dentry!.Inode is FuseInode fuseDir2 && taskForUnlinkAt != null)
-            return await fuseDir2.RemoveAsync(taskForUnlinkAt, name, false);
-        var unlinkRc = parentLoc.Dentry!.Inode!.Unlink(name);
-        if (unlinkRc < 0)
-            return unlinkRc;
-        targetLoc.Dentry.MarkUnlinkedFromNamespace();
-        InotifyEvents.Raise(parentLoc.Dentry.Inode, LinuxConstants.IN_DELETE, name.Bytes);
-        if (removedFileInodeAt != null)
         {
-            // Removing a link changes the inode attributes; the watch is only dropped
-            // once the last hard link is gone and the last reference is released.
-            InotifyEvents.Raise(removedFileInodeAt, LinuxConstants.IN_ATTRIB);
-            if (removedFileInodeAt.GetLinkCountForStat() == 0)
-                InotifyEvents.MarkUnlinked(removedFileInodeAt);
+            using var suppress = removedFileInodeAt.SuperBlock?.MemoryContext?.Inotify?.SuspendFinalization(removedFileInodeAt) ?? default;
+            return await fuseDir2.RemoveAsync(taskForUnlinkAt, name, false);
         }
-        _ = parentLoc.Dentry.TryUncacheChild(name, "SysUnlinkAt.Unlink", out _);
-        return 0;
+        return await UnlinkLocalAsync(taskForUnlinkAt, parentLoc.Dentry, targetLoc.Dentry, removedFileInodeAt, name, "SysUnlinkAt.Unlink");
     }
 
     private async ValueTask<int> SysGetdents(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -1915,6 +1909,11 @@ LocResolvedUtimens64:
     {
         BlockingHostOperationDebug.Trace(
             $"SysFsync begin fd={fd} inode={inode.Ino} tid={task?.TID} thread={Environment.CurrentManagedThreadId}");
+        if (task != null && inode is SilkInode { UsesAsyncPayload: true } silk)
+        {
+            ProcessAddressSpaceSync.SyncMappedFile(Mem, engine, file, captureOnly: true);
+            return await silk.SyncPayloadAsync(task, file);
+        }
         ProcessAddressSpaceSync.SyncMappedFile(Mem, engine, file);
         var writebackRc = inode.WritePages(file, new WritePagesRequest(0, long.MaxValue,
             PageWritebackMode.WritebackOnly));
@@ -1960,25 +1959,37 @@ LocResolvedUtimens64:
             if (stickyRc != 0) return stickyRc;
         }
 
-        var runtime = removedFileInode.SuperBlock?.MemoryContext?.Inotify;
-        using var suppress = runtime?.SuspendFinalization(removedFileInode) ?? default;
         if (parentLoc.Dentry!.Inode is FuseInode fuseDir && task != null)
-            return await fuseDir.RemoveAsync(task, name, false);
-        var unlinkRc2 = parentLoc.Dentry!.Inode!.Unlink(name);
-        if (unlinkRc2 < 0)
-            return unlinkRc2;
-        targetLoc.Dentry.MarkUnlinkedFromNamespace();
-        InotifyEvents.Raise(parentLoc.Dentry.Inode, LinuxConstants.IN_DELETE, name.Bytes);
-        // Unlink decrements the link count; IN_DELETE_SELF only fires for the last link
-        // and only after the last open/mmap reference is gone.
-        if (removedFileInode != null)
         {
-            InotifyEvents.Raise(removedFileInode, LinuxConstants.IN_ATTRIB);
-            if (removedFileInode.GetLinkCountForStat() == 0)
-                InotifyEvents.MarkUnlinked(removedFileInode);
+            using var suppress = removedFileInode.SuperBlock?.MemoryContext?.Inotify?.SuspendFinalization(removedFileInode) ?? default;
+            return await fuseDir.RemoveAsync(task, name, false);
         }
-        _ = parentLoc.Dentry.TryUncacheChild(name, "SysUnlink", out _);
-        return 0;
+        return await UnlinkLocalAsync(task, parentLoc.Dentry, targetLoc.Dentry, removedFileInode, name, "SysUnlink");
+    }
+
+    private static ValueTask<int> UnlinkLocalAsync(FiberTask? task, Dentry parent, Dentry target,
+        Inode removed, FsName name, string reason)
+    {
+        var removal = task != null && removed is SilkInode { UsesAsyncPayload: true } victim ? victim : null;
+        // Only suppress watch finalization through the namespace change and
+        // notifications. A queued physical delete can outlive the caller.
+        using (removed.SuperBlock?.MemoryContext?.Inotify?.SuspendFinalization(removed) ?? default)
+        {
+            removal?.DeferRemoval();
+            try
+            {
+                var rc = parent.Inode!.Unlink(name);
+                if (rc < 0) return ValueTask.FromResult(rc);
+                target.MarkUnlinkedFromNamespace();
+                InotifyEvents.Raise(parent.Inode, LinuxConstants.IN_DELETE, name.Bytes);
+                InotifyEvents.Raise(removed, LinuxConstants.IN_ATTRIB);
+                if (removed.GetLinkCountForStat() == 0)
+                    InotifyEvents.MarkUnlinked(removed);
+                _ = parent.TryUncacheChild(name, reason, out _);
+            }
+            finally { removal?.ClearDeferredRemoval(); }
+        }
+        return removal?.DrainRemovalAsync(task!) ?? ValueTask.FromResult(0);
     }
 
     private async ValueTask<int> SysAccess(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)

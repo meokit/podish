@@ -330,7 +330,7 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
     }
 }
 
-public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
+public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 {
     private static readonly FsName DotName = FsName.FromString(".");
     private static readonly FsName DotDotName = FsName.FromString("..");
@@ -1365,15 +1365,19 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     public override void Open(LinuxFile linuxFile)
     {
-        if (Type != InodeType.File || _inlineData != null) return;
+        if (Type != InodeType.File || _inlineData != null || UsesAsyncPayload) return;
+        linuxFile.PrivateData = _repository.OpenLiveInodeHandle((long)Ino, PayloadOpenMode(linuxFile), GetFileAccess(linuxFile));
+    }
 
+    private static FileMode PayloadOpenMode(LinuxFile linuxFile)
+    {
         var mode = FileMode.Open;
         var hasCreate = (linuxFile.Flags & FileFlags.O_CREAT) != 0;
         var hasExcl = (linuxFile.Flags & FileFlags.O_EXCL) != 0;
         if (hasCreate && hasExcl) mode = FileMode.CreateNew;
         else if (hasCreate) mode = FileMode.OpenOrCreate;
 
-        linuxFile.PrivateData = _repository.OpenLiveInodeHandle((long)Ino, mode, GetFileAccess(linuxFile));
+        return mode;
     }
 
     private static FileAccess GetFileAccess(LinuxFile file) => ((int)file.Flags & 3) switch
@@ -1403,7 +1407,9 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     {
         if (Type == InodeType.File)
         {
-            if (LinkCount > 0) FlushDirtyDataIfNeeded(linuxFile);
+            if (LinkCount > 0 && !linuxFile.PayloadCloseHandled &&
+                !(UsesAsyncPayload && linuxFile.SuppressCloseNotification))
+                FlushDirtyDataIfNeeded(linuxFile);
             Flock(linuxFile, LinuxConstants.LOCK_UN);
         }
         if (linuxFile.PrivateData is ISilkOpenHandle handle)
@@ -1648,15 +1654,21 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     // The caller holds the metadata session gate. A page transfer can promote
     // inline data, so refresh the backing kind and mapping once after Pages.
     private int RunFlush(LinuxFile? file, SilkMetadataSession session, NativeSilkSync.Facts request,
-        bool shutdown = false)
+        bool shutdown = false) =>
+        RunFlushCore(file, session, request, shutdown, null).GetAwaiter().GetResult();
+
+    private async ValueTask<int> RunFlushCore(LinuxFile? file, SilkMetadataSession? session,
+        NativeSilkSync.Facts request, bool shutdown, FiberTask? task)
     {
         var step = NativeSilkSync.Step.Done;
+        // Bound a racing writer to one extra pass per queued flush.
+        if (task != null) request |= NativeSilkSync.Facts.RetryDirty;
         var facts = request;
         var result = 0;
         while (true)
         {
             if (result == 0 && Type == InodeType.File &&
-                step is NativeSilkSync.Step.Done or NativeSilkSync.Step.Pages)
+                step is NativeSilkSync.Step.Done or NativeSilkSync.Step.Pages or NativeSilkSync.Step.Payload)
             {
                 facts = request | NativeSilkSync.Facts.File;
                 if (_inlineData == null && (!shutdown || _repository.PayloadStore.Exists((long)Ino)))
@@ -1668,7 +1680,10 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                 }
             }
 
+            var previous = step;
             step = _sync.Next(facts, step, result);
+            if (step == NativeSilkSync.Step.Pages && previous != NativeSilkSync.Step.Done)
+                request &= ~NativeSilkSync.Facts.RetryDirty;
             if ((int)step <= 0) return (int)step;
             try
             {
@@ -1676,19 +1691,31 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                 switch (step)
                 {
                     case NativeSilkSync.Step.Pages:
-                        result = WritePages(file, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.WritebackOnly));
+                        result = task != null && _inlineData == null
+                            ? await WriteDirtyAsync(task, file)
+                            : WritePages(file, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.WritebackOnly));
                         break;
                     case NativeSilkSync.Step.Windows:
                         if (!FlushMappedWindowsToBacking()) result = -(int)Errno.EIO;
                         break;
                     case NativeSilkSync.Step.Payload:
+                        if (task != null)
+                        {
+                            result = await AsyncStore!.FlushAsync(task, (long)Ino);
+                            break;
+                        }
                         var open = GetOpenPayloadHandle(file);
                         using (var temp = open is { CanWrite: true } ? null :
                             _repository.OpenLiveInodeHandle((long)Ino, FileMode.Open, FileAccess.ReadWrite))
                             (temp ?? open!).Flush();
                         break;
                     case NativeSilkSync.Step.Metadata:
-                        SyncSelf(session);
+                        if (session != null) SyncSelf(session);
+                        else
+                        {
+                            using var scope = EnterMetadataSessionScope(out var current);
+                            SyncSelf(current);
+                        }
                         break;
                     default:
                         throw new InvalidOperationException($"Unknown SilkFS sync step {step}.");
@@ -2149,8 +2176,14 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         if (ino != SilkMetadataStore.RootInode)
         {
             using var metadataScope = EnterMetadataSessionScope(out var session);
-            _repository.DeleteLiveInodeData(ino);
-            session.DeleteInode(ino);
+            if (_deferRemoval && UsesAsyncPayload && (_inlineData == null || _promotionStarted))
+                _pendingRemoval = true;
+            else
+            {
+                if (!UsesAsyncPayload || _inlineData == null || _promotionStarted)
+                    _repository.DeleteLiveInodeData(ino);
+                session.DeleteInode(ino);
+            }
             if (Type == InodeType.File) SilkSb.Payload.Account(Size, 0);
         }
 

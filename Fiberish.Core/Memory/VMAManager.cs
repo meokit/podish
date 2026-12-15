@@ -4408,13 +4408,20 @@ public partial class VMAManager
         SyncVmArea(vma, engines, vma.Start, vma.End, PageWritebackMode.Durable);
     }
 
-    public void SyncMappedFile(LinuxFile file, IReadOnlyList<Engine> engines)
+    public void SyncMappedFile(LinuxFile file, IReadOnlyList<Engine> engines, bool captureOnly = false)
     {
         if (file.OpenedInode == null) return;
         var inode = file.OpenedInode;
         if (engines.Count == 0) return;
         foreach (var vma in EnumerateSharedFileVmAreas(inode))
-            SyncVmArea(vma, engines);
+        {
+            if (captureOnly)
+            {
+                foreach (var engine in engines)
+                    CaptureDirtySharedFilePages(vma, engine, vma.Start, vma.End);
+            }
+            else SyncVmArea(vma, engines);
+        }
     }
 
     public void SyncAllMappedSharedFiles(Engine engine)
