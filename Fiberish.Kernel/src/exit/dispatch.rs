@@ -7,6 +7,7 @@
 use super::{ExitCoordinator, TaskKey};
 pub(crate) mod idle;
 pub(crate) mod mm_pause;
+pub(crate) mod priority;
 pub(crate) mod service;
 use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{
@@ -84,6 +85,7 @@ pub(super) struct DispatchState {
     runbook: RunBook,
     pauses: mm_pause::MemoryPauses,
     idle: idle::IdleRegistry,
+    priority: priority::PriorityState,
     service: service::ServiceState,
 }
 
@@ -173,6 +175,7 @@ impl DispatchState {
             queue,
             slots,
             entries,
+            priority,
             runbook,
             service,
             ..
@@ -180,6 +183,7 @@ impl DispatchState {
         match entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 let phase = occupied.get().phase;
+                priority.remove_node(key);
                 match phase {
                     Phase::Ready(ticket) => {
                         let mut entry = occupied.remove();
@@ -282,6 +286,7 @@ impl DispatchState {
         };
         if !keep {
             self.entries.remove(&key);
+            self.priority.remove_node(key);
         }
         if let Some(ready) = published {
             self.notify_ready(ready);
@@ -304,7 +309,7 @@ fn resolve_ready(dispatch: &DispatchState, ticket: ReadyTicket) -> Option<(TaskK
         Phase::Ready(current)
             if current == ticket && entry.task.status.0.load(Ordering::Acquire) == TASK_READY =>
         {
-            Some((key, entry.spec))
+            Some((key, dispatch.priority.overlay(key, entry.spec)))
         }
         _ => None,
     }
@@ -1159,3 +1164,6 @@ mod service_races;
 mod binder_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod binder_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod priority_acceptance;

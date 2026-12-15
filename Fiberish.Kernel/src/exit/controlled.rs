@@ -8,6 +8,7 @@ use super::{ensure_group_locked, ExitCoordinator, TaskKey};
 use crate::binder::{BinderDevice, BinderResult, ProcessIdentity, ThreadHandle};
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
+use crate::exit::dispatch::priority::{self, PriorityDonation};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
@@ -371,6 +372,29 @@ impl DispatchTask {
             return false;
         };
         coordinator.request_task_interrupt(self.key, reason)
+    }
+
+    /// Add one directed priority inheritance edge from this task to `owner`.
+    /// Both endpoints must be distinct live bound members of the same
+    /// coordinator; Ready, Running and Parked tasks are accepted. Returns
+    /// `None` for self, stale, closing, terminal, foreign or session-gone
+    /// endpoints or exhausted edge tokens. Dropping the guard removes exactly
+    /// this edge once; dropping never preempts or wakes any lane.
+    pub fn donate_priority_to(&self, owner: &DispatchTask) -> Option<PriorityDonation> {
+        if !Weak::ptr_eq(&self.coordinator, &owner.coordinator) {
+            return None;
+        }
+        let coordinator = self.coordinator.upgrade()?;
+        priority::donate(&coordinator, self.key, owner.key)
+    }
+
+    /// Effective priority rank of this live bound task: the maximum of its
+    /// original rank and every transitively contributing live donor's original
+    /// rank, never including aging. Stale, closing, terminal, unbound and
+    /// session-gone tasks return `None`.
+    pub fn effective_rank(&self) -> Option<i32> {
+        let coordinator = self.coordinator.upgrade()?;
+        priority::effective_rank(&coordinator, self.key)
     }
 
     /// Wake this exact parked task once and append it to the ready queue.

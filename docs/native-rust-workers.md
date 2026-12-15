@@ -584,6 +584,26 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 [Chrome 验收](../tests/browser/smp/run.py)要求每轮恰好出现一次完整的 `[b33] browser rust page ok` 记录。探针用内存数据模拟宿主回复，覆盖 Rust 卷队列与任务交接，未经过 OPFS 或 guest 系统调用。
 
+### B34a 从 Binder 调用追踪到调度优先级
+
+[托管 Binder](../Fiberish.Core/VFS/BinderDeviceInode.cs) 在 `ReadMessages` 成功交付同步消息并压入接收帧时调用 `DonatePriority`。发送方压入的等待帧不触发捐赠。嵌套回调也要经过接收帧这一步。例如 A 调用 B，B 回调 A，两个接收帧同时存活时就有 A → B 和 B → A 两条依赖。回复弹栈和线程退出按事务撤销依赖。单向事务没有这对同步帧。
+
+[托管调度器](../Fiberish.Core/Core/KernelScheduler.Priority.cs) 按依赖对象保存等待者与持有者。撤销一条依赖会暂时把持有者的继承值清零。[刷新优先级](../Fiberish.Core/Core/KernelScheduler.Native.cs) 在下一次选择前用所有存活端点的基础优先级和 `fk_inherit` 重新计算。在这两步之间，[PI futex](../Fiberish.Core/Core/FutexManager.Native.cs) 直接读取有效优先级时，可能看不到其他仍有效的捐赠。Rust 需要让撤销和剩余依赖的生效对下一次查询或选择同时可见。
+
+[当前的受控 Binder 接口](../Fiberish.Kernel/src/exit/controlled.rs) 允许调用方通过 `device()` 直接操作设备。仅在 `wait_call` 上挂接无法覆盖消息交付、回复、线程退出和关闭。后续接入需要按设备、调用和两端成员代次识别每条依赖，在调度器内校验任务及组代次。设备锁内不得取得调度器锁。解锁后发布时必须处理撤销先于登记到达的情况，防止迟到的登记恢复已经结束的依赖。带同步帧的快照恢复失败时也须清理相应依赖。
+
+### B34b–c 让继承优先级参与 Rust 任务选择
+
+[受控任务](../Fiberish.Kernel/src/exit/controlled.rs)可以调用 `donate_priority_to` 向同一调度会话中的另一个存活任务捐赠优先级。每次成功登记都返回一个独立的 `PriorityDonation`。释放它只撤销本次登记。任务进入关闭状态时立即移除所有相关依赖，已进入的回调可以继续执行到返回。复用相同 TID 的新任务有独立的代次，旧登记和迟到的撤销都无法改变新任务。
+
+[优先级依赖图](../Fiberish.Kernel/src/exit/dispatch/priority.rs)只为参与捐赠的任务分配节点。关系发生变化时，调度器在会话锁内找出受影响的下游任务。对每个任务，先取其基础优先级与范围外捐赠者有效优先级的最大值，再从高到低沿依赖关系传播。每个受影响的任务只确定一次最终值，循环依赖也会结束。撤销最高优先级的捐赠后，其余捐赠立即生效。
+
+[派发器](../Fiberish.Kernel/src/exit/dispatch.rs)选任务时使用缓存的有效优先级。[就绪队列](../Fiberish.Kernel/src/scheduler.rs)随后按该任务自身的等待时间计算老化加分。其他任务不会继承这份加分。`effective_rank` 返回老化前的值。登记和撤销都不会唤醒挂起任务、抢占运行中的回调或改变 CPU 亲和性。
+
+[出队顺序验收](../Fiberish.Kernel/src/exit/dispatch/priority_acceptance.rs)让两个任务先后入队，再按相反顺序把两者提升到同一优先级，确认并列时仍按原有次序选择。另一组用例让优先级同时沿直连和间接路径传播。撤销直连后，接收方仍继承最高值。间接路径也断开后，它才恢复到基础值。老化用例在等待 99 和 100 个时间单位时各取一次任务，检查选择结果变化，而任务对外提供的有效优先级保持不变。
+
+这一阶段由受控任务显式登记依赖。生产 guest 的 Binder、PI futex 和恢复路径仍由托管端登记。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
