@@ -339,6 +339,22 @@ cmake --build build/tlb --target fibercpu_tlb_api_test fibercpu_tlb_bridge_test 
 ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 ```
 
+### B32q 旧页面的回收条件
+
+同一个 [MemoryRuntimeContext](../Fiberish.Core/Memory/MemoryRuntimeContext.cs) 可以服务多个地址空间。回收旧页面时需要区分以下三种进度。
+
+| 记录 | 生效范围 | 能证明什么 |
+| --- | --- | --- |
+| [Rust 执行保护](../Fiberish.Kernel/src/mm_lifetime.rs) | 每个运行时上下文的 `MemoryLifetime` | 登记回收时，Rust 记录下一个保护编号。所有更早的保护退出后，旧读者才不再阻止回收。稍后进入的读者不会延长这项等待 |
+| [代码缓存确认](../Fiberish.Core/Memory/ProcessAddressSpaceSync.cs) | [VMAManager](../Fiberish.Core/Memory/VMAManager.cs) 的 `MappingOwnerId` | 取登记引擎已处理序号的最小值。没有引擎时取当前序号。新的失效发布可以提高同一地址空间中待回收项要求的序号 |
+| [数据 TLB 游标](../Fiberish.Kernel/src/tlb.rs) | 每个 MMU 核心共享日志，每个引擎独立消费 | 发布序号表示记录已写入。引擎应用记录后推进自己的游标，其他引擎是否已刷新仍要单独判断 |
+
+常规延迟回收由 Rust 同时检查旧读者和适用的代码缓存确认条件。[托管包装器](../Fiberish.Core/Memory/MemoryLifetime.cs)保留实际页面句柄，取回可释放的票据后在锁外释放。推进数据 TLB 游标不能满足代码缓存确认条件。
+
+[Native](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs) 和 [Browser](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs) 的并行调度仍按轮保留参与上下文。即使某个任务已经完成，其他任务和所有者的后续处理也可能延长这轮保护。[受控派发](../Fiberish.Kernel/src/exit/dispatch.rs)只在任务回调期间持有本组的保护。`MemoryPause.is_drained()` 只说明捕获的执行票据均已退出。
+
+缩小生产保护范围前，需要让 Rust 工作线程和页面回收使用同一份生命周期状态，覆盖候选任务、所有者的后续访问和失败清理。一个回收条目只记录一个地址空间。跨地址空间共享页面还需要核对全部映射和引用的存活期。
+
 ### B33a 宿主请求的启动与完成
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。
