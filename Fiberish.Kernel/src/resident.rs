@@ -16,7 +16,7 @@ pub mod stop_trace;
 mod threads;
 mod worker;
 
-pub use crate::exit::controlled::{DispatchGroup, DispatchSession, DispatchTask};
+pub use crate::exit::controlled::{DispatchBinder, DispatchGroup, DispatchSession, DispatchTask};
 pub use crate::exit::dispatch::idle::IdleWait;
 pub use crate::exit::dispatch::mm_pause::MemoryPause;
 pub use crate::exit::dispatch::service::{PageReadTicket, ServiceTicket};

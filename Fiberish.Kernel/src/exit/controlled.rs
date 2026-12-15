@@ -5,6 +5,7 @@
 //! callbacks without owning a second scheduler or state table.
 use super::dispatch::service::{PageReadTicket, ServiceTicket};
 use super::{ensure_group_locked, ExitCoordinator, TaskKey};
+use crate::binder::{BinderDevice, BinderResult, ProcessIdentity, ThreadHandle};
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
 use crate::exit::dispatch::Disposition;
@@ -13,6 +14,7 @@ use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{InterruptReason, InterruptReceipt, InterruptSet, RunTicket};
 use crate::scheduler::ReadySpec;
 use crate::task::{fk_process_write, Process, Task};
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Weak};
 
 fn create_group_locked(coordinator: &ExitCoordinator, tgid: i32) -> Option<u64> {
@@ -49,6 +51,18 @@ impl DispatchSession {
             epoch,
             process,
             mm,
+        })
+    }
+
+    /// Create a new Binder device bound to this exact coordinator through a
+    /// weak reference. `clock` is caller-owned scheduler time in `run_ready`
+    /// units, read when a registered call wait notifies rather than at arm.
+    pub fn create_binder(&self, minor: u32, clock: Arc<AtomicI64>) -> BinderResult<DispatchBinder> {
+        let device = Arc::new(BinderDevice::new(minor)?);
+        Ok(DispatchBinder {
+            coordinator: Arc::downgrade(&self.coordinator),
+            device,
+            clock,
         })
     }
 
@@ -268,6 +282,12 @@ impl DispatchGroup {
         })
     }
 
+    /// Process identity for this exact group epoch. Identity only; it does
+    /// not report whether the group or task is still live.
+    pub fn binder_identity(&self) -> ProcessIdentity {
+        ProcessIdentity::new(self.tgid, self.epoch).expect("live group identity is nonzero")
+    }
+
     /// Freeze admission for this exact group's memory lifetime. The pause owns
     /// the coordinator until dropped, rejects a stale group or duplicate MM
     /// pause, and records sticky `InterruptReason::Invalidate` on the exact
@@ -280,6 +300,46 @@ impl DispatchGroup {
     /// the group has no task members and invalidates all admitted tasks.
     pub fn close(&self) -> bool {
         fk_exit_group_close(&self.coordinator, self.tgid, self.epoch) >= 0
+    }
+}
+
+/// A Binder device capability bound to one controlled session through a weak
+/// coordinator reference. Dropping it does not close the device or cancel
+/// registered waits; task cleanup does.
+pub struct DispatchBinder {
+    coordinator: Weak<ExitCoordinator>,
+    device: Arc<BinderDevice>,
+    clock: Arc<AtomicI64>,
+}
+
+impl DispatchBinder {
+    /// The Binder device created for this capability.
+    pub fn device(&self) -> &Arc<BinderDevice> {
+        &self.device
+    }
+
+    /// Arm one one-shot Binder call wait for this exact live running ticket.
+    /// Returns `Ok(true)` when the member was already readable without arming
+    /// or consuming an event, `Ok(false)` when the wait was installed (and may
+    /// already have fired), `-22` for a wrong, stale, foreign, closing run or
+    /// mismatched thread/group identity, `-1` for a foreign device or closed
+    /// connection, `-22` for stale membership, and `-16` for an existing task
+    /// operation or competing waiter. Failed validation, readability and arm
+    /// leave no provisional operation.
+    pub fn wait_call(&self, run: RunTicket, thread: ThreadHandle) -> Result<bool, i32> {
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return Err(-22);
+        };
+        coordinator.wait_call(&self.device, &self.clock, run, thread)
+    }
+
+    /// Consume this device's published retry hint exactly once for `run`.
+    /// Returns the original `ThreadHandle` used to arm the wait, including
+    /// when its membership has since closed. The caller must recheck
+    /// `call_readable` or `take_call_event` and may then rearm.
+    pub fn take_call_wake(&self, run: RunTicket) -> Option<ThreadHandle> {
+        let coordinator = self.coordinator.upgrade()?;
+        coordinator.take_call_wake(self.device.id(), run)
     }
 }
 

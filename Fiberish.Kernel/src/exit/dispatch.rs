@@ -68,6 +68,10 @@ struct Entry {
     // operation id that owns the result slot. Cleared once consumed or when
     // terminal cleanup detaches the queue entry.
     service: Option<service::ServiceLink>,
+    // Armed one-shot Binder call wait guard for the binder service link above.
+    // Dropping it cancels the member wait; cleared with the link on take or
+    // terminal cleanup.
+    binder_wait: Option<crate::binder::CallWait>,
 }
 
 #[derive(Default)]
@@ -231,6 +235,12 @@ impl DispatchState {
             let terminal = if !matches!(entry.phase, Phase::Running) {
                 true
             } else {
+                // A provisional Binder link whose guard was never committed
+                // is not a pending wait: cancel only that exact operation and
+                // preserve the caller's original disposition.
+                if service::is_uncommitted_binder(entry) {
+                    service::cleanup_service(service, entry);
+                }
                 // A pending service decides the retirement: an unresolved
                 // operation parks the task, while an already published but
                 // untaken result requeues it once so the next run can take it.
@@ -397,6 +407,7 @@ impl ExitCoordinator {
                             phase: Phase::Ready(ticket),
                             pending: InterruptSet::default(),
                             service: None,
+                            binder_wait: None,
                         },
                     );
                     Some(ticket)
@@ -1143,3 +1154,8 @@ mod page_acceptance;
 mod service_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod service_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod binder_acceptance;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod binder_races;

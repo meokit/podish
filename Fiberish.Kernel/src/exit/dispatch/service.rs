@@ -11,11 +11,13 @@
 //! entries keep one link so readiness, retirement and close linearize with
 //! completion under the same coordinator lock.
 
+mod binder;
 mod page;
 
 pub use page::PageReadTicket;
 
 use super::{DispatchState, Disposition, Entry, Phase, RunOutcome};
+use crate::binder::ThreadHandle;
 use crate::exit::{ExitCoordinator, TaskKey};
 use crate::host_service::{Admission, ReservedTicket, ServiceQueue};
 use crate::resident::execution::RunTicket;
@@ -45,6 +47,7 @@ struct ServiceRequest {
 pub(super) enum ServiceLinkTicket {
     Scalar(ServiceTicket),
     Page(PageReadTicket),
+    Binder(ThreadHandle),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,20 +139,34 @@ pub(super) fn resolve_outcome(entry: &Entry, outcome: RunOutcome) -> RunOutcome 
     }
 }
 
+/// True for a Binder link whose `CallWait` guard has not been committed yet.
+/// Settlement cancels such a provisional link instead of treating it as a
+/// pending wait; `take_call_wake` also refuses it.
+pub(super) fn is_uncommitted_binder(entry: &Entry) -> bool {
+    matches!(entry.service, Some(link) if matches!(link.ticket, ServiceLinkTicket::Binder(_)))
+        && entry.binder_wait.is_none()
+}
+
 /// Drop one entry's service link. A waiting or queued scalar ticket is retired
 /// immediately; an active scalar host ticket stays charged until
 /// `complete_service` retires it, while the task operation and any unread
 /// result are canceled. Page reads are canceled immediately in every phase,
 /// including active and unread requests, via `fk_io_retire`.
 pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
-    let Some(link) = entry.service.take() else {
-        return;
-    };
-    match link.ticket {
-        ServiceLinkTicket::Scalar(ticket) => service.cleanup(ticket),
-        ServiceLinkTicket::Page(ticket) => service.pages.retire(ticket),
+    // Binder guard cancellation takes the device mutex here; coordinator ->
+    // Binder is the bounded cancellation order documented in `binder.rs`.
+    // Waker drops never call back and Binder never takes the coordinator mutex
+    // while holding its own lock.
+    let guard = entry.binder_wait.take();
+    if let Some(link) = entry.service.take() {
+        match link.ticket {
+            ServiceLinkTicket::Scalar(ticket) => service.cleanup(ticket),
+            ServiceLinkTicket::Page(ticket) => service.pages.retire(ticket),
+            ServiceLinkTicket::Binder(_) => {}
+        }
+        let _ = fk_task_async_cancel(&entry.task, link.operation);
     }
-    let _ = fk_task_async_cancel(&entry.task, link.operation);
+    drop(guard);
 }
 
 fn publish_result(task: &Task, operation: i64, result: i64) -> bool {
