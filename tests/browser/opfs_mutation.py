@@ -14,7 +14,7 @@ from playwright.sync_api import sync_playwright
 from cold_file_io import HERE, ProbeServer, handler_for, write_fixture
 
 
-def payload_handler(fixture, wwwroot):
+def payload_handler(fixture, wwwroot, stall_metadata):
     # Only modify the served worker. Return a real short write on the first
     # queued transfer and gate the first flush after it, inside the worker FIFO.
     worker = "podish-opfs-payload-worker.mjs"
@@ -40,6 +40,20 @@ async function dispatch(data) {
         return access[op](bytes, {at: offset});
 """, 1).encode()
 
+    metadata_worker = "podish-silk-worker.mjs"
+    metadata = (wwwroot / metadata_worker).read_text()
+    claim = "try { result = invoke({...data, code: 0, arg: 0n})"
+    if claim not in metadata:
+        raise RuntimeError(f"unexpected {metadata_worker} apply implementation")
+    # Stall after the worker claims the transaction. A synchronous request
+    # here keeps later messages in the worker FIFO behind this commit.
+    gated = metadata.replace(claim, """
+        const gate = new XMLHttpRequest();
+        gate.open('GET', '/queued/apply/' + data.input[0], false);
+        gate.send();
+        if (gate.status !== 204) throw Error('metadata gate failed');
+        """ + claim, 1).encode()
+
     class Handler(handler_for(fixture)):
         armed = Event()
         held = Event()
@@ -48,8 +62,11 @@ async function dispatch(data) {
 
         def do_GET(self):
             path = urlsplit(self.path).path
-            if path.endswith("/" + worker):
-                script = payload if self.armed.is_set() else source.encode()
+            if path.endswith(("/" + worker, "/" + metadata_worker)):
+                if path.endswith("/" + worker):
+                    script = payload if self.armed.is_set() else source.encode()
+                else:
+                    script = gated if self.armed.is_set() else metadata.encode()
                 self.send_response(200)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", "text/javascript")
@@ -60,7 +77,8 @@ async function dispatch(data) {
             if path.startswith("/queued/"):
                 _, _, op, offset = path.split("/")
                 self.trace.append((op, int(offset)))
-                if op == "flushQueued" and not self.held.is_set() and any(k == "short" for k, _ in self.trace):
+                block = (op == "apply" and offset == "1") if stall_metadata else op == "flushQueued"
+                if block and not self.held.is_set() and any(k == "short" for k, _ in self.trace):
                     self.held.set()
                     if not self.release.wait(30):
                         self.send_error(504)
@@ -87,6 +105,8 @@ def check_order(trace):
     if sizes != [13391, 14449]:
         raise RuntimeError(f"expected ordered shrink and extension, got {sizes}")
     resize = trace.index(("truncateQueued", 14449), flush + 1)
+    if ("apply", 1) not in trace[flush + 1:ops.index("truncateQueued", flush + 1)]:
+        raise RuntimeError("missing queued inode upsert after flush")
     final_flush = ops.index("flushQueued", resize + 1)
     if "closeQueued" not in ops[final_flush + 1:]:
         raise RuntimeError("missing queued close after fdatasync")
@@ -100,7 +120,7 @@ def run_case(browser, options):
         subprocess.run([options.zig, "cc", "-target", target, "-O3", "-static", "-s", "-Wall", "-Wextra",
                         "-Werror", HERE / "opfs_mutation_guest.c", "-o", guest], check=True)
         write_fixture(fixture, guest.read_bytes(), extra_dirs=["/data", "/run"])
-        probe = payload_handler(fixture, options.wwwroot)
+        probe = payload_handler(fixture, options.wwwroot, options.stall_metadata)
         handler = functools.partial(probe, directory=options.wwwroot)
         with ProbeServer(("127.0.0.1", 0), handler) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -122,7 +142,7 @@ def run_case(browser, options):
                         raise RuntimeError(error)
                     if phase == "RESIZED":
                         if not probe.held.wait(10):
-                            raise RuntimeError("no queued flush after short write")
+                            raise RuntimeError("missing durability barrier after short write")
                         until = time.monotonic() + 0.5
                         page.evaluate("window.advanceGuest()")
                         page.wait_for_function("document.querySelector('pre').textContent.includes('SIBLING completed')",
@@ -138,6 +158,8 @@ def run_case(browser, options):
                         check_order(probe.trace)
                     if phase == "REMOVED":
                         ops = [op for op, _ in probe.trace]
+                        if ("apply", 6) not in probe.trace[ops.index("removeQueued") + 1:]:
+                            raise RuntimeError("missing queued inode deletion after removal")
                         if ops.count("removeQueued") != 1 or ops.index("closeQueued") > ops.index("removeQueued"):
                             raise RuntimeError("expected one queued removal after close")
                     count = page.evaluate("""async () => {
@@ -169,6 +191,7 @@ def main():
     parser.add_argument("--chromium", type=Path, help="installed Chromium executable")
     parser.add_argument("--arch", choices=("aarch64", "i386"), default="aarch64")
     parser.add_argument("--vcpus", type=int, choices=(1, 2, 3, 4), default=1)
+    parser.add_argument("--stall-metadata", action="store_true", help="hold SQLite Apply instead of payload flush")
     parser.add_argument("--zig", default="zig")
     options = parser.parse_args()
     with sync_playwright() as playwright:

@@ -1692,7 +1692,7 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
                 switch (step)
                 {
                     case NativeSilkSync.Step.Pages:
-                        result = task != null && _inlineData == null
+                        result = task != null && UsesAsyncPayload && _inlineData == null
                             ? await WriteDirtyAsync(task, file)
                             : WritePages(file, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.WritebackOnly));
                         break;
@@ -1700,7 +1700,7 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
                         if (!FlushMappedWindowsToBacking()) result = -(int)Errno.EIO;
                         break;
                     case NativeSilkSync.Step.Payload:
-                        if (task != null)
+                        if (task != null && UsesAsyncPayload)
                         {
                             result = await AsyncStore!.FlushAsync(task, (long)Ino);
                             break;
@@ -1712,6 +1712,8 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
                         break;
                     case NativeSilkSync.Step.Metadata:
                         if (session != null) SyncSelf(session);
+                        else if (task != null && CanWaitForMetadata(task))
+                            result = await CommitMetadataAsync(task, remove: false);
                         else
                         {
                             using var scope = EnterMetadataSessionScope(out var current);

@@ -36,6 +36,73 @@ public sealed class NativeSilkPayloadReaderTests : IDisposable
             .ReadSuper(new FileSystemType { Name = "silkfs" }, 0, _root, options);
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "BindOwnerThreadIfNeeded")]
+    private static extern void BindOwnerThreadIfNeeded(KernelScheduler scheduler);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MetadataBarrierParksOnlyItsCallerAndRetirementRestoresDirtyState(bool retire)
+    {
+        using var env = new SyscallTestEnv();
+        using var sb = Open(env, SilkFsPageCacheMode.Auto);
+        var entry = new Dentry(FsName.FromString("queued"), null, sb.Root, sb);
+        Assert.Equal(0, sb.Root.Inode!.Create(entry, 0x1A4, 0, 0));
+        var inode = Assert.IsType<SilkInode>(entry.Inode);
+        using var file = new LinuxFile(entry, FileFlags.O_RDWR, null);
+        BindOwnerThreadIfNeeded(env.Scheduler);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var batch = new SilkMetadataStore.SilkMetadataTransaction();
+        batch.ClearWhiteout(1, "absent"u8);
+        NativeSilkSession.Ticket? HoldExecutor()
+        {
+            using var gate = sb.AcquireMetadataSession(out var session);
+            return session.TrySubmit(batch, () =>
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            });
+        }
+
+        using var barrier = HoldExecutor();
+        Assert.NotNull(barrier);
+        ValueTask<int> flush;
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            inode.Uid = 123;
+            flush = inode.FlushWritebackToDurableAsync(file, env.Task);
+            Assert.False(flush.IsCompleted);
+            var progressed = false;
+            env.Scheduler.ScheduleFromAnyThread(() => progressed = true);
+            DrainEvents(env.Scheduler);
+            Assert.True(progressed);
+            Assert.False(flush.IsCompleted);
+            if (retire) env.Task.BeginTaskRetirement();
+        }
+        finally { release.Set(); }
+
+        if (!retire)
+        {
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                DrainEvents(env.Scheduler);
+                return flush.IsCompleted;
+            }, TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, await flush);
+        }
+        using var gate = sb.AcquireMetadataSession(out var current);
+        if (retire)
+        {
+            // The queued snapshot never executed. A later flush must
+            // still see the dirty inode, even without another change.
+            Assert.Equal(0, current.GetInode((long)inode.Ino)!.Value.Uid);
+            inode.FlushForShutdown(current);
+        }
+        Assert.Equal(123, current.GetInode((long)inode.Ino)!.Value.Uid);
+    }
+
     [Fact]
     public async Task SoftwareColdReadUsesSchedulerAndResidentRetryNeedsNoWorker()
     {

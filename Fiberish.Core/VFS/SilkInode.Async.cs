@@ -245,6 +245,57 @@ public sealed partial class SilkInode
         return 0;
     }
 
+    protected internal override ValueTask<int> FlushWritebackToDurableAsync(LinuxFile? linuxFile, FiberTask? task) =>
+        task != null && CanWaitForMetadata(task)
+            ? RunFlushCore(linuxFile, null, NativeSilkSync.Facts.Force, false, task)
+            : base.FlushWritebackToDurableAsync(linuxFile, task);
+
+    private static bool CanWaitForMetadata(FiberTask task) =>
+        task.CommonKernel.OwnerThreadId == Environment.CurrentManagedThreadId;
+
+    private sealed class PendingMetadata(SilkInode? dirty) : IDisposable
+    {
+        internal NativeSilkSession.Ticket? Ticket;
+        internal bool Completed;
+
+        public void Dispose()
+        {
+            Ticket?.Dispose();
+            // Retirement can abandon the continuation after Next claimed
+            // metadata. Re-publish the current fields at the next flush.
+            if (!Completed) dirty?.MarkMetadataDirty();
+        }
+    }
+
+    private async ValueTask<int> CommitMetadataAsync(FiberTask task, bool remove)
+    {
+        var scheduler = task.CommonKernel;
+        var pending = new PendingMetadata(remove ? null : this);
+        using var registration = BrowserSchedulerHostBridge.TrackHostIoRequest(task, pending);
+        Action wake = () => scheduler.ScheduleFromAnyThread(() => BrowserSchedulerHostBridge.WakeHostIoWaiters(scheduler));
+        while (pending.Ticket == null)
+        {
+            // Rebuild after backpressure so an intervening unlink or rename
+            // cannot be undone by an old link count. Never park with the gate.
+            using (EnterMetadataSessionScope(out var session))
+            using (var batch = new SilkMetadataStore.SilkMetadataTransaction())
+            {
+                if (remove) batch.DeleteInode((long)Ino);
+                else UpsertInodeMetadata(batch, this);
+                pending.Ticket = session.TrySubmit(batch, wake);
+            }
+            if (pending.Ticket == null)
+                await new BrowserSchedulerHostBridge.HostIoWait(task, 2, interruptible: false);
+        }
+
+        // An admitted transaction must not be replayed on signal or timeout.
+        int rc;
+        while ((rc = pending.Ticket.Poll()) == 1)
+            await new BrowserSchedulerHostBridge.HostIoWait(task, 30_000, interruptible: false);
+        pending.Completed = true;
+        return rc;
+    }
+
     private bool _deferRemoval;
     private bool _pendingRemoval;
     internal void DeferRemoval() => _deferRemoval = true;
@@ -259,6 +310,7 @@ public sealed partial class SilkInode
         // orphan for recovery if the worker fails or this waiter exits.
         var rc = await AsyncStore!.RemoveAsync(task, (long)Ino);
         if (rc < 0) return rc == -(int)Errno.ERESTARTSYS ? -(int)Errno.EINTR : rc;
+        if (CanWaitForMetadata(task)) return await CommitMetadataAsync(task, remove: true);
         using var scope = EnterMetadataSessionScope(out var session);
         session.DeleteInode((long)Ino);
         return 0;
