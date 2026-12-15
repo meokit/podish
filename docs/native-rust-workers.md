@@ -641,6 +641,14 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 [Chrome 验收](../tests/browser/smp/run.py)逐次检查 `[b34] browser rust binder priority ok` 的完整记录，同时保留原有的 Binder 唤醒和独立捐赠检查。这里使用受控 Rust 接口和空消息体，生产 guest 的 Binder 系统调用仍由托管端处理。
 
+### B34j 追踪 PI futex 的锁交接
+
+[Rust futex 队列](../Fiberish.Kernel/src/futex.rs)按键保存等待票据、队列顺序与取消所需的前后链接。当前生产路径中的 [`NextPiOwner`](../Fiberish.Core/Core/FutexManager.Native.cs) 仍从托管端逐张读取票据，在存活的 PI 等待者中选择有效优先级最高者。它仅在优先级严格更高时替换候选者，所以同级按到达顺序交接。就绪队列的等待时间加分不参与这次选择。
+
+[加锁与解锁](../Fiberish.Core/Syscalls/SyscallHandlers.Thread.cs)在托管端读取 guest 锁字，按 TID 找到持有者。阻塞前沿 `PiBlockedOn` 检查 PI 等待环，再登记等待并捐赠优先级。解锁时先选中继任者，写入锁字后再移除这位等待者，把剩余捐赠转给新持有者。[健壮锁清理](../Fiberish.Core/Core/FiberTask.cs)还要处理持有者死亡和 `OWNER_DIED` 标记。上述步骤依赖现有调度线程串行执行，拆到不同工作线程后，单独保护每次队列访问无法保证整次交接的一致性。
+
+受控 Rust 路径需要让任务代次、等待票据和捐赠登记在同一调度会话内一起变更。检查死锁时只沿 PI 等待关系追踪，因为 Binder 嵌套回调允许形成双向捐赠。后续接入 guest 内存时，还要处理锁字并发改变、页面故障和映射失效。当前 `WAIT_REQUEUE_PI`、`CMP_REQUEUE_PI` 使用普通等待与重排路径，[检查点](../Fiberish.Core/Core/FiberTaskSimpleSyscallWait.cs)也不保存活跃 PI 等待，这些路径需要单独验收。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
