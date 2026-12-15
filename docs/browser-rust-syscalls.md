@@ -76,7 +76,8 @@ AArch64 SMP 包用 `?vcpus=4&svcProfile=1` 开启统计，也能指定 1 核记�
 
 - `calls` 为调用次数。`owner_us` 累计从读取系统调用号后到同步处理返回的时间，包含派发开销，排除挂起后等待 I/O 的时间。`pending` 统计返回时仍有挂起操作的次数。`driver` 仅统计进入文件 ReadV、写入准备或 WriteV、ioctl 调度的调用，每次最多计一次。`direct` 行只记录调用次数，其他字段为零。
 - `join_us` 累计从并行轮次汇合到各个回退调用开始处理的等待时间。同一轮多个任务的等待可能重叠。`[browser-svc-rounds]` 的 `joined_us` 每轮只计一次，从含回退的轮次汇合到处理完该轮，包括文件表结算和任务收尾。`unserved` 记录已交回但未进入处理器的调用，例如同伴先退出了整个进程。`stale_faults` 记录因重新规划的读取与原请求不符而丢弃的缺页回复。
-- [校验 guest](../tests/browser/smp/rust_service_profile.c) 用 8 个线程核对 258 次 lseek、512 次 pread64 和 513 次 getuid。安装 seccomp 之后的 256 次 getuid 均须返回 EPERM。脚本交叉核对独立的通道计数。也可指定自带入口的静态 AArch64 ELF，脚本按 `owner_us` 降序输出 JSON。
+- `[browser-svc-owner]` 统计调度线程在一轮中途取回控制权的次数。每次 `Advance` 返回且仍有任务未完成时，`pending_returns` 加一。同轮可多次返回。调度线程此时只检查紧急事件、停止请求、待处理回调和临近到期的定时器。`urgent_drains` 记录它主动停止继续派发、等待已启动任务退出的次数。每轮最后一次返回后，调度线程才能结算文件表、处理回调和释放内存保护。两个计数均不代表任务切换次数。
+- [校验 guest](../tests/browser/smp/rust_service_profile.c) 用 8 个线程核对 258 次 lseek、512 次 pread64 和 513 次 getuid。安装 seccomp 之后的 256 次 getuid 均须返回 EPERM。[校验脚本](../tests/browser/smp/rust_service_profile.py) 交叉核对通道计数，并检查单核的 `pending_returns` 为零、多核的 `pending_returns` 为正。也可指定自带入口的静态 AArch64 ELF，脚本按 `owner_us` 降序输出 JSON。
 
 ```sh
 python3 -B tests/browser/smp/rust_service_profile.py "$OUT/wwwroot"

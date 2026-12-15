@@ -149,6 +149,25 @@ controlled CPU callbacks. It checks all 20 ordered pairs at 2–4 vCPUs.
 The second callback observes the first job's published work before
 releasing the held peer. A separate case activates only lane 1 in a
 three-lane pool and checks that the two idle slots remain untouched.
+
+On Browser, `AArch64_BeginBrowserRound` borrows the pinned arrays until
+`AArch64_AdvanceBrowserRound` reports a drained result. The owner validates
+task and engine identities before launching the first job. Rust keeps a
+copy of the identities and CPU masks so a claim never reads a sibling's
+live kernel state. A worker can take a fresh job while another remains
+busy. The managed owner checks urgent ingress, pending host callbacks,
+stop requests and approaching timer deadlines between completions.
+It defers guest callbacks and memory changes until the last job drains.
+
+The production probe holds a promoted page's pair lock and runs a real
+AArch64 guest on two and four lanes. Lane zero finishes while a peer is
+waiting to execute a wide load. The owner observes progress and a pending
+ticket before releasing the lock, then verifies the peer's final store.
+Other checks cover reentrant calls, invalid CPU placement before dispatch,
+destroy with an active ticket and rejection of old tickets after recreation.
+The [service profile](browser-rust-syscalls.md#按系统调用定位停轮) counts
+intermediate owner returns and urgent drains separately.
+
 The [Native tests](../Fiberish.Kernel/src/resident/cpu.rs) hold a peer
 while another lane continues its current task or steals an eligible
 ready task. They also exercise urgent ingress and expiration of the
