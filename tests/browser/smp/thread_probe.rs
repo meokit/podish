@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "binder_probe.rs"]
+mod binder_probe;
 #[path = "dispatch_probe.rs"]
 mod dispatch_probe;
 #[cfg(target_arch = "wasm32")]
@@ -1212,6 +1214,7 @@ fn run_all() -> Result<(), String> {
     dispatch_probe::run()?;
     service_probe::run()?;
     page_probe::run()?;
+    binder_probe::run()?;
     Ok(())
 }
 

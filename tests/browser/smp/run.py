@@ -96,7 +96,7 @@ try {
     def log(msg):
         if " template_peer=" in msg.text:
             template_peers.append(int(msg.text.split(" template_peer=")[1]))
-        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ", "[b30] ", "[b31] ", "[b32] ", "[b33] ")):
+        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ", "[b30] ", "[b31] ", "[b32] ", "[b33] ", "[b36] ")):
             rust_thread_marks.append(msg.text)
         print(msg.text, flush=True)
         if msg.text.startswith("sample "):
@@ -155,6 +155,12 @@ try {
     b33_page_marker = "[b33] browser rust page ok workers=distinct a=withheld b=early_published take=migrated short=untouched suffix=intact invalid=rejected scratch=overwritten a=full4096 a_after_b=yes duplicates=rejected close=rejected"
     require(sum(mark == b33_page_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust page probe evidence: {b33_page_marker}; log={rust_thread_marks}")
+    b36_marker = (
+        "[b36] browser rust binder ok workers=distinct server=armed caller=parked "
+        "same_lane=independent reply=matched hints=unique_once owner_pump=none"
+    )
+    require(sum(mark == b36_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust binder probe evidence: {b36_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",
