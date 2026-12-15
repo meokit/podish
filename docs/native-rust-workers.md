@@ -102,7 +102,9 @@ Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定�
 
 若节点的第一个引用是强引用，设备依次排入 `IncRefs` 和 `Acquire`。所有者领取后按事件编号确认，迟到的确认无法作用到下一次引用。释放最后一个引用时，设备按确认进度发出 `Release` 和 `DecRefs`。关闭连接前会先核对所需的通知序号数量，容量不足则保留原连接和全部引用。无需通知的清理仍可执行。当前接口按连接批量领取通知，后续事务层还需将通知路由到正确的线程。
 
-运行设备与死亡通知测试可使用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::device::`。
+[跨设备与并发关闭测试](../Fiberish.Kernel/src/binder/acceptance.rs)覆盖不同设备使用相同本地句柄编号、两个持有者并发关闭、旧的 `DecRefs` 尚未领取时重新取得引用，以及 manager 重启后迟到的确认和缓冲区释放。适配层须保留句柄所属的连接，不能只凭数值查找对象。
+
+运行 Binder 模型和并发测试可使用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::`。
 
 ## 实施顺序和退出条件
 

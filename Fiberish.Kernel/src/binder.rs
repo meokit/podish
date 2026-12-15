@@ -63,3 +63,6 @@ pub use device::{
     DeathEvent, DeathEventKind, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId,
     ProcessIdentity, ThreadHandle, ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod acceptance;
