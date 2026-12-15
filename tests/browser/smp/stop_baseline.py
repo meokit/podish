@@ -2,16 +2,21 @@
 """Run the B29 stop-baseline guest on a published Browser and Native AArch64.
 
 The guest pins one participant per guest CPU at N=2 and N=4.  CPU 0 executes
-repeated owner-only lseek calls on a private memfd while the other pinned
-lanes perform deterministic checksum work and publish per-round progress
-markers.  A pure-calculation control phase runs before the service phase.
+repeated lseek calls on a private memfd while the other pinned lanes perform
+deterministic checksum work and publish per-round progress markers.  On
+Browser these lseek calls are required to take the parallel owner-fallback
+path; on Native the parallel file fast path may handle them on the worker.  A
+pure-calculation control phase runs before the service phase, and Native
+`--stop-trace` compiles a separate causal sysinfo service exercise.
 
 The runner requires exact guest checksums, pins, progress markers and lseek
 return values, and existing Browser svcProfile/smpProfile evidence that the
 guest's lseek calls actually took the parallel owner-fallback path (not solo
-or direct).  It makes no timing or performance claims.  B29 Rust per-stop
-telemetry is not present on B28; `validate_browser_console` is the single
-parser entry point to extend when that telemetry lands.  Per-stop counters are
+or direct).  It makes no timing or performance claims.  B29 guest-stop
+telemetry is opt-in through `--stop-trace`; when enabled it sets the Browser
+URL and Native environment and requires strict raw records from both hosts.
+Native `--stop-trace` compiles a separate causal sysinfo service-exercise guest;
+Browser keeps the unmodified lseek control workload.  Per-stop counters are
 never inferred from svcProfile rows.
 """
 import argparse
@@ -62,6 +67,7 @@ ROUND_MULT = 0xBF58476D1CE4E5B9
 ROUND_XOR = 0x6A09E667F3BCC909
 HASH_BASIS = 0x243F6A8885A308D3
 SEEK_BASIS = 0x13198A2E03707344
+SYSINFO_BASIS = 0x8A5CD789635D2DFF
 
 _HELLO_RE = re.compile(
     r"stop-baseline-hello cpus=([0-9]+) control_rounds=([0-9]+) "
@@ -84,6 +90,14 @@ _OK_RE = re.compile(
     r"lseek_checksum=([0-9a-f]{16}) control_checksum=([0-9a-f]{16}) "
     r"service_checksum=([0-9a-f]{16})"
 )
+_EXERCISE_OWNER_RE = re.compile(
+    r"stop-baseline-native-exercise-owner cpu=0 calls=([0-9]+) rounds=([0-9]+) "
+    r"progress=([0-9]+) mem_unit=([0-9]+) sysinfo_checksum=([0-9a-f]{16})"
+)
+_EXERCISE_WORKER_RE = re.compile(
+    r"stop-baseline-native-exercise-worker cpu=([0-9]+) rounds=([0-9]+) "
+    r"progress=([0-9]+) checksum=([0-9a-f]{16})"
+)
 
 _CONSOLE_PREFIX_RE = re.compile(
     r"^\s*(?:console(?:\.[A-Za-z0-9_-]+)?\s*:\s*|\[console(?:\.[A-Za-z0-9_-]+)?\]\s*)"
@@ -94,6 +108,42 @@ _SVC_ROW_RE = re.compile(
     r"join_us=([0-9]+) pending=([0-9]+) driver=([0-9]+)"
 )
 _JIT_MARKER_RE = re.compile(r"\[browser-smp\] lane=([0-9]+) jit_installed")
+_GUEST_STOP_RE = re.compile(
+    r"\[guest-stop\] version=([0-9]+) generation=([0-9]+) reason=([0-9]+) "
+    r"active=([0-9]+) peers=([0-9]+) remaining=([0-9]+) duration_ns=([0-9]+) "
+    r"terminal=([0-9]+) failed=([0-9]+) lane=(-?[0-9]+) tid=(-?[0-9]+) "
+    r"bits=([0-9]+) failed_lane=(-?[0-9]+)"
+)
+_STOP_FIELDS = (
+    "version", "generation", "reason", "active", "peers", "remaining",
+    "duration_ns", "terminal", "failed", "lane", "tid", "bits", "failed_lane",
+)
+STOP_TRACE_VERSION = 1
+STOP_REASON_NONE = 0
+STOP_REASON_NORMAL = 1
+STOP_REASON_SERVICE = 2
+STOP_REASON_FAULT_REPLAY = 3
+STOP_REASON_WAIT = 4
+STOP_REASON_URGENT = 5
+STOP_REASON_MODE2 = 6
+STOP_REASON_FAILED = 7
+STOP_TERMINAL_SUCCESS = 1
+STOP_LANE_NONE = -1
+STOP_TID_NONE = -1
+STOP_FAILED_LANE_NONE = -1
+STOP_BIT_SERVICE = 1
+STOP_BIT_URGENT = 2
+STOP_BITS_VALID = STOP_BIT_SERVICE | STOP_BIT_URGENT
+STOP_REASON_NAMES = {
+    STOP_REASON_NONE: "none",
+    STOP_REASON_NORMAL: "normal",
+    STOP_REASON_SERVICE: "service",
+    STOP_REASON_FAULT_REPLAY: "fault_replay",
+    STOP_REASON_WAIT: "wait",
+    STOP_REASON_URGENT: "urgent",
+    STOP_REASON_MODE2: "mode2",
+    STOP_REASON_FAILED: "failed",
+}
 _ROUNDS_FIELDS = frozenset({"rounds", "joined_us", "unserved", "stale_faults"})
 _OWNER_FIELDS = frozenset({"pending_returns", "urgent_drains"})
 _ROUND_KEYS = _ROUNDS_FIELDS | _OWNER_FIELDS
@@ -155,6 +205,13 @@ def expected_seek_checksum(rounds=SERVICE_ROUNDS):
     return state
 
 
+def expected_sysinfo_checksum(rounds=SERVICE_ROUNDS):
+    state = SYSINFO_BASIS
+    for round_no in range(1, rounds + 1):
+        state = _mix(state ^ ((1 << 32) & MASK64) ^ round_no)
+    return state
+
+
 def expected_totals(cpus):
     control_values = [expected_phase_checksum(cpu, 0, CONTROL_ROUNDS, CONTROL_STEPS)
                       for cpu in range(cpus)]
@@ -170,7 +227,7 @@ def expected_totals(cpus):
     return control_total, service_total, seek_hash
 
 
-def validate_guest_output(output, cpus):
+def validate_guest_output(output, cpus, native_exercise=False):
     if cpus not in VCPUS:
         raise ValueError(f"stop baseline supports vCPU counts {VCPUS}, got {cpus}")
     lines = [line.strip() for line in output.splitlines() if line.strip()]
@@ -275,11 +332,53 @@ def validate_guest_output(output, cpus):
         raise ValueError(f"summary lseek checksum mismatch: {line!r}")
     if control_total != expected_control_total or service_total != expected_service_total:
         raise ValueError(f"summary aggregate checksum mismatch: {line!r}")
+    exercise = None
+    if native_exercise:
+        line = next_line("native exercise owner")
+        match = _EXERCISE_OWNER_RE.fullmatch(line)
+        if not match:
+            raise ValueError(f"unexpected native exercise owner line: {line!r}")
+        calls, ex_rounds, ex_progress, mem_unit, sysinfo_hash = match.groups()
+        calls = int(calls)
+        ex_rounds = int(ex_rounds)
+        ex_progress = int(ex_progress)
+        mem_unit = int(mem_unit)
+        sysinfo_hash = int(sysinfo_hash, 16)
+        expected_sysinfo = expected_sysinfo_checksum()
+        if (calls, ex_rounds, ex_progress, mem_unit) != (
+                SERVICE_ROUNDS, SERVICE_ROUNDS, SERVICE_ROUNDS, 1):
+            raise ValueError(f"native exercise owner mismatch: {line!r}")
+        if sysinfo_hash != expected_sysinfo:
+            raise ValueError(
+                f"native exercise sysinfo checksum {sysinfo_hash:016x} != {expected_sysinfo:016x}")
+        exercise_workers = {}
+        for cpu in range(1, cpus):
+            line = next_line("native exercise worker")
+            match = _EXERCISE_WORKER_RE.fullmatch(line)
+            if not match:
+                raise ValueError(f"unexpected native exercise worker line: {line!r}")
+            got_cpu, rounds, progress, checksum = match.groups()
+            got_cpu, rounds, progress = int(got_cpu), int(rounds), int(progress)
+            checksum = int(checksum, 16)
+            expected = expected_phase_checksum(cpu, 2, SERVICE_ROUNDS, SERVICE_STEPS)
+            if got_cpu != cpu or (rounds, progress, checksum) != (
+                    SERVICE_ROUNDS, SERVICE_ROUNDS, expected):
+                raise ValueError(
+                    f"native exercise worker cpu={cpu} mismatch: rounds={rounds} progress={progress} "
+                    f"checksum={checksum:016x}, expected rounds={SERVICE_ROUNDS} "
+                    f"progress={SERVICE_ROUNDS} checksum={expected:016x}")
+            exercise_workers[cpu] = checksum
+        exercise = dict(calls=calls, rounds=ex_rounds, progress=ex_progress,
+                        mem_unit=mem_unit, sysinfo_checksum=sysinfo_hash,
+                        worker_checksums=exercise_workers)
     if index != len(lines):
         raise ValueError(f"unexpected extra guest output line: {lines[index]!r}")
-    return dict(cpus=cpus, tids=tuple(tids), control=control, workers=workers,
-                service_calls=service_calls, final_offset=final_offset, seek_checksum=seek_hash,
-                lseek_calls=lseek_calls, control_total=control_total, service_total=service_total)
+    result = dict(cpus=cpus, tids=tuple(tids), control=control, workers=workers,
+                  service_calls=service_calls, final_offset=final_offset, seek_checksum=seek_hash,
+                  lseek_calls=lseek_calls, control_total=control_total, service_total=service_total)
+    if exercise is not None:
+        result["native_exercise"] = exercise
+    return result
 
 
 def _require_int(row, key):
@@ -294,8 +393,8 @@ def _require_int(row, key):
 def validate_profile(vcpus, rows, rounds, summary):
     """Validate existing B28 svcProfile/smpProfile evidence.
 
-    B29 Rust stop telemetry does not exist on B28 and is not inferred here.
-    Extend this function together with the raw-log parser when it lands.
+    B29 guest-stop telemetry is parsed separately from raw log lines and is
+    never inferred from these aggregate counters.
     """
     if vcpus not in VCPUS:
         raise RuntimeError(f"stop baseline supports vCPU counts {VCPUS}, got {vcpus}")
@@ -488,10 +587,173 @@ def _validate_jit_markers(log, vcpus):
     return tuple(range(vcpus))
 
 
-def validate_browser_console(log, vcpus):
-    # B29 Rust stop telemetry is pending. Add its record parser here and pass
-    # the result into validate_profile; do not infer per-stop claims from the
-    # existing svcProfile/smpProfile counters.
+def _parse_guest_stop_records(log, vcpus):
+    if vcpus not in VCPUS:
+        raise RuntimeError(f"stop trace supports vCPU counts {VCPUS}, got {vcpus}")
+    lane_limit = (1 << vcpus) - 1
+    records = []
+    generations = set()
+    for raw in log:
+        line = _canonical_console_line(raw)
+        if "[guest-stop]" not in line:
+            continue
+        if not line.startswith("[guest-stop]"):
+            raise RuntimeError(f"Malformed guest stop record: {raw!r}")
+        match = _GUEST_STOP_RE.fullmatch(line)
+        if not match:
+            raise RuntimeError(f"Malformed guest stop record: {raw!r}")
+        record = dict(zip(_STOP_FIELDS, map(int, match.groups())))
+        if record["version"] != STOP_TRACE_VERSION:
+            raise RuntimeError(f"Unsupported guest stop version: {record!r}")
+        generation = record["generation"]
+        if not 0 < generation <= MASK64:
+            raise RuntimeError(f"Invalid guest stop generation: {record!r}")
+        if generation in generations:
+            raise RuntimeError(f"Duplicate guest stop generation {generation}: {record!r}")
+        generations.add(generation)
+        reason = record["reason"]
+        if reason not in (STOP_REASON_NORMAL, STOP_REASON_SERVICE, STOP_REASON_FAULT_REPLAY,
+                          STOP_REASON_WAIT, STOP_REASON_URGENT, STOP_REASON_MODE2):
+            raise RuntimeError(f"Invalid guest stop reason: {record!r}")
+        if record["terminal"] != STOP_TERMINAL_SUCCESS:
+            raise RuntimeError(f"Guest stop terminal status is not success: {record!r}")
+        if record["failed"] != 0 or record["failed_lane"] != STOP_FAILED_LANE_NONE:
+            raise RuntimeError(f"Guest stop record reports failure: {record!r}")
+        active = record["active"]
+        if not 0 <= active <= lane_limit:
+            raise RuntimeError(f"Invalid guest stop active mask: {record!r}")
+        if reason != STOP_REASON_NORMAL and active == 0:
+            raise RuntimeError(f"Stop cause on zero active mask: {record!r}")
+        bits = record["bits"]
+        if not 0 <= bits <= STOP_BITS_VALID:
+            raise RuntimeError(f"Invalid guest stop bits: {record!r}")
+        if not 0 <= record["duration_ns"] <= MASK64:
+            raise RuntimeError(f"Invalid guest stop duration: {record!r}")
+        lane = record["lane"]
+        tid = record["tid"]
+        if lane != STOP_LANE_NONE and not 0 <= lane < vcpus:
+            raise RuntimeError(f"Invalid guest stop lane: {record!r}")
+        if tid != STOP_TID_NONE and not 1 <= tid <= 0x7FFFFFFF:
+            raise RuntimeError(f"Invalid guest stop tid: {record!r}")
+        peers = record["peers"]
+        remaining = record["remaining"]
+        if not 0 <= peers <= lane_limit or not 0 <= remaining <= lane_limit:
+            raise RuntimeError(f"Invalid guest stop peer masks: {record!r}")
+        if lane == STOP_LANE_NONE:
+            if tid != STOP_TID_NONE:
+                raise RuntimeError(f"Senderless guest stop names a tid: {record!r}")
+            if reason == STOP_REASON_NORMAL:
+                if (peers != 0 or remaining != 0 or record["duration_ns"] != 0
+                        or bits != 0):
+                    raise RuntimeError(f"Normal guest stop has nonzero cause fields: {record!r}")
+            else:
+                if reason == STOP_REASON_MODE2:
+                    pass
+                elif reason in (STOP_REASON_SERVICE, STOP_REASON_URGENT):
+                    required = STOP_BIT_SERVICE if reason == STOP_REASON_SERVICE else STOP_BIT_URGENT
+                    if bits & required == 0:
+                        raise RuntimeError(f"Ambient guest stop lacks matching stop bit: {record!r}")
+                else:
+                    raise RuntimeError(f"Senderless guest stop reason is not ambient/mode2: {record!r}")
+                if peers != active:
+                    raise RuntimeError(f"Senderless guest stop peers != active: {record!r}")
+                if remaining & ~peers:
+                    raise RuntimeError(f"Guest stop remaining tickets outside peers: {record!r}")
+        else:
+            if reason == STOP_REASON_NORMAL:
+                raise RuntimeError(f"Normal guest stop names a lane: {record!r}")
+            if reason == STOP_REASON_MODE2:
+                raise RuntimeError(f"Mode2 guest stop names a lane: {record!r}")
+            if active & (1 << lane) == 0:
+                raise RuntimeError(f"Guest stop lane is not active: {record!r}")
+            if peers != active & ~(1 << lane):
+                raise RuntimeError(f"Guest stop peers mismatch active/lane: {record!r}")
+            if remaining & ~peers:
+                raise RuntimeError(f"Guest stop remaining tickets outside peers: {record!r}")
+        records.append(record)
+    return records
+
+
+def _summarize_stop_trace(records):
+    by_reason = {}
+    patterns = {}
+    attributed = 0
+    ambient = 0
+    normal = 0
+    mode2 = 0
+    stops = 0
+    events = []
+    for record in records:
+        event = dict(record)
+        events.append(event)
+        reason = event["reason"]
+        is_ambient = (reason in (STOP_REASON_SERVICE, STOP_REASON_URGENT)
+                      and event["lane"] == STOP_LANE_NONE)
+        bucket = by_reason.setdefault(str(reason), {
+            "reason": reason,
+            "name": STOP_REASON_NAMES[reason],
+            "count": 0,
+            "attributed": 0,
+            "ambient": 0,
+            "durations_ns": [],
+        })
+        bucket["count"] += 1
+        bucket["durations_ns"].append(event["duration_ns"])
+        if reason == STOP_REASON_NORMAL:
+            normal += 1
+        else:
+            stops += 1
+            if event["lane"] != STOP_LANE_NONE:
+                attributed += 1
+                bucket["attributed"] += 1
+            elif is_ambient:
+                ambient += 1
+                bucket["ambient"] += 1
+            if reason == STOP_REASON_MODE2:
+                mode2 += 1
+        key = (reason, event["peers"], event["remaining"])
+        pattern = patterns.get(key)
+        if pattern is None:
+            pattern = {
+                "reason": reason,
+                "name": STOP_REASON_NAMES[reason],
+                "peers": event["peers"],
+                "remaining": event["remaining"],
+                "count": 0,
+            }
+            patterns[key] = pattern
+        pattern["count"] += 1
+    return {
+        "record_count": len(records),
+        "stops": stops,
+        "normal_terminals": normal,
+        "attributed_stops": attributed,
+        "ambient_stops": ambient,
+        "mode2_stops": mode2,
+        "by_reason": {key: by_reason[key] for key in sorted(by_reason, key=int)},
+        "remaining_peer_patterns": [patterns[key] for key in sorted(patterns)],
+        "events": events,
+    }
+
+
+def validate_no_stop_trace(log, label):
+    for raw in log:
+        line = _canonical_console_line(raw)
+        if "[guest-stop]" in line:
+            raise RuntimeError(f"Unexpected {label} guest stop record while disabled: {raw!r}")
+
+
+def validate_stop_trace(log, vcpus):
+    records = _parse_guest_stop_records(log, vcpus)
+    if not records:
+        raise RuntimeError("Missing B29 guest stop trace records")
+    if not any(record["reason"] == STOP_REASON_SERVICE
+               and record["active"].bit_count() >= 2 for record in records):
+        raise RuntimeError("Missing multi-lane guest stop service/rendezvous evidence")
+    return _summarize_stop_trace(records)
+
+
+def validate_browser_console(log, vcpus, stop_trace=False):
     strict_rounds = _strict_profile_records(log)
     rows, rounds = read_services(log)
     if rounds != strict_rounds:
@@ -512,18 +774,34 @@ def validate_browser_console(log, vcpus):
     lanes = _validate_jit_markers(log, vcpus)
     profile = validate_profile(vcpus, rows, rounds, counters)
     profile["jit_installed_lanes"] = lanes
+    if stop_trace:
+        trace = validate_stop_trace(log, vcpus)
+        if trace["stops"] < profile["rounds"]:
+            raise RuntimeError(
+                f"Browser guest stop trace has {trace['stops']} non-normal tickets "
+                f"below profiled service rounds {profile['rounds']}")
+        profile["stop_trace"] = trace
+    else:
+        validate_no_stop_trace(log, "Browser")
     return profile
 
 
-def compile_guest(zig, output):
-    subprocess.run(
-        [zig, "cc", "-target", "aarch64-linux-musl", "-O3", "-static", "-pthread", "-std=c11",
-         "-Wall", "-Wextra", "-Werror", "-s", "-o", str(output), str(HERE / "stop_baseline.c")],
-        check=True)
+def compile_guest(zig, output, native_exercise=False):
+    command = [zig, "cc", "-target", "aarch64-linux-musl", "-O3", "-static", "-pthread", "-std=c11",
+               "-Wall", "-Wextra", "-Werror", "-s"]
+    if native_exercise:
+        command.append("-DSTOP_BASELINE_NATIVE_SYSINFO_EXERCISE=1")
+    command.extend(["-o", str(output), str(HERE / "stop_baseline.c")])
+    subprocess.run(command, check=True)
     return output
 
 
-def run_browser(browser, site, guest, vcpus):
+def probe_query(vcpus, stop_trace=False):
+    query = f"vcpus={vcpus}&smpProfile=1&svcProfile=1"
+    return query + "&stopTrace=1" if stop_trace else query
+
+
+def run_browser(browser, site, guest, vcpus, stop_trace=False):
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp)
         write_fixture(fixture, guest.read_bytes())
@@ -540,7 +818,7 @@ def run_browser(browser, site, guest, vcpus):
             page.on("console", lambda message: log.append(message.text))
             page.on("pageerror", lambda error: page_errors.append(str(error)))
             try:
-                page.goto(f"http://127.0.0.1:{server.server_port}/probe?vcpus={vcpus}&smpProfile=1&svcProfile=1")
+                page.goto(f"http://127.0.0.1:{server.server_port}/probe?{probe_query(vcpus, stop_trace)}")
                 page.wait_for_selector("pre[data-exit], pre[data-error]", state="attached",
                                        timeout=WAIT_TIMEOUT_MS)
                 if result.get_attribute("data-exit") != "0":
@@ -555,7 +833,7 @@ def run_browser(browser, site, guest, vcpus):
                     raise RuntimeError(f"expected {vcpus} pthread workers, got {workers}")
                 output = result.text_content() or ""
                 guest_result = validate_guest_output(output, vcpus)
-                profile = validate_browser_console(log, vcpus)
+                profile = validate_browser_console(log, vcpus, stop_trace=stop_trace)
                 return guest_result, profile
             except Exception as exc:
                 raise RuntimeError(
@@ -566,7 +844,19 @@ def run_browser(browser, site, guest, vcpus):
                 thread.join()
 
 
-def run_native(cli, dotnet, guest, vcpus):
+def native_environment(stop_trace=False):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("PODISH_", "FIBERCPU_", "DYLD_", "DOTNET_STARTUP_HOOKS"))}
+    env.pop("FIBERISH_TRACE_GUEST_STOPS", None)
+    env.update(PODISH_SKIP_BLOCKS_EXPORT="1", DOTNET_TieredCompilation="0")
+    if stop_trace:
+        env["FIBERISH_TRACE_GUEST_STOPS"] = "1"
+    return env
+
+
+def run_native(cli, dotnet, guest, vcpus, stop_trace=False, native_exercise=None):
+    if native_exercise is None:
+        native_exercise = stop_trace
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root"
         (root / "bin").mkdir(parents=True)
@@ -574,16 +864,27 @@ def run_native(cli, dotnet, guest, vcpus):
         target.write_bytes(guest.read_bytes())
         target.chmod(0o755)
         command = [str(cli)] if cli.suffix != ".dll" else [dotnet, str(cli)]
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("PODISH_", "FIBERCPU_", "DYLD_", "DOTNET_STARTUP_HOOKS"))}
-        env.update(PODISH_SKIP_BLOCKS_EXPORT="1", DOTNET_TieredCompilation="0")
         result = subprocess.run(
             [*command, "run", "--rm", "--rootfs", str(root), "--log-driver", "none", "--memory", "1G",
              "--vcpus", str(vcpus), "-XX:JitMode=region", "--", "/bin/sh"],
-            capture_output=True, text=True, timeout=WAIT_TIMEOUT_MS / 1000, env=env)
+            capture_output=True, text=True, timeout=WAIT_TIMEOUT_MS / 1000,
+            env=native_environment(stop_trace))
         if result.returncode != 0:
             raise RuntimeError(f"Native guest exited {result.returncode}\n{result.stdout}\n{result.stderr}")
-        return validate_guest_output(result.stdout, vcpus)
+        guest_result = validate_guest_output(result.stdout, vcpus, native_exercise=native_exercise)
+        stderr_lines = result.stderr.splitlines()
+        if stop_trace:
+            trace = validate_stop_trace(stderr_lines, vcpus)
+            if native_exercise and trace["stops"] < SERVICE_ROUNDS:
+                # The Native exercise performs one causal owner-service sysinfo
+                # call per round; this is a lower bound, not exact attribution.
+                raise RuntimeError(
+                    f"Native sysinfo exercise trace has {trace['stops']} non-normal terminal "
+                    f"events, expected at least {SERVICE_ROUNDS}")
+        else:
+            validate_no_stop_trace(stderr_lines, "Native")
+            trace = None
+        return guest_result, trace
 
 
 def main():
@@ -595,6 +896,8 @@ def main():
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--vcpus", type=int, nargs="+", default=list(VCPUS))
     parser.add_argument("--out", type=Path, help="Write JSON evidence report")
+    parser.add_argument("--stop-trace", action="store_true",
+                        help="Enable B29 guest-stop tracing and require raw records from each host")
     args = parser.parse_args()
     if any(vcpus not in VCPUS for vcpus in args.vcpus):
         parser.error(f"stop_baseline supports vCPU counts {VCPUS}")
@@ -603,18 +906,32 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         guest = compile_guest(args.zig, Path(tmp) / "stop_baseline")
         digest = hashlib.sha256(guest.read_bytes()).hexdigest()
+        native_guest = None
+        if args.cli and args.stop_trace:
+            native_guest = compile_guest(
+                args.zig, Path(tmp) / "stop_baseline_native_exercise", native_exercise=True)
         launch = {"executable_path": str(args.chromium)} if args.chromium else {"channel": "chrome"}
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(**launch)
             try:
                 print(f"ELF sha256={digest} Chrome={browser.version}", flush=True)
                 report.update(sha256=digest, chrome=browser.version)
+                if native_guest is not None:
+                    exercise_digest = hashlib.sha256(native_guest.read_bytes()).hexdigest()
+                    report["native_exercise_sha256"] = exercise_digest
+                    print(f"Native exercise ELF sha256={exercise_digest} workload=lseek-control+sysinfo-exercise",
+                          flush=True)
                 for vcpus in args.vcpus:
                     try:
-                        guest_result, profile = run_browser(browser, args.site, guest, vcpus)
-                        entry = {"host": "browser", "vcpus": vcpus, "guest": guest_result, "profile": profile}
+                        guest_result, profile = run_browser(
+                            browser, args.site, guest, vcpus, stop_trace=args.stop_trace)
+                        trace = profile.pop("stop_trace", None)
+                        entry = {"host": "browser", "vcpus": vcpus, "workload": "browser-lseek-control",
+                                 "guest": guest_result, "profile": profile}
+                        if trace is not None:
+                            entry["stop_trace"] = trace
                         report["runs"].append(entry)
-                        print(f"browser vcpus={vcpus}", flush=True)
+                        print(f"browser vcpus={vcpus} workload=browser-lseek-control", flush=True)
                         print(json.dumps(entry, sort_keys=True), flush=True)
                     except Exception as exc:
                         failures.append(f"browser vcpus={vcpus}: {exc}")
@@ -622,10 +939,20 @@ def main():
                 if args.cli:
                     for vcpus in args.vcpus:
                         try:
-                            guest_result = run_native(args.cli, args.dotnet, guest, vcpus)
-                            entry = {"host": "native", "vcpus": vcpus, "guest": guest_result}
+                            exercise = args.stop_trace
+                            run_guest = native_guest if exercise else guest
+                            guest_result, trace = run_native(
+                                args.cli, args.dotnet, run_guest, vcpus, stop_trace=args.stop_trace)
+                            workload = ("native-lseek-control+sysinfo-exercise" if exercise
+                                        else "native-lseek-control")
+                            entry = {"host": "native", "vcpus": vcpus, "workload": workload,
+                                     "guest": guest_result}
+                            if exercise:
+                                entry["service_exercise"] = guest_result["native_exercise"]
+                            if trace is not None:
+                                entry["stop_trace"] = trace
                             report["runs"].append(entry)
-                            print(f"native vcpus={vcpus}", flush=True)
+                            print(f"native vcpus={vcpus} workload={workload}", flush=True)
                             print(json.dumps(entry, sort_keys=True), flush=True)
                         except Exception as exc:
                             failures.append(f"native vcpus={vcpus}: {exc}")

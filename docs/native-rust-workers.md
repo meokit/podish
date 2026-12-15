@@ -107,11 +107,12 @@ Rust 维护每个 MM 的代次和活跃 lane 集合。破坏性修改先阻止�
 
 ### B29 服务调用基线
 
-[基线脚本](../tests/browser/smp/stop_baseline.py)用 Zig 编译一次 [AArch64 测试程序](../tests/browser/smp/stop_baseline.c)，分别交给开启 SMP 的 Browser 发布包和 Native CLI。默认覆盖 2 核和 4 核。运行前将 `SITE` 指向发布包的 `wwwroot`，将 `CLI` 指向 Native 可执行文件。
+[基线脚本](../tests/browser/smp/stop_baseline.py)用 Zig 编译 [AArch64 测试程序](../tests/browser/smp/stop_baseline.c)。默认让开启 SMP 的 Browser 发布包和 Native CLI 分别在 2 核和 4 核下运行同一个 ELF。运行前将 `SITE` 指向发布包的 `wwwroot`，将 `CLI` 指向 Native 可执行文件。
 
 ```sh
 python3 -B -m unittest discover -s tests/browser/smp -p test_stop_baseline.py
 python3 -B tests/browser/smp/stop_baseline.py "$SITE" --cli "$CLI" --out /tmp/stop-baseline.json
+python3 -B tests/browser/smp/stop_baseline.py "$SITE" --cli "$CLI" --stop-trace --out /tmp/stop-trace.json
 ```
 
 每个 guest CPU 固定一个线程。计算阶段结束后，CPU 0 每轮发布序号并对私有 memfd 执行一次 `lseek`，等所有同伴写入该轮进度后才开始下一轮。测试校验每个线程的计算结果、每次调用的返回值和最终偏移。
@@ -119,6 +120,24 @@ python3 -B tests/browser/smp/stop_baseline.py "$SITE" --cli "$CLI" --out /tmp/st
 B28 上连续四次运行，两端的计算结果均一致。Browser 每次报告 66 次 `lseek`，其中准备和收尾各一次走单任务路径，另外 64 次由调度线程处理，直接处理和未服务调用均为零。Native 在此阶段仅校验 guest 行为。进度标记能证明同伴完成了对应轮次，无法确定它们在服务执行期间是否停下。全局汇合次数和等待时长需要独立的停机事件记录。
 
 [Native 双核宿主等待测试](../Fiberish.Tests/Core/GuestStopBoundaryTests.cs)固定请求任务在 CPU 0，扣住异步 `ioctl` 的回复。只有 CPU 0 的另一个任务和 CPU 1 的任务都写入标记并退出，测试才放行回复。请求方随后只接收一次结果。另一个用例让排队请求的任务在驱动启动前退出，核对排队数从 1 降至 0、活跃数保持 1，驱动只调用一次。两项测试中 C# 服务泵都能继续运行，暂停服务泵时的进度和全局停机次数需要另行验证。
+
+### 如何解读 B29 的停机记录
+
+默认关闭记录。开启 `--stop-trace` 后，脚本为 Browser 设置 `stopTrace=1`，为 Native CLI 设置 `FIBERISH_TRACE_GUEST_STOPS=1`。两端都由 [Rust 记录器](../Fiberish.Kernel/src/resident/stop_trace.rs) 保存每轮首次观测到的原因，调度线程在本轮排空后输出一条 `[guest-stop]`。Browser 写入 worker 控制台，Native 写入标准错误。报告按宿主和 vCPU 数保存原始事件及汇总。
+
+| 环境 | 开启追踪时的负载 | 能核对的证据 |
+| --- | --- | --- |
+| Browser | 沿用 `browser-lseek-control` | 通过服务统计核对 64 次并行 `lseek` 回到调度线程。检查存在多 lane 的服务事件，且排除正常结束后的记录数至少覆盖服务轮数 |
+| Native | 在相同固定亲和性的线程上追加 `sysinfo` 阶段，使用单独编译的 ELF | Native worker 可以直接执行部分 `lseek`。追加阶段由 CPU 0 串行调用 64 次 `sysinfo`，每次核对返回值和内存统计，等其余线程发布该轮进度。报告单列 `native_exercise_sha256` 和 `service_exercise` |
+
+脚本要求两端都出现至少一条有多个活跃 lane 的服务记录。Native 追加阶段开启时，整个运行至少要有 64 条排除正常结束后的终态记录。普通结束记录不能补足缺失的事件。这个下限能发现严重截断，无法检测所有丢失，也不能把 64 条记录逐一归到 64 次调用。
+
+两端开启追踪时的工作量不同，不能直接比较停机总数或耗时。关闭追踪后，两端均运行原始对照负载，并检查日志中没有停机记录。
+
+- `generation` 标识一次池提交。`reason` 依次编码为正常结束（1）、服务（2）、故障或重放（3）、等待（4）、紧急事件（5）、调度线程请求排空（6）和失败（7）。后续失败另记 `failed` 和 `failed_lane`，保留初始原因。
+- `active` 是初始活跃 lane 集合。能定位发起 lane 时，`peers` 排除该 lane。只看到共享停止位时，`peers` 包含整个活跃集合，`lane` 与 `tid` 均为 -1。能定位 lane 但缺少可靠任务身份时，`tid` 仍为 -1。
+- `remaining` 记录首次观测时尚未取回的作业票据，包含已完成但未领取的结果。`duration_ns` 从调度线程首次观察到原因计至排空。两者都无法说明某个同伴实际暂停了多久，也不能把某次停机归到特定系统调用。
+- 当前记录范围是池的一轮提交。单任务等待、空闲 lane 休眠、局部同步和定向失效确认仍需各自的事件来源。判断全局停机还需核对目标集合及逐 lane 的确认代次。
 
 ### 用进度证明隔离
 

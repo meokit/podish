@@ -6,7 +6,9 @@
 // the owner-service lane in the service phase and runs lseek on a private
 // memfd; every other lane performs deterministic checksum work and publishes a
 // progress marker for each service round.  A pure calculation control phase
-// runs first on all participants.
+// runs first on all participants.  Native opt-in tracing compiles an additional
+// sysinfo service phase on the same pinned workers to force owner-service
+// rendezvous independently of the lseek fast path.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +23,9 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+#include <sys/sysinfo.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -52,6 +57,9 @@ enum {
 #define ROUND_XOR UINT64_C(0x6a09e667f3bcc909)
 #define HASH_BASIS UINT64_C(0x243f6a8885a308d3)
 #define SEEK_BASIS UINT64_C(0x13198a2e03707344)
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+#define SYSINFO_BASIS UINT64_C(0x8a5cd789635d2dff)
+#endif
 
 struct barrier {
     _Atomic unsigned count;
@@ -65,6 +73,9 @@ struct participant {
     int tid;
     uint64_t control_checksum;
     uint64_t service_checksum;
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+    uint64_t exercise_checksum;
+#endif
 };
 
 static pid_t leader;
@@ -77,6 +88,14 @@ static _Atomic uint32_t control_progress[MaxCpus];
 static _Atomic uint32_t service_progress[MaxCpus];
 static _Atomic uint32_t service_go;
 static _Atomic uint32_t service_done;
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+static _Atomic uint32_t exercise_progress[MaxCpus];
+static _Atomic uint32_t exercise_go;
+static _Atomic uint32_t exercise_done;
+static uint32_t last_exercise_calls;
+static uint32_t last_exercise_mem_unit;
+static uint32_t last_exercise_progress;
+#endif
 static struct participant participants[MaxCpus];
 
 static uint64_t mix(uint64_t value) {
@@ -218,6 +237,54 @@ static uint64_t run_service_owner(void) {
     return hash;
 }
 
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+static uint64_t expected_sysinfo_checksum(unsigned rounds) {
+    uint64_t state = SYSINFO_BASIS;
+    for (unsigned round = 1; round <= rounds; ++round)
+        state = mix(state ^ (UINT64_C(1) << 32) ^ (uint64_t)round);
+    return state;
+}
+
+static uint64_t run_native_exercise_worker(unsigned cpu) {
+    uint64_t state = phase_seed(cpu, 2);
+    for (unsigned round = 1; round <= ServiceRounds; ++round) {
+        wait_atomic_at_least(&exercise_go, round, WaitTimeoutMs);
+        state = compute_round(state, 2, round, ServiceSteps);
+        atomic_store_explicit(&exercise_progress[cpu], round, memory_order_release);
+    }
+    wait_atomic_at_least(&exercise_done, 1, WaitTimeoutMs);
+    return state;
+}
+
+static uint64_t run_native_exercise_owner(void) {
+    uint64_t hash = SYSINFO_BASIS;
+    uint32_t calls = 0;
+    uint32_t last_mem_unit = 0;
+    for (unsigned round = 1; round <= ServiceRounds; ++round) {
+        atomic_store_explicit(&exercise_go, round, memory_order_release);
+        struct sysinfo info = {0};
+        long result = syscall(SYS_sysinfo, &info);
+        CHECK(result == 0);
+        CHECK(info.mem_unit == 1);
+        CHECK(info.totalram > 0);
+        CHECK(info.freeram <= info.totalram);
+        CHECK(info.procs >= 1);
+        ++calls;
+        last_mem_unit = (uint32_t)info.mem_unit;
+        hash = mix(hash ^ ((uint64_t)last_mem_unit << 32) ^ (uint64_t)round);
+        for (unsigned peer = 1; peer < cpus; ++peer)
+            wait_atomic_at_least(&exercise_progress[peer], round, WaitTimeoutMs);
+    }
+    CHECK(calls == ServiceRounds);
+    CHECK(hash == expected_sysinfo_checksum(ServiceRounds));
+    last_exercise_calls = calls;
+    last_exercise_mem_unit = last_mem_unit;
+    last_exercise_progress = calls;
+    atomic_store_explicit(&exercise_done, 1, memory_order_release);
+    return hash;
+}
+#endif
+
 static void* worker_main(void* argument) {
     struct participant* participant = argument;
     participant->tid = (int)syscall(SYS_gettid);
@@ -227,6 +294,9 @@ static void* worker_main(void* argument) {
     participant->control_checksum = run_control(participant->cpu);
     barrier_wait(&control_done_barrier, WaitTimeoutMs);
     participant->service_checksum = run_service_worker(participant->cpu);
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+    participant->exercise_checksum = run_native_exercise_worker(participant->cpu);
+#endif
     return participant;
 }
 
@@ -252,6 +322,9 @@ int main(void) {
     for (unsigned cpu = 0; cpu < cpus; ++cpu) {
         atomic_init(&control_progress[cpu], 0);
         atomic_init(&service_progress[cpu], 0);
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+        atomic_init(&exercise_progress[cpu], 0);
+#endif
         participants[cpu] = (struct participant){
             .thread = 0,
             .cpu = cpu,
@@ -262,6 +335,10 @@ int main(void) {
     }
     atomic_init(&service_go, 0);
     atomic_init(&service_done, 0);
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+    atomic_init(&exercise_go, 0);
+    atomic_init(&exercise_done, 0);
+#endif
 
     participants[0].tid = (int)syscall(SYS_gettid);
     CHECK(participants[0].tid == leader);
@@ -275,6 +352,10 @@ int main(void) {
         CHECK(atomic_load_explicit(&control_progress[cpu], memory_order_acquire) == ControlRounds);
 
     uint64_t seek_hash = run_service_owner();
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+    uint64_t exercise_hash = run_native_exercise_owner();
+    participants[0].exercise_checksum = exercise_hash;
+#endif
     for (unsigned cpu = 1; cpu < cpus; ++cpu) {
         void* joined = NULL;
         CHECK(pthread_join(participants[cpu].thread, &joined) == 0 && joined == &participants[cpu]);
@@ -282,6 +363,9 @@ int main(void) {
         for (unsigned peer = 0; peer < cpu; ++peer)
             CHECK(participants[cpu].tid != participants[peer].tid);
         CHECK(atomic_load_explicit(&service_progress[cpu], memory_order_acquire) == ServiceRounds);
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+        CHECK(atomic_load_explicit(&exercise_progress[cpu], memory_order_acquire) == ServiceRounds);
+#endif
     }
     // Final seek runs only after all guest peers have exited, so it is solo.
     CHECK(syscall(SYS_lseek, memfd, 0, SEEK_CUR) == (long)last_offset);
@@ -316,5 +400,15 @@ int main(void) {
            "\n",
            cpus, cpus, ControlRounds, ServiceRounds, ServiceRounds + 2, last_offset, seek_hash, control_total,
            service_total);
+#ifdef STOP_BASELINE_NATIVE_SYSINFO_EXERCISE
+    printf("stop-baseline-native-exercise-owner cpu=0 calls=%u rounds=%u progress=%u mem_unit=%u "
+           "sysinfo_checksum=%016" PRIx64 "\n",
+           last_exercise_calls, ServiceRounds, last_exercise_progress, last_exercise_mem_unit,
+           participants[0].exercise_checksum);
+    for (unsigned cpu = 1; cpu < cpus; ++cpu)
+        printf("stop-baseline-native-exercise-worker cpu=%u rounds=%u progress=%u checksum=%016" PRIx64 "\n", cpu,
+               ServiceRounds, atomic_load_explicit(&exercise_progress[cpu], memory_order_acquire),
+               participants[cpu].exercise_checksum);
+#endif
     return 0;
 }
