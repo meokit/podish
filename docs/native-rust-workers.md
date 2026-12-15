@@ -17,6 +17,8 @@ Native 与 Browser 共用 Rust 状态机。单核也走相同的任务与服务�
 
 ### 现有代码的迁移边界
 
+[B29 调度与执行权审计](b29-scheduler-audit.md)梳理了任务选择、worker 回调、共享停止字和整轮资源释放的边界，并列出解除汇合前需要验证的竞态。
+
 | 当前入口 | 迁移和删除条件 |
 | --- | --- |
 | [KernelScheduler](../Fiberish.Core/Core/KernelScheduler.cs)、[优先级](../Fiberish.Core/Core/KernelScheduler.Priority.cs)、[Process](../Fiberish.Core/Core/Process.cs) 和 [FiberTask](../Fiberish.Core/Core/FiberTask.cs) | 迁出运行循环、就绪选择、线程组、亲子关系、任务状态、等待和续体。把宿主启动、查询和关闭收敛为会话接口，删除托管可写副本 |
