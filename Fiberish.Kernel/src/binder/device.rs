@@ -719,7 +719,28 @@ impl BinderDevice {
     /// the guest wire carries only pointer, cookie and kind, a replay of an
     /// identical done command after a new delivery for the same
     /// pointer/cookie/kind is indistinguishable from acknowledging the new
-    /// delivery. Other commands return `EOPNOTSUPP` without changing state.
+    /// delivery.
+    ///
+    /// `RequestDeath`, `ClearDeath` and `DeadBinderDone` resolve guest
+    /// handle/cookie fields against the caller connection's exact live member
+    /// and the per-holder death indexes while holding the same device lock.
+    /// `RequestDeath` handle 0 targets the current context manager (absent
+    /// `EINVAL`) and a nonzero handle targets that live holder handle; a
+    /// duplicate active target returns `EBUSY`, and an already closed owner
+    /// queues one `DeadBinder` immediately. `ClearDeath` nonzero selects the
+    /// exact holder handle watch with that cookie; handle 0 selects the oldest
+    /// still-active manager watch generation of this holder with that cookie
+    /// (including generations that survived a manager restart) and rejects a
+    /// duplicate deferred clear on that oldest watch with `EINVAL` instead of
+    /// skipping to a newer one. `DeadBinderDone(cookie)` selects the oldest
+    /// delivered, not yet acknowledged `DeadBinder` of this holder and cookie,
+    /// regardless of registration order or target, and never matches queued or
+    /// acknowledged watches. Because the wire carries only a cookie, a repeat
+    /// cannot be distinguished from the next eligible delivered watch or
+    /// handle-0 clear once the prior one has finished.
+    ///
+    /// `Transaction`, `Reply` and `FreeBuffer` return `EOPNOTSUPP` without
+    /// changing state.
     pub fn apply_command(&self, thread: ThreadHandle, command: BinderCommand) -> BinderResult<()> {
         match command {
             BinderCommand::EnterLooper => return self.enter_looper(thread),
@@ -763,15 +784,26 @@ impl BinderDevice {
                     NodeNotificationKind::Acquire,
                 )
             }
+            BinderCommand::RequestDeath { handle, cookie } => {
+                if handle == 0 {
+                    state.request_manager_death_watch(self.id, thread.connection, None, cookie)?;
+                } else {
+                    state.request_handle_death_watch(self.id, thread.connection, handle, cookie)?;
+                }
+                Ok(())
+            }
+            BinderCommand::ClearDeath { handle, cookie } => {
+                state.clear_death_command(thread.connection, handle, cookie)
+            }
+            BinderCommand::DeadBinderDone(cookie) => {
+                state.dead_binder_done_command(thread.connection, cookie)
+            }
             BinderCommand::EnterLooper
             | BinderCommand::RegisterLooper
             | BinderCommand::ExitLooper => unreachable!("looper commands handled before locking"),
             BinderCommand::Transaction(_)
             | BinderCommand::Reply(_)
-            | BinderCommand::FreeBuffer(_)
-            | BinderCommand::RequestDeath { .. }
-            | BinderCommand::ClearDeath { .. }
-            | BinderCommand::DeadBinderDone(_) => Err(BinderError::Unsupported),
+            | BinderCommand::FreeBuffer(_) => Err(BinderError::Unsupported),
         }
     }
 

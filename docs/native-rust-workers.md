@@ -98,7 +98,7 @@ Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定�
 
 订阅方领取死亡通知后才能确认。通知已入队但尚未确认时，清除请求会推迟到确认后，再投递一次 `ClearDeathDone`。关闭订阅方连接会丢弃它的订阅和待领事件。普通句柄的引用数降到零时，未清除的订阅会保留句柄，强弱引用计数和缓冲区固定计数不因此增加。
 
-[重启测试](../Fiberish.Kernel/src/binder/device/death/tests.rs)让同一连接用相同 cookie 订阅两代 manager，在两代都关闭后先后领取、逆序确认。Rust 接口要求提供订阅句柄和 cookie。生产 ioctl 仍由托管 Binder 处理，后续适配层需要将 guest 仅提供 cookie 的确认关联到已交付的订阅。当前模型由调用方提供进程和任务身份，任务退出仍待接入。
+[重启测试](../Fiberish.Kernel/src/binder/device/death/tests.rs)让同一连接用相同 cookie 订阅两代 manager，在两代都关闭后先后领取、逆序确认。Rust 的精确确认接口要求提供订阅句柄和 cookie。B36b7–8 说明了命令中只有 cookie 时的匹配顺序。当前模型由调用方提供进程和任务身份，任务退出仍待接入。
 
 [普通节点和句柄](../Fiberish.Kernel/src/binder/device/object.rs)也使用设备锁。节点由设备、所有者连接和代次标识。每个持有连接为同一节点保留一个非零句柄。首次获取句柄会增加一次临时传递引用。[引用计数](../Fiberish.Kernel/src/binder/device/reference.rs)分别维护长期和临时的强弱引用。目标缓冲区可在持有连接关闭后继续保留节点，调用方须用对应的 `BufferPin` 解除固定，重复释放会失败。
 
@@ -135,6 +135,14 @@ Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定�
 这一步接通三种线程登记命令、四种句柄引用命令和两种节点确认命令。句柄 0 的引用命令成功且不改变计数。普通句柄只调整调用者连接的常驻引用，随 buffer 转移的引用保持不变。[节点确认](../Fiberish.Kernel/src/binder/device/object.rs)按所有者连接、指针、cookie 和事件类型找到已交付的通知，再用精确通知 ID 完成确认。若新通知已交付且指针、cookie、类型均相同，guest 命令没有额外的序号可以区分旧确认的重放。
 
 [命令执行验收](../Fiberish.Kernel/src/binder/apply_acceptance.rs)通过公开接口检查命令重试、线程重新绑定和引用隔离。未接通的命令返回 `-EOPNOTSUPP`，保留消费游标。
+
+### B36b7–8 按连接和交付顺序确认死亡通知
+
+[死亡通知命令](../Fiberish.Kernel/src/binder/device/death.rs)从当前线程取得持有连接。`BC_REQUEST_DEATH_NOTIFICATION` 使用句柄 0 时订阅当前 manager，其他句柄指向该连接持有的节点。普通节点的所有者已关闭时，成功订阅会立即排入一次 `DeadBinder`。
+
+同一连接可以在 manager 重启后重复使用 cookie。清除句柄 0 上的订阅时，优先处理该 cookie 下仍有效的最早一代。若它已在等待确认，重复清除返回 `-EINVAL`，保留新订阅。`BC_DEAD_BINDER_DONE` 只携带 cookie，因此按此连接上实际交付的先后顺序，确认首个同 cookie 且尚未确认的通知。使用精确订阅 ID 乱序确认时，相应通知也会从待确认队列移除。前一项完成后，协议无法区分完全相同的命令重放与对下一项的合法操作。
+
+[字节流验收](../Fiberish.Kernel/src/binder/death_command_acceptance.rs)把 16 字节清除命令和 12 字节确认命令放在一起。通知还未交付时，清除请求已生效，确认失败，游标停在 16。领取通知后沿用原缓冲区从 16 重试，游标到达 28，只收到一次匹配的 `ClearDeathDone`。事务、回复和释放 buffer 的命令仍待接入，生产 ioctl 仍由托管路径处理。
 
 ## 实施顺序和退出条件
 

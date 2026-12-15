@@ -92,3 +92,6 @@ mod command_acceptance;
 
 #[cfg(test)]
 mod apply_acceptance;
+
+#[cfg(test)]
+mod death_command_acceptance;
