@@ -5,6 +5,7 @@
 //! pinning the memory lifetime or running the CPU callback.
 
 use super::{ExitCoordinator, TaskKey};
+pub(crate) mod idle;
 use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{
     InterruptReason, InterruptReceipt, InterruptSet, RunBook, RunTicket,
@@ -67,6 +68,7 @@ pub(super) struct DispatchState {
     slots: Vec<Option<(TaskKey, u64)>>,
     entries: HashMap<TaskKey, Entry>,
     runbook: RunBook,
+    idle: idle::IdleRegistry,
 }
 
 impl Drop for DispatchState {
@@ -74,6 +76,7 @@ impl Drop for DispatchState {
         for (_, entry) in self.entries.drain() {
             terminate(&entry.task);
         }
+        self.idle.offline_all();
     }
 }
 
@@ -134,6 +137,7 @@ impl DispatchState {
     // re-admitted or parked; terminal outcomes converge on one removal and
     // termination path here, leaving exact-key membership cleanup to the caller.
     fn settle_entry(&mut self, key: TaskKey, now: i64, outcome: RunOutcome) -> bool {
+        let mut notify_allowed = 0u64;
         let keep = {
             let Self {
                 queue,
@@ -157,6 +161,7 @@ impl DispatchState {
                                     Self::set_slot_in(slots, ready, key);
                                     entry.spec.since = now;
                                     entry.phase = Phase::Ready(ready);
+                                    notify_allowed = entry.spec.allowed;
                                     false
                                 }
                                 None => true,
@@ -182,6 +187,9 @@ impl DispatchState {
         };
         if !keep {
             self.entries.remove(&key);
+        }
+        if notify_allowed != 0 {
+            self.idle.notify_allowed(notify_allowed);
         }
         keep
     }
@@ -312,6 +320,8 @@ impl ExitCoordinator {
             if created {
                 state.dispatch = None;
             }
+        } else if let Some(dispatch) = state.dispatch.as_deref() {
+            dispatch.idle.notify_allowed(spec.allowed);
         }
         admitted
     }
@@ -332,7 +342,7 @@ impl ExitCoordinator {
                 let Some(dispatch) = state.dispatch.as_deref() else {
                     return false;
                 };
-                if dispatch.runbook.lane_busy(lane) {
+                if dispatch.runbook.lane_busy(lane) || dispatch.idle.is_registered(lane) {
                     return false;
                 }
                 dispatch.queue.pick(lane, now, |ticket| {
@@ -456,8 +466,10 @@ impl ExitCoordinator {
         }
         dispatch.set_slot(ticket, key);
         entry.spec.since = now;
+        let allowed = entry.spec.allowed;
         entry.phase = Phase::Ready(ticket);
         dispatch.entries.insert(key, entry);
+        dispatch.idle.notify_allowed(allowed);
         true
     }
 }

@@ -189,6 +189,8 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 [空闲通知](../Fiberish.Kernel/src/resident/doorbell.rs)按 lane 区分实例、上线代次和通知序号。等待方先取令牌，再检查是否有工作。发布方先发布工作，再递增通知序号。即使通知先于休眠到达，等待方也能发现序号已改变。Native worker 可限时等待，Browser 事件循环可用 `recheck` 检查。遇到 `RecheckBusy` 时应在后续事件循环重试。过期的上线代次不能唤醒或关闭重新上线的 lane。
 
+在受控 Rust 会话中，[`arm_idle`](../Fiberish.Kernel/src/exit/dispatch/idle.rs) 持同一把会话锁检查执行权、就绪队列和空闲登记。已有可运行任务时，登记失败，worker 应重试选取任务。登记成功后，首次入队、唤醒已挂起任务和重新排队只通知亲和性允许且已登记的 lane。通知提示 worker 重新检查队列，不预留任务。worker 等待时不持会话锁，重试派发前须释放 `IdleWait`。最后一个持有会话的强引用释放时，仍在等待的 lane 收到离线通知。
+
 [Chrome 测试](../tests/browser/smp/dispatch_probe.rs)中，lane 0 在第一次回调向最高编号的 lane 依次发送调试、抢占和调试请求，第二次回调检查目标仍在执行。目标在其他 lane 完成后读取合并的原因。线程结束后，测试检查执行已结束且旧票据不再接受请求。该测试沿用上面的 B30 命令。生产 guest 仍使用共享轮次停止字。
 
 ### 用进度证明隔离

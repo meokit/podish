@@ -4,6 +4,7 @@
 //! handles bind capabilities to exact group/task epochs and drive bounded
 //! callbacks without owning a second scheduler or state table.
 use super::{ensure_group_locked, ExitCoordinator, TaskKey};
+use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
@@ -47,6 +48,13 @@ impl DispatchSession {
             process,
             mm,
         })
+    }
+
+    /// Register one idle lane wait atomically with readiness and execution
+    /// ownership checks. Returns `None` for an invalid or already armed lane,
+    /// a lane holding an execution right or a lane with eligible ready work.
+    pub fn arm_idle(&self, lane: u32, now: i64) -> Option<IdleWait> {
+        super::dispatch::idle::arm(&self.coordinator, lane, now)
     }
 
     /// Drive bounded executions on one lane until a claim fails, the limit is
