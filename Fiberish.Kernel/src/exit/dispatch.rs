@@ -1137,4 +1137,6 @@ mod interrupt_tests;
 mod mm_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod service_acceptance;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod service_races;
