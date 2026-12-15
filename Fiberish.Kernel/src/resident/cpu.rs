@@ -4177,41 +4177,129 @@ mod tests {
         }
     }
 
+    const TEST_CANDIDATE_LANE: u32 = 1;
+    const TEST_CANDIDATE_ENTERED: u32 = 1 << TEST_CANDIDATE_LANE;
     const TEST_CANDIDATE_HOLD: u32 = 1 << 31;
 
     fn prepare_sibling_failure_case(primary: &TestSetup, candidate: &TestSetup) {
         primary.context.gate_lane.store(0, Ordering::Relaxed);
         primary.context.gate_open.store(false, Ordering::Release);
         primary.context.reject_lane.store(0, Ordering::Relaxed);
-        candidate.context.defer_lane.store(1, Ordering::Relaxed);
+        candidate
+            .context
+            .defer_lane
+            .store(TEST_CANDIDATE_LANE as i32, Ordering::Relaxed);
         candidate
             .context
             .defer_until
             .store(TEST_CANDIDATE_HOLD, Ordering::Release);
     }
 
-    fn drive_sibling_failure_before_candidate_completion(
+    fn wait_for_candidate_entered(candidate: &TestSetup) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while candidate.context.entered.load(Ordering::Acquire) & TEST_CANDIDATE_ENTERED == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "candidate lane entry was not observed before failing primary release"
+            );
+            thread::yield_now();
+        }
+    }
+
+    struct SiblingFailureGuard<'a> {
         pool: *mut CpuPool,
-        primary: &TestSetup,
-        candidate: &TestSetup,
         generation: u64,
+        primary: &'a TestSetup,
+        candidate: &'a TestSetup,
+    }
+
+    impl<'a> SiblingFailureGuard<'a> {
+        fn new(pool: *mut CpuPool, primary: &'a TestSetup, candidate: &'a TestSetup) -> Self {
+            Self {
+                pool,
+                generation: 0,
+                primary,
+                candidate,
+            }
+        }
+
+        fn pool(&self) -> *mut CpuPool {
+            self.pool
+        }
+
+        fn activate(&mut self, generation: u64) {
+            debug_assert_eq!(self.generation, 0);
+            self.generation = generation;
+        }
+
+        fn open_gates(&self) {
+            self.primary
+                .context
+                .gate_open
+                .store(true, Ordering::Release);
+            self.candidate
+                .context
+                .completed
+                .fetch_or(TEST_CANDIDATE_HOLD, Ordering::SeqCst);
+        }
+
+        fn end(&mut self) -> i32 {
+            self.open_gates();
+            let generation = std::mem::take(&mut self.generation);
+            if generation == 0 {
+                return 0;
+            }
+            // SAFETY: this owner guard was constructed before begin and this
+            // is the single end/drain call for the active generation.
+            unsafe { fk_cpu_pool_end_v1(self.pool, generation) }
+        }
+    }
+
+    impl Drop for SiblingFailureGuard<'_> {
+        fn drop(&mut self) {
+            self.open_gates();
+            let generation = std::mem::take(&mut self.generation);
+            if !self.pool.is_null() {
+                if generation != 0 {
+                    // SAFETY: unwinding before the owner ended its active
+                    // generation; gates are open so workers can finish.
+                    let _ = unsafe { fk_cpu_pool_end_v1(self.pool, generation) };
+                }
+                // SAFETY: the generation is drained or inactive; dropping the
+                // pool joins all lane threads before borrowed state drops.
+                unsafe { fk_cpu_pool_drop_v1(self.pool) };
+                self.pool = std::ptr::null_mut();
+            }
+        }
+    }
+
+    fn drive_sibling_failure_before_candidate_completion(
+        guard: &mut SiblingFailureGuard<'_>,
     ) -> i32 {
+        let pool = guard.pool();
+        let primary = guard.primary;
+        let candidate = guard.candidate;
+        // SAFETY: the guard owns a live pool until its drop after this round.
         let pool_ref = unsafe { &*pool };
         let first = test_wait_completion(pool_ref).expect("primary lane completion");
-        assert_eq!(first.lane(), 1);
+        let first_lane = first.lane();
         test_process_completion(pool_ref, first);
+        assert_eq!(first_lane, 1);
+        wait_for_candidate_entered(candidate);
         primary.context.gate_open.store(true, Ordering::Release);
         let failed = test_wait_completion(pool_ref).expect("failed sibling completion");
-        assert_eq!(failed.lane(), 0);
+        let failed_lane = failed.lane();
         test_process_completion(pool_ref, failed);
+        assert_eq!(failed_lane, 0);
         candidate
             .context
             .completed
             .fetch_or(TEST_CANDIDATE_HOLD, Ordering::SeqCst);
         let held = test_wait_completion(pool_ref).expect("held candidate completion");
-        assert_eq!(held.lane(), 1);
+        let held_lane = held.lane();
         test_process_completion(pool_ref, held);
-        unsafe { fk_cpu_pool_end_v1(pool, generation) }
+        assert_eq!(held_lane, TEST_CANDIDATE_LANE);
+        guard.end()
     }
 
     #[test]
@@ -4274,13 +4362,15 @@ mod tests {
         let mut results = [SliceResult::default(); 2];
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let pool = new_pool(lanes);
+        let mut guard = SiblingFailureGuard::new(pool, &primary, &candidate);
         prepare_sibling_failure_case(&primary, &candidate);
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        guard.activate(generation);
         assert_ne!(generation, 0);
-        let end = drive_sibling_failure_before_candidate_completion(
-            pool, &primary, &candidate, generation,
-        );
+        let end = drive_sibling_failure_before_candidate_completion(&mut guard);
         assert_eq!(end, 0);
+        assert!(!primary.context.timed_out.load(Ordering::Acquire));
+        assert!(!candidate.context.timed_out.load(Ordering::Acquire));
         assert_eq!(run_counts, [0, 1]);
         assert_eq!(candidate.context.observed.lock().unwrap().len(), 1);
         assert_eq!(runs[2].size, BORROWED_RUN_SIZE as u32);
@@ -4294,7 +4384,6 @@ mod tests {
         );
         unsafe {
             crate::leases::fk_leases_drop(leases);
-            fk_cpu_pool_drop_v1(pool);
         }
     }
 
@@ -4366,13 +4455,15 @@ mod tests {
         let mut results = [SliceResult::default(); 2];
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let pool = new_pool(lanes);
+        let mut guard = SiblingFailureGuard::new(pool, &primary, &candidate);
         prepare_sibling_failure_case(&primary, &candidate);
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        guard.activate(generation);
         assert_ne!(generation, 0);
-        let end = drive_sibling_failure_before_candidate_completion(
-            pool, &primary, &candidate, generation,
-        );
+        let end = drive_sibling_failure_before_candidate_completion(&mut guard);
         assert_eq!(end, 0);
+        assert!(!primary.context.timed_out.load(Ordering::Acquire));
+        assert!(!candidate.context.timed_out.load(Ordering::Acquire));
         assert_eq!(run_counts, [0, 1]);
         assert_eq!(candidate.context.observed.lock().unwrap().len(), 1);
         assert_eq!(runs[8].size, BORROWED_RUN_SIZE as u32);
@@ -4382,7 +4473,6 @@ mod tests {
         assert!(runs[8].elapsed_ns > 0);
         assert_eq!(runs[9].size, 0);
         crate::lanes::fk_lanes_end(&table);
-        unsafe { fk_cpu_pool_drop_v1(pool) };
     }
 
     #[test]
