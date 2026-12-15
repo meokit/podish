@@ -19,6 +19,7 @@ mod file;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_lock;
 mod futex;
+mod host_service;
 mod inode;
 mod io_commit;
 mod io_queue;

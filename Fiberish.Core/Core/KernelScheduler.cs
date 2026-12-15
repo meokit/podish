@@ -134,6 +134,7 @@ public partial class KernelScheduler : IDisposable
         if (_disposed) return;
         if (OwnsBrowserHostOperations || _cooperativeHostOperations != 0)
             throw new InvalidOperationException("Stop and await cooperative host operations before disposing the scheduler.");
+        ShutdownHostDriverQueue();
         _disposed = true;
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
         ReleaseGuestRoundStop();
@@ -1116,15 +1117,17 @@ public partial class KernelScheduler : IDisposable
         AssertSchedulerThread();
         if (!OwnsBrowserHostOperations)
             throw new InvalidOperationException("No active owned browser host run.");
-        ++_cooperativeHostOperations;
+        Interlocked.Increment(ref _cooperativeHostOperations);
     }
 
     internal void EndCooperativeHostOperation()
     {
         AssertSchedulerThread();
-        if (_cooperativeHostOperations <= 0)
+        if (Interlocked.Decrement(ref _cooperativeHostOperations) < 0)
+        {
+            Interlocked.Increment(ref _cooperativeHostOperations);
             throw new InvalidOperationException("Unbalanced host operation.");
-        --_cooperativeHostOperations;
+        }
     }
 
     private enum SliceResult { Completed, Yield, JitReceipt }

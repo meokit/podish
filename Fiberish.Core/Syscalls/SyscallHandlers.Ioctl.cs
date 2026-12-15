@@ -46,6 +46,20 @@ public partial class SyscallManager
 #if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
         task.CommonKernel.BrowserServices?.MarkDriver(task);
 #endif
+        // Ordinary async device drivers enter the session host-service FIFO
+        // while a running SMP task dispatches. Checkpointable Binder waits stay
+        // on their dedicated path, and solo/nonrunning calls keep the direct
+        // synchronous dispatch below.
+        if (inode is not BinderDeviceInode && inode is IAsyncIoctl &&
+            task.CommonKernel.ShouldQueueHostDriver(task))
+        {
+            if (task.CommonKernel.QueueHostDriverIoctl(task, file, inode, fd, request, arg,
+                    out result, out pending))
+                return false;
+            LogIoctlResult(fd, request, inode, result);
+            return true;
+        }
+
         if (inode is ICooperativeHostIoctl hostIoctl)
             return DispatchCooperativeHostIoctl(task, file, hostIoctl, fd, request, arg, inode,
                 out result, out pending);
