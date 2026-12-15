@@ -50,6 +50,17 @@ let timeoutState = null;
 let completionState;
 let holdQueued = false;
 let held, firstHeld;
+const read = (id, name, offset, length) => io.payloadBegin(token, id, 'readQueued', name, offset, 0, length);
+const begin = (id, op, offset = 0, ptr = 0, length = 0) =>
+    io.payloadBegin(token, id, op, '700', offset, ptr, length);
+const complete = (id, expected) => {
+    for (;;) {
+        const rc = io.payloadPoll(token, id, 0, 0);
+        if (rc === expected) return;
+        if (rc !== -11 || !irq.waitSync(IRQ_HTTP_RPC, 5000))
+            throw Error('Unexpected result for ticket ' + id + ': ' + rc + ', expected ' + expected);
+    }
+};
 globalThis.Worker = class extends WorkerType {
     postMessage(message) {
         if (message.op === 'init') {
@@ -69,10 +80,10 @@ globalThis.Worker = class extends WorkerType {
                 return;
             }
         }
-        if (message.op === 'readQueued') {
+        if (message.op.endsWith('Queued')) {
             if (message.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES + message.length ||
                 message.mailbox === memory.buffer || 'backing' in message || 'byteOffset' in message)
-                throw Error('Queued read retained a Wasm span');
+                throw Error('Queued request retained a Wasm span');
             if (holdQueued) {
                 held = new Int32Array(message.mailbox, 0, 1);
                 firstHeld ??= held;
@@ -133,55 +144,97 @@ onmessage = async ({data}) => {
                 eof[0] !== payloadByte(largeLength - 2) || eof[1] !== payloadByte(largeLength - 1) ||
                 !eof.subarray(2).every(byte => byte === 9)) throw Error('short read modified untaken bytes');
         }
+        if (data === 'mutations') {
+            irq.consume();
+            if (begin(1, 'openQueued', 1) !== 0 || begin(2, 'openQueued', 1) !== 0)
+                throw Error('queued exclusive open failed');
+            complete(2, -17);
+            complete(1, 0);
+            if (begin(3, 'writeQueued', 0, 0, 65537) !== -5 ||
+                begin(3, 'writeQueued', 0, heap.length - 1, 2) !== -5 ||
+                begin(3, 'truncateQueued', -1) !== -5 || begin(3, 'openQueued', 7) !== -5 ||
+                begin(3, 'flushQueued', 1) !== -5 || begin(3, 'closeQueued', 0, 0, 1) !== -5)
+                throw Error('invalid queued mutation accepted');
+            heap.fill(37, 128, 128 + 65536);
+            if (begin(3, 'writeQueued', 1, 128, 65536) !== 0 ||
+                read(4, '700', 1, 1) !== -11) throw Error('byte limit failed');
+            heap.fill(0, 128, 128 + 65536);
+            memory.grow(1);
+            if (begin(4, 'truncateQueued', 5) !== 0 || begin(5, 'flushQueued') !== 0 ||
+                begin(6, 'closeQueued') !== 0) throw Error('queued truncate/flush/close failed');
+            complete(6, 0);
+            complete(5, 0);
+            complete(4, 0);
+            complete(3, 65536);
+            if (io.payloadPoll(token, 3, 0, 0) !== -5 || io.payloadLength(token, '700') !== 5 ||
+                io.payloadRead(token, '700', 0, 128, 5) !== 5 ||
+                heap.slice(128, 133).join(',') !== '0,37,37,37,37')
+                throw Error('queued write did not preserve submission bytes or order');
+            if (begin(7, 'removeQueued') !== 0 || begin(8, 'openQueued', 3) !== 0)
+                throw Error('queued remove failed');
+            complete(8, -2);
+            complete(7, 0);
+            // The owner can go away after dispatch. Even when Cancel drops
+            // the mailbox, closeAll must run behind accepted mutations.
+            if (begin(9, 'openQueued', 1) !== 0 || begin(10, 'writeQueued', 0, 129, 4) !== 0)
+                throw Error('detached write not accepted');
+            io.payloadCancel(token, 9);
+            io.payloadCancel(token, 10);
+            closeDataVolume(token);
+            token = await openDataVolume('smoke', true, sharedHostControl);
+            if (io.payloadRead(token, '700', 0, 256, 4) !== 4 ||
+                heap.slice(256, 260).join(',') !== '37,37,37,37')
+                throw Error('volume close lost an accepted write');
+        }
         if (data === 'queued') {
             irq.consume();
-            if (io.payloadReadBegin(token, 1, '42', 8192, 5) !== 0) throw Error('submission failed');
+            if (read(1, '42', 8192, 5) !== 0) throw Error('submission failed');
             memory.grow(1);
             if (!irq.waitSync(IRQ_HTTP_RPC, 5000)) throw Error('no read completion IRQ');
             const dest = new Uint8Array(memory.buffer, heap.byteLength, 5);
             dest.fill(9);
-            if (io.payloadReadPoll(token, 1, heap.byteLength, 5) !== 3 || dest.join(',') !== '3,4,5,9,9' ||
-                io.payloadReadPoll(token, 1, heap.byteLength, 5) !== -5) throw Error('short read across growth');
-            if (io.payloadReadBegin(token, 1, '42', 8195, 1) !== 0 ||
-                io.payloadReadBegin(token, 2, '99', 0, 1) !== 0 ||
-                io.payloadReadBegin(token, 3, '159', 0, 5) !== 0 ||
+            if (io.payloadPoll(token, 1, heap.byteLength, 5) !== 3 || dest.join(',') !== '3,4,5,9,9' ||
+                io.payloadPoll(token, 1, heap.byteLength, 5) !== -5) throw Error('short read across growth');
+            if (read(1, '42', 8195, 1) !== 0 ||
+                read(2, '99', 0, 1) !== 0 ||
+                read(3, '159', 0, 5) !== 0 ||
                 io.payloadDelete(token, '159') !== 0) throw Error('ordered submission failed');
             // Delete must run after the cold open and read, even across awaits.
-            if (io.payloadReadPoll(token, 3, 20, 5) !== 5 || heap.slice(20,25).join(',') !== '1,2,3,4,5' ||
-                io.payloadReadPoll(token, 2, 20, 1) !== -2 ||
-                io.payloadReadPoll(token, 1, 20, 1) !== 0) throw Error('queued completion ordering');
-            if (io.payloadReadBegin(token, 1, '42', 0, 4097) !== -5 ||
-                io.payloadReadBegin(token, 1, '../42', 0, 4) !== -5) throw Error('invalid submission');
+            if (io.payloadPoll(token, 3, 20, 5) !== 5 || heap.slice(20,25).join(',') !== '1,2,3,4,5' ||
+                io.payloadPoll(token, 2, 20, 1) !== -2 ||
+                io.payloadPoll(token, 1, 20, 1) !== 0) throw Error('queued completion ordering');
+            if (read(1, '42', 0, 4097) !== -5 ||
+                read(1, '../42', 0, 4) !== -5) throw Error('invalid submission');
             holdQueued = true;
             for (let id = 1; id <= 16; id++)
-                if (io.payloadReadBegin(token, id, '42', 0, 4096) !== 0) throw Error('queue filled early');
-            if (io.payloadReadBegin(token, 17, '42', 0, 1) !== -11 ||
-                io.payloadReadBegin(token, 16, '42', 0, 1) !== -5 ||
-                io.payloadReadPoll(token, 16, 0, 4096) !== -11) throw Error('queued bounds or pending state');
+                if (read(id, '42', 0, 4096) !== 0) throw Error('queue filled early');
+            if (read(17, '42', 0, 1) !== -11 ||
+                read(16, '42', 0, 1) !== -5 ||
+                io.payloadPoll(token, 16, 0, 4096) !== -11) throw Error('queued bounds or pending state');
             Atomics.store(held, 0, PayloadState.Active);
-            io.payloadReadCancel(token, 16);
+            io.payloadCancel(token, 16);
             if (Atomics.load(held, 0) !== PayloadState.Cancelled ||
-                io.payloadReadPoll(token, 16, 0, 4096) !== -5) throw Error('active cancel failed');
+                io.payloadPoll(token, 16, 0, 4096) !== -5) throw Error('active cancel failed');
             holdQueued = false;
-            if (io.payloadReadBegin(token, 17, '42', 0, 1) !== -11) throw Error('canceled worker released capacity early');
+            if (read(17, '42', 0, 1) !== -11) throw Error('canceled worker released capacity early');
             Atomics.store(held, 0, PayloadState.Retired); // simulate worker acknowledgement
-            if (io.payloadReadBegin(token, 16, '42', 8190, 5) !== 0) throw Error('id reuse failed');
+            if (read(16, '42', 8190, 5) !== 0) throw Error('id reuse failed');
             Atomics.store(held, 0, PayloadState.Complete); // stale completion on retired storage
-            if (io.payloadFlush(token, '42') !== 0 || io.payloadReadPoll(token, 16, 20, 5) !== 5)
+            if (io.payloadFlush(token, '42') !== 0 || io.payloadPoll(token, 16, 20, 5) !== 5)
                 throw Error('stale completion observed');
             const now = performance.now.bind(performance);
             Object.defineProperty(performance, 'now', {configurable: true, value: () => now() + 31000});
             try {
-                if (io.payloadReadPoll(token, 1, 0, 4096) !== -5) throw Error('queued read did not time out');
+                if (io.payloadPoll(token, 1, 0, 4096) !== -5) throw Error('queued read did not time out');
             } finally { delete performance.now; }
             holdQueued = true;
             Atomics.store(firstHeld, 0, PayloadState.Retired);
-            if (io.payloadReadBegin(token, 1, '42', 0, 5) !== 0) throw Error('timeout retained slot');
+            if (read(1, '42', 0, 5) !== 0) throw Error('timeout retained slot');
         }
         if (data === 'close') {
             closeDataVolume(token);
             if (held && (Atomics.load(held, 0) !== PayloadState.Cancelled ||
-                io.payloadReadPoll(token, 1, 0, 5) !== -5)) throw Error('volume close retained queued reads');
+                io.payloadPoll(token, 1, 0, 5) !== -5)) throw Error('volume close retained queued reads');
         }
         if (data === 'timeout-before-claim' || data === 'timeout-after-claim') {
             timeoutState = data === 'timeout-before-claim' ? PayloadState.Pending : PayloadState.Active;
@@ -233,6 +286,7 @@ onmessage = async ({data}) => {
                     }
                     require(result);
                     require(await cmd(b,'read'));
+                    require(await cmd(b,'mutations'));
                     require(await cmd(b,'queued'));
                     require(await cmd(b,'close'));
                     b.terminate();
@@ -252,7 +306,7 @@ onmessage = async ({data}) => {
                         if (fatal.type !== 'worker-fatal' || !fatal.error.includes('active Wasm buffer'))
                             throw Error('A claimed buffer escaped a timed-out import');
                     } finally { d.terminate(); }
-                    return 'PASS: OPFS lease, direct and queued I/O across growth, IRQ, ordering, cancellation and timeouts';
+                    return 'PASS: OPFS lease, direct and queued reads and mutations across growth, IRQ, ordering, cancellation and timeouts';
                 }""")
                 print(result)
                 browser.close()

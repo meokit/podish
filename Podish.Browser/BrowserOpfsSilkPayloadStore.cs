@@ -43,21 +43,52 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
 
 /// <summary>Inode-addressed external payloads. Physical handles are pooled by the OPFS I/O worker.</summary>
 [SupportedOSPlatform("browser")]
-internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore, ISilkAsyncPayloadReader, IDisposable
+internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore, ISilkAsyncPayloadStore, IDisposable
 {
-    private readonly HostIoQueue _reads = new(new Transport(token));
+    private readonly HostIoQueue _io = new(new Transport(token));
 
     public ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination) =>
-        _reads.ReadAsync(task, ino, offset, destination);
+        _io.ReadAsync(task, ino, offset, destination);
 
-    public void Dispose() => _reads.Dispose();
+    public ValueTask<int> OpenAsync(FiberTask task, long ino, FileMode mode) =>
+        _io.ExecuteAsync(task, HostIoOperation.Open, ino, (int)mode, default, default);
+
+    public ValueTask<int> WriteAsync(FiberTask task, long ino, long offset, ReadOnlyMemory<byte> source) =>
+        _io.ExecuteAsync(task, HostIoOperation.Write, ino, offset, source, default);
+
+    public ValueTask<int> TruncateAsync(FiberTask task, long ino, long length) =>
+        _io.ExecuteAsync(task, HostIoOperation.Truncate, ino, length, default, default);
+
+    public ValueTask<int> FlushAsync(FiberTask task, long ino) =>
+        _io.ExecuteAsync(task, HostIoOperation.Flush, ino, 0, default, default);
+
+    public ValueTask<int> RemoveAsync(FiberTask task, long ino) =>
+        _io.ExecuteAsync(task, HostIoOperation.Remove, ino, 0, default, default);
+
+    public ValueTask<int> CloseAsync(FiberTask task, long ino) =>
+        _io.ExecuteAsync(task, HostIoOperation.Close, ino, 0, default, default);
+
+    public void Dispose() => _io.Dispose();
 
     private sealed class Transport(int token) : IHostIoTransport
     {
-        public int Begin(KernelScheduler scheduler, NativeIoQueue.Submission request, ReadOnlySpan<byte> source) =>
-            request.Op == (int)HostIoOperation.Read
-                ? BeginRead(token, request.Id, Name(request.Ino), request.Offset, request.Length)
-                : -(int)Fiberish.Native.Errno.EINVAL;
+        public unsafe int Begin(KernelScheduler scheduler, NativeIoQueue.Submission request, ReadOnlySpan<byte> source)
+        {
+            var op = (HostIoOperation)request.Op switch
+            {
+                HostIoOperation.Read => "readQueued",
+                HostIoOperation.Write => "writeQueued",
+                HostIoOperation.Open => "openQueued",
+                HostIoOperation.Truncate => "truncateQueued",
+                HostIoOperation.Flush => "flushQueued",
+                HostIoOperation.Remove => "removeQueued",
+                HostIoOperation.Close => "closeQueued",
+                _ => null
+            };
+            if (op == null) return -(int)Fiberish.Native.Errno.EINVAL;
+            fixed (byte* pointer = source)
+                return BeginPayload(token, request.Id, op, Name(request.Ino), request.Offset, (nint)pointer, request.Length);
+        }
 
         private long _completedAt;
         public long CompletedAt(int id) => _completedAt;
@@ -67,21 +98,21 @@ internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayl
             uint latencyMicros = 0;
             int result;
             fixed (byte* pointer = destination)
-                result = PollRead(token, id, (nint)pointer, destination.Length, (nint)(&latencyMicros));
+                result = PollPayload(token, id, (nint)pointer, destination.Length, (nint)(&latencyMicros));
             if (result != -(int)Fiberish.Native.Errno.EAGAIN)
                 _completedAt = Stopwatch.GetTimestamp() - latencyMicros * Stopwatch.Frequency / 1_000_000;
             return result;
         }
 
-        public void Cancel(int id) => CancelRead(token, id);
+        public void Cancel(int id) => CancelPayload(token, id);
     }
 
-    [JSImport("payloadReadBegin", "podish-data-volume")]
-    private static partial int BeginRead(int token, int id, string name, double offset, int length);
-    [JSImport("payloadReadPoll", "podish-data-volume")]
-    private static partial int PollRead(int token, int id, nint pointer, int length, nint latencyMicros);
-    [JSImport("payloadReadCancel", "podish-data-volume")]
-    private static partial void CancelRead(int token, int id);
+    [JSImport("payloadBegin", "podish-data-volume")]
+    private static partial int BeginPayload(int token, int id, string op, string name, double offset, nint pointer, int length);
+    [JSImport("payloadPoll", "podish-data-volume")]
+    private static partial int PollPayload(int token, int id, nint pointer, int length, nint latencyMicros);
+    [JSImport("payloadCancel", "podish-data-volume")]
+    private static partial void CancelPayload(int token, int id);
 
     private static string Name(long ino) => ino.ToString(CultureInfo.InvariantCulture);
 

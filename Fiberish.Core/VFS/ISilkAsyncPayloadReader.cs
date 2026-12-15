@@ -9,3 +9,15 @@ public interface ISilkAsyncPayloadReader
 {
     ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination);
 }
+
+/// <summary>Ordered, scheduler-aware operations for one external payload store.
+/// Writes return the transferred prefix, other mutations return zero or a negative errno.</summary>
+public interface ISilkAsyncPayloadStore : ISilkAsyncPayloadReader
+{
+    ValueTask<int> OpenAsync(FiberTask task, long ino, FileMode mode);
+    ValueTask<int> WriteAsync(FiberTask task, long ino, long offset, ReadOnlyMemory<byte> source);
+    ValueTask<int> TruncateAsync(FiberTask task, long ino, long length);
+    ValueTask<int> FlushAsync(FiberTask task, long ino);
+    ValueTask<int> RemoveAsync(FiberTask task, long ino);
+    ValueTask<int> CloseAsync(FiberTask task, long ino);
+}

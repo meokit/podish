@@ -1,6 +1,6 @@
-// Synchronous operations and queued reads share one ordered OPFS handle pool.
+// Synchronous operations and queued requests share one ordered OPFS handle pool.
 import {attachInterruptController, IRQ_HTTP_RPC} from './interrupt-controller.mjs';
-import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_RESULT_OFFSET, PAYLOAD_TIME_OFFSET, payloadMicros, PayloadState} from './podish-opfs-payload-protocol.mjs';
+import {PAYLOAD_COMPLETION_BYTES, validPayloadRequest, PAYLOAD_RESULT_OFFSET, PAYLOAD_TIME_OFFSET, payloadMicros, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
 const maxHandles = 48;
 const handles = new Map();
@@ -52,8 +52,18 @@ async function operation({op, name, offset, length, mode, backing, byteOffset}, 
         return rc;
     }
     if (!/^[0-9]+\.bin$/.test(name)) return -5;
+    if (op === 'readQueued' || op === 'writeQueued') {
+        backing = state.buffer;
+        byteOffset = PAYLOAD_COMPLETION_BYTES;
+    }
+    if (op === 'openQueued') mode = offset;
+    if (op.endsWith('Queued')) op = op.slice(0, -'Queued'.length);
     if (op === 'exists') return Number(await exists(name));
-    if (op === 'delete') {
+    if (op === 'close') {
+        closeHandle(name);
+        return 0;
+    }
+    if (op === 'delete' || op === 'remove') {
         closeHandle(name);
         if (await exists(name)) await directory.removeEntry(name);
         return 0;
@@ -64,11 +74,6 @@ async function operation({op, name, offset, length, mode, backing, byteOffset}, 
         if (mode === 2 || mode === 5) access.truncate(0);
         return 0;
     }
-    if (op === 'readQueued') {
-        op = 'read';
-        backing = state.buffer;
-        byteOffset = PAYLOAD_COMPLETION_BYTES;
-    }
     if (op === 'read' || op === 'write') {
         if (!(backing instanceof SharedArrayBuffer) || !Number.isSafeInteger(byteOffset) ||
             !Number.isSafeInteger(length) || byteOffset < 0 || length <= 0 ||
@@ -76,7 +81,7 @@ async function operation({op, name, offset, length, mode, backing, byteOffset}, 
             offset < 0 || offset > Number.MAX_SAFE_INTEGER - length) return -5;
         const access = await getHandle(name);
         // Claim after handle acquisition. Only synchronous transfers touch
-        // pinned Wasm bytes. A queued read always targets its own mailbox.
+        // pinned Wasm bytes. Queued transfers access only their own mailbox.
         if (Atomics.compareExchange(state, 0, PayloadState.Pending, PayloadState.Active) !== PayloadState.Pending)
             return -5;
         const bytes = new Uint8Array(backing, byteOffset, length);
@@ -111,9 +116,10 @@ async function dispatch(data) {
         return;
     }
     if (!control) return;
-    const queued = data.op === 'readQueued';
+    const queued = data.op?.endsWith('Queued');
+    if (!queued && data.mailbox) return;
     if (queued && (!(data.mailbox instanceof SharedArrayBuffer) ||
-        !Number.isInteger(data.length) || data.length < 1 || data.length > PAYLOAD_READ_BYTES ||
+        !validPayloadRequest(data.op, data.offset, data.length) ||
         data.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES + data.length)) return;
     const state = queued ? new Int32Array(data.mailbox, 0, 1) : control;
     if (Atomics.load(state, 0) !== PayloadState.Pending) {
