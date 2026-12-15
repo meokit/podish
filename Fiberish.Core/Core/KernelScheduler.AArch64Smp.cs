@@ -811,31 +811,45 @@ public partial class KernelScheduler
         {
             if (plan == null) return;
 #if FIBER_AARCH64_SMP
-            var failedSlots = new bool[plan.CandidateCount];
-            var claimedSlots = new bool[plan.CandidateCount];
             try
             {
+                Array.Clear(plan.FailedSlots, 0, plan.CandidateCount);
+                Array.Clear(plan.ClaimedSlots, 0, plan.CandidateCount);
+                for (var lane = 0; lane < capacity; ++lane)
+                {
+                    var runCount = plan.RunCounts[lane];
+                    if (runCount > (uint)plan.MaxRuns) runCount = (uint)plan.MaxRuns;
+                    for (var index = 0; index < runCount; ++index)
+                    {
+                        var record = plan.Runs[lane * plan.MaxRuns + index];
+                        if (record.Slot >= (uint)plan.CandidateCount) continue;
+                        var claimedSlot = (int)record.Slot;
+                        plan.ClaimedSlots[claimedSlot] = true;
+                        if (plan.Roots[claimedSlot] is not FiberTask resumed ||
+                            !AcceptedResult(plan.Results[claimedSlot])) continue;
+                        if (!resumed.Exited && resumed.Status != FiberTaskStatus.Terminated &&
+                            resumed.Status != FiberTaskStatus.Running)
+                            resumed.Status = FiberTaskStatus.Running;
+                    }
+                }
                 for (var slot = 0; slot < plan.CandidateCount; ++slot)
                 {
-                    if (!plan.Prepared[slot] || plan.Roots[slot] is not FiberTask task) continue;
+                    if (!plan.Prepared[slot] || !plan.ClaimedSlots[slot]) continue;
+                    if (plan.Roots[slot] is not FiberTask task) continue;
                     var result = plan.Results[slot];
-                    if (task.CPU.IsAArch64)
-                    {
-#if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
-                        if (plan.KernelUsed[slot])
-                            task.CPU.ApplyKernelRound(task, ref plan.KernelRound(slot));
-                        if (AcceptedResult(result))
-                        {
-                            if (result.FaultVector != -1 || result.Exit == NativeCpuAbi.ExitFault)
-                                task.CPU.HarvestStructuredFault(result.FaultAccess, result.FaultAddress);
-                            if (result.InterruptVector >= 0)
-                                task.CPU.HarvestStructuredInterrupt((uint)result.InterruptVector);
-                        }
-                        task.CPU.EndStructuredAArch64Slice();
-#endif
-                    }
                     if (!AcceptedResult(result))
-                        failedSlots[slot] = true;
+                    {
+                        plan.FailedSlots[slot] = true;
+                        continue;
+                    }
+#if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
+                    if (plan.KernelUsed[slot])
+                        task.CPU.ApplyKernelRound(task, ref plan.KernelRound(slot));
+                    if (result.FaultVector != -1 || result.Exit == NativeCpuAbi.ExitFault)
+                        task.CPU.HarvestStructuredFault(result.FaultAccess, result.FaultAddress);
+                    if (result.InterruptVector >= 0)
+                        task.CPU.HarvestStructuredInterrupt((uint)result.InterruptVector);
+#endif
                 }
                 for (var lane = 0; lane < capacity; ++lane)
                 {
@@ -848,10 +862,9 @@ public partial class KernelScheduler
                     {
                         var record = plan.Runs[lane * plan.MaxRuns + index];
                         if (record.Slot >= (uint)plan.CandidateCount) continue;
-                        var slot = (int)record.Slot;
-                        claimedSlots[slot] = true;
-                        if (plan.Roots[slot] is not FiberTask resumed) continue;
-                        var acceptedFollowup = AcceptedResult(plan.Results[slot]);
+                        var runSlot = (int)record.Slot;
+                        if (plan.Roots[runSlot] is not FiberTask resumed) continue;
+                        var acceptedFollowup = AcceptedResult(plan.Results[runSlot]);
                         if (acceptedFollowup)
                         {
                             if (plan.Mode == NativeCpuAbi.FollowupReadyLease &&
@@ -861,20 +874,15 @@ public partial class KernelScheduler
                                      record.Kind == NativeCpuAbi.FollowupLocalFutex)
                                 resumed.CPU.RecordLocalFutexDispatch();
                         }
-                        if (!plan.KernelUsed[slot] && !resumed.Exited &&
-                            resumed.Status != FiberTaskStatus.Terminated &&
-                            resumed.Status != FiberTaskStatus.Running)
-                            resumed.Status = FiberTaskStatus.Running;
                         ulong ticket = 0;
                         var readyPosition = -1;
                         if (plan.Mode == NativeCpuAbi.FollowupLocalFutex)
-                            ticket = plan.Tickets[slot];
+                            ticket = plan.Tickets[runSlot];
                         else
-                            readyPosition = slot;
+                            readyPosition = runSlot;
                         var ticks = record.ElapsedNs == 0
                             ? 0
                             : Math.Max(1, (long)(record.ElapsedNs * (double)Stopwatch.Frequency / 1_000_000_000.0));
-#if FIBER_AARCH64_SMP
                         try { slice.AddFollowupRun(resumed, ticket, ticks, readyPosition); }
                         catch (Exception error)
                         {
@@ -887,10 +895,9 @@ public partial class KernelScheduler
                             primary.TID > 0 && resumed.TID > 0)
                         {
                             Leases.RecordVcpuSwitch(submission, lane, primary.TID, resumed.TID,
-                                primaryResult.ConsumedWork, plan.Results[slot].ConsumedWork);
+                                primaryResult.ConsumedWork, plan.Results[runSlot].ConsumedWork);
                         }
-#endif
-                        if (failedSlots[slot])
+                        if (plan.FailedSlots[runSlot])
                             slice.Failure ??= ExceptionDispatchInfo.Capture(
                                 new InvalidOperationException("Native borrowed follow-up slice failed."));
                     }
@@ -901,9 +908,7 @@ public partial class KernelScheduler
                 for (var slot = 0; slot < plan.CandidateCount; ++slot)
                 {
                     if (!plan.Prepared[slot] || plan.Roots[slot] is not FiberTask task) continue;
-#if FIBER_AARCH64_SMP
                     if (task.CPU.IsAArch64) task.CPU.EndStructuredAArch64Slice();
-#endif
                 }
             }
 #endif
@@ -1100,6 +1105,7 @@ public partial class KernelScheduler
             }
             _mixedBuffers = null;
 #endif
+            _pool.ReleaseRound();
             _pool.Dispose();
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
             Leases.Dispose();

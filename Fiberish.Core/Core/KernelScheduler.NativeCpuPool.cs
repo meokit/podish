@@ -268,8 +268,17 @@ internal sealed unsafe class NativeCpuPool : IDisposable
         }
         if (generation != 0)
         {
-            try { End(generation); }
-            catch { /* preserve original failure; buffers remain rooted until cleanup */ }
+            try
+            {
+                End(generation);
+            }
+            catch
+            {
+                // End could not prove the Rust round was released; keep the
+                // buffers, roots and SafeHandle lease intact rather than freeing
+                // state while peer threads may still execute.
+                return;
+            }
         }
         var releaseHandle = false;
         var disposeHandle = false;
@@ -395,7 +404,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     public void Dispose()
     {
         var disposeHandle = false;
-        var disposePlan = false;
+        NativeFollowupPlan? disposePlan = null;
         lock (_gate)
         {
             _disposePending = true;
@@ -406,17 +415,11 @@ internal sealed unsafe class NativeCpuPool : IDisposable
                 _handleDisposed = true;
                 disposeHandle = true;
             }
-            if (_plan != null)
-            {
-                disposePlan = true;
-            }
-        }
-        if (disposeHandle) _handle.Dispose();
-        if (disposePlan)
-        {
-            _plan?.Dispose();
+            disposePlan = _plan;
             _plan = null;
         }
+        if (disposeHandle) _handle.Dispose();
+        disposePlan?.Dispose();
     }
 }
 
@@ -495,6 +498,8 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
     internal ulong Stop;
     internal bool[] KernelUsed;
     internal bool[] Prepared;
+    internal bool[] FailedSlots;
+    internal bool[] ClaimedSlots;
     internal FiberTaskStatus[] PreviousStatus;
     private readonly NativePoolFollowup[] _plan = GC.AllocateArray<NativePoolFollowup>(1, pinned: true);
     private SafeHandle? _sourceHandle;
@@ -511,6 +516,8 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
         Roots = new object?[Math.Max(1, candidateCount)];
         KernelUsed = new bool[Math.Max(1, candidateCount)];
         Prepared = new bool[Math.Max(1, candidateCount)];
+        FailedSlots = new bool[Math.Max(1, candidateCount)];
+        ClaimedSlots = new bool[Math.Max(1, candidateCount)];
         PreviousStatus = new FiberTaskStatus[Math.Max(1, candidateCount)];
 #if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
         KernelRounds = GC.AllocateArray<AArch64Native.KernelRound>(Math.Max(1, candidateCount), pinned: true);
@@ -530,6 +537,8 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
             Roots = new object?[candidateCount];
             KernelUsed = new bool[candidateCount];
             Prepared = new bool[candidateCount];
+            FailedSlots = new bool[candidateCount];
+            ClaimedSlots = new bool[candidateCount];
             PreviousStatus = new FiberTaskStatus[candidateCount];
 #if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
             KernelRounds = GC.AllocateArray<AArch64Native.KernelRound>(candidateCount, pinned: true);
@@ -618,6 +627,8 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
         {
             Array.Clear(Roots, 0, Math.Min(candidates, Roots.Length));
             Array.Clear(Prepared, 0, Math.Min(candidates, Prepared.Length));
+            Array.Clear(FailedSlots, 0, Math.Min(candidates, FailedSlots.Length));
+            Array.Clear(ClaimedSlots, 0, Math.Min(candidates, ClaimedSlots.Length));
             Array.Clear(KernelUsed, 0, Math.Min(candidates, KernelUsed.Length));
             Array.Clear(Tickets, 0, candidates);
             Array.Clear(Requests, 0, candidates);
