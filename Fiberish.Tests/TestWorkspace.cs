@@ -178,6 +178,9 @@ internal sealed class TestWorkspace : IDisposable
     {
         ArgumentNullException.ThrowIfNull(action);
 
+        // Console.Error is process-wide. A concurrent native callback can
+        // retain this writer after we restore the original stream. It owns
+        // only a managed buffer, so let the last reference release it.
         var capture = new StringWriter();
         await ConsoleErrorGate.WaitAsync();
         try
@@ -196,7 +199,6 @@ internal sealed class TestWorkspace : IDisposable
         finally
         {
             ConsoleErrorGate.Release();
-            capture.Dispose();
         }
     }
 
