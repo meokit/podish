@@ -89,3 +89,6 @@ mod looper_acceptance;
 
 #[cfg(test)]
 mod command_acceptance;
+
+#[cfg(test)]
+mod apply_acceptance;

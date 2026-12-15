@@ -477,7 +477,7 @@ impl Objects {
         Ok(handle)
     }
 
-    fn apply_handle_reference(
+    pub(super) fn apply_handle_reference(
         &mut self,
         holder: ConnectionHandle,
         handle: u32,
@@ -683,6 +683,43 @@ impl Objects {
             }
         }
         delivered
+    }
+
+    /// Resolves a node acknowledgement command through the owner's indexed
+    /// pointer, exact cookie and current strong/weak event slot for `kind`.
+    /// Delivery and node ACK checks stay in `acknowledge_notification`.
+    pub(super) fn acknowledge_node_command(
+        &mut self,
+        owner: ConnectionHandle,
+        pointer: u64,
+        cookie: u64,
+        kind: NodeNotificationKind,
+    ) -> BinderResult<()> {
+        let connection = self
+            .connections
+            .get(&owner.generation())
+            .ok_or(BinderError::Invalid)?;
+        let node_id = connection
+            .owned_nodes
+            .get(&pointer)
+            .copied()
+            .ok_or(BinderError::Invalid)?;
+        let node = self.nodes.get(&node_id).ok_or(BinderError::Invalid)?;
+        if node.cookie != cookie {
+            return Err(BinderError::Invalid);
+        }
+        let event = match kind {
+            NodeNotificationKind::Acquire => node.strong_event,
+            NodeNotificationKind::IncRefs => node.weak_event,
+            NodeNotificationKind::Release | NodeNotificationKind::DecRefs => {
+                return Err(BinderError::Invalid);
+            }
+        };
+        let event = event.ok_or(BinderError::Invalid)?;
+        if event.id.kind != kind {
+            return Err(BinderError::Invalid);
+        }
+        self.acknowledge_notification(owner, event.id)
     }
 
     fn acknowledge_notification(

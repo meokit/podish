@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use self::object::NodeNotificationKind;
+use super::command::BinderCommand;
+
 mod death;
 pub(super) mod object;
 mod reference;
@@ -306,6 +309,20 @@ impl State {
         self.connections
             .get_mut(&generation)
             .ok_or(BinderError::PermissionDenied)
+    }
+
+    fn apply_reference_command(
+        &mut self,
+        connection: ConnectionHandle,
+        handle: u32,
+        strong: bool,
+        delta: i32,
+    ) -> BinderResult<()> {
+        if handle == 0 {
+            return Ok(());
+        }
+        let State { objects, death, .. } = self;
+        objects.apply_handle_reference(connection, handle, strong, delta, false, death)
     }
 }
 
@@ -680,6 +697,82 @@ impl BinderDevice {
             record.registered_loopers -= 1;
         }
         Ok(())
+    }
+
+    /// Applies one decoded write-stream command to live device state under the
+    /// existing device mutex. No callback, guest copy or second lock is used.
+    ///
+    /// `EnterLooper`, `RegisterLooper` and `ExitLooper` use the existing
+    /// single-lock looper transitions and are supported here. Every other
+    /// command validates the local device and live connection (`EPERM` for a
+    /// foreign device, closed/unknown connection) and the exact member thread
+    /// epoch and membership generation (`EINVAL` for a stale or recreated
+    /// membership), including zero-handle reference commands and unsupported
+    /// commands.
+    ///
+    /// `IncRefs`/`Acquire`/`Release`/`DecRefs` change only the caller
+    /// connection's permanent handle counts, never transfer counts. Handle zero
+    /// succeeds as a no-op even without a context manager. `IncRefsDone` and
+    /// `AcquireDone` resolve the owner connection's indexed nonzero pointer
+    /// with the exact cookie and matching delivered pending notification, then
+    /// feed that exact `NotificationId` into the existing ACK logic. Because
+    /// the guest wire carries only pointer, cookie and kind, a replay of an
+    /// identical done command after a new delivery for the same
+    /// pointer/cookie/kind is indistinguishable from acknowledging the new
+    /// delivery. Other commands return `EOPNOTSUPP` without changing state.
+    pub fn apply_command(&self, thread: ThreadHandle, command: BinderCommand) -> BinderResult<()> {
+        match command {
+            BinderCommand::EnterLooper => return self.enter_looper(thread),
+            BinderCommand::RegisterLooper => return self.register_looper(thread),
+            BinderCommand::ExitLooper => return self.exit_looper(thread),
+            _ => {}
+        }
+        if thread.connection.device != self.id {
+            return Err(BinderError::PermissionDenied);
+        }
+        let mut state = self.state.lock().unwrap();
+        state
+            .connection(thread.connection.generation)?
+            .exact_member(thread)?;
+        match command {
+            BinderCommand::IncRefs(handle) => {
+                state.apply_reference_command(thread.connection, handle, false, 1)
+            }
+            BinderCommand::Acquire(handle) => {
+                state.apply_reference_command(thread.connection, handle, true, 1)
+            }
+            BinderCommand::Release(handle) => {
+                state.apply_reference_command(thread.connection, handle, true, -1)
+            }
+            BinderCommand::DecRefs(handle) => {
+                state.apply_reference_command(thread.connection, handle, false, -1)
+            }
+            BinderCommand::IncRefsDone { pointer, cookie } => {
+                state.objects.acknowledge_node_command(
+                    thread.connection,
+                    pointer,
+                    cookie,
+                    NodeNotificationKind::IncRefs,
+                )
+            }
+            BinderCommand::AcquireDone { pointer, cookie } => {
+                state.objects.acknowledge_node_command(
+                    thread.connection,
+                    pointer,
+                    cookie,
+                    NodeNotificationKind::Acquire,
+                )
+            }
+            BinderCommand::EnterLooper
+            | BinderCommand::RegisterLooper
+            | BinderCommand::ExitLooper => unreachable!("looper commands handled before locking"),
+            BinderCommand::Transaction(_)
+            | BinderCommand::Reply(_)
+            | BinderCommand::FreeBuffer(_)
+            | BinderCommand::RequestDeath { .. }
+            | BinderCommand::ClearDeath { .. }
+            | BinderCommand::DeadBinderDone(_) => Err(BinderError::Unsupported),
+        }
     }
 
     /// Synchronous `BINDER_THREAD_EXIT` ioctl from the current task. Validates
@@ -1593,5 +1686,127 @@ mod tests {
         assert_eq!(device.connection_info(connection).unwrap().thread_count, 2);
         assert_eq!(device.retire_thread(rebound), Err(BinderError::Invalid));
         assert_eq!(looper_quota(&device, connection), (1, 0));
+    }
+
+    fn set_notification_sequence(device: &BinderDevice, value: u64) {
+        device
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .set_notification_sequence(value);
+    }
+
+    fn notification_sequence(device: &BinderDevice) -> u64 {
+        device.state.lock().unwrap().objects.notification_sequence()
+    }
+
+    struct AckFixture {
+        device: BinderDevice,
+        owner: ConnectionHandle,
+        holder: ConnectionHandle,
+        owner_member: ThreadHandle,
+        node: crate::binder::NodeId,
+        handle: u32,
+        acquire: BinderCommand,
+        inc_refs: BinderCommand,
+    }
+
+    impl AckFixture {
+        fn new(pointer: u64, cookie: u64) -> Self {
+            let device = BinderDevice::new(0x3f).unwrap();
+            let owner = device.open_connection(process(100, 1)).unwrap();
+            let holder = device.open_connection(process(200, 1)).unwrap();
+            let owner_member = device
+                .bind_thread(owner, thread(11, 1, process(100, 1)))
+                .unwrap();
+            let node = device.export_node(owner, pointer, cookie, 0).unwrap();
+            let handle = device.acquire_handle(holder, node, true).unwrap();
+            Self {
+                device,
+                owner,
+                holder,
+                owner_member,
+                node,
+                handle,
+                acquire: BinderCommand::AcquireDone { pointer, cookie },
+                inc_refs: BinderCommand::IncRefsDone { pointer, cookie },
+            }
+        }
+
+        fn apply(&self, command: BinderCommand) -> BinderResult<()> {
+            self.device.apply_command(self.owner_member, command)
+        }
+
+        fn change(&self, strong: bool, delta: i32) -> BinderResult<()> {
+            self.device
+                .change_buffer_reference(self.holder, self.handle, strong, delta)
+        }
+
+        fn reacquire(&self) -> BinderResult<u32> {
+            self.device.acquire_handle(self.holder, self.node, true)
+        }
+
+        fn take_kinds(&self) -> Vec<NodeNotificationKind> {
+            let notifications = self.device.take_owner_notifications(self.owner).unwrap();
+            notifications.iter().map(|entry| entry.kind).collect()
+        }
+    }
+
+    #[test]
+    fn command_done_replay_matches_new_delivery_with_same_wire_fields() {
+        let fixture = AckFixture::new(0x5000, 7);
+        assert_eq!(
+            fixture.take_kinds(),
+            [NodeNotificationKind::IncRefs, NodeNotificationKind::Acquire]
+        );
+        fixture.apply(fixture.acquire).unwrap();
+        fixture.apply(fixture.inc_refs).unwrap();
+        fixture.change(true, -1).unwrap();
+        fixture.reacquire().unwrap();
+        assert_eq!(
+            fixture.take_kinds(),
+            [
+                NodeNotificationKind::Release,
+                NodeNotificationKind::DecRefs,
+                NodeNotificationKind::IncRefs,
+                NodeNotificationKind::Acquire
+            ]
+        );
+        let info = fixture.device.node_info(fixture.node).unwrap();
+        assert!(info.strong_awaiting_ack && info.weak_awaiting_ack);
+        fixture.apply(fixture.acquire).unwrap();
+        fixture.apply(fixture.inc_refs).unwrap();
+        let info = fixture.device.node_info(fixture.node).unwrap();
+        assert!(!info.strong_awaiting_ack && !info.weak_awaiting_ack);
+    }
+
+    #[test]
+    fn command_ack_sequence_exhaustion_keeps_slot_and_recovers() {
+        let fixture = AckFixture::new(0x4000, 9);
+        assert_eq!(
+            fixture.take_kinds(),
+            [NodeNotificationKind::IncRefs, NodeNotificationKind::Acquire]
+        );
+        fixture.change(true, -1).unwrap();
+        let saved = notification_sequence(&fixture.device);
+        set_notification_sequence(&fixture.device, u64::MAX);
+        assert_eq!(fixture.apply(fixture.acquire), Err(BinderError::Overflow));
+        let info = fixture.device.node_info(fixture.node).unwrap();
+        assert!(info.strong_notified && info.strong_awaiting_ack);
+        assert!(info.weak_notified && info.weak_awaiting_ack);
+        assert_eq!(notification_sequence(&fixture.device), u64::MAX);
+        assert!(fixture.take_kinds().is_empty());
+        set_notification_sequence(&fixture.device, saved);
+        fixture.apply(fixture.acquire).unwrap();
+        assert_eq!(fixture.take_kinds(), [NodeNotificationKind::Release]);
+        assert_eq!(notification_sequence(&fixture.device), saved + 1);
+        fixture.apply(fixture.inc_refs).unwrap();
+        assert_eq!(fixture.take_kinds(), [NodeNotificationKind::DecRefs]);
+        assert_eq!(notification_sequence(&fixture.device), saved + 2);
+        assert_eq!(
+            fixture.device.node_info(fixture.node),
+            Err(BinderError::Invalid)
+        );
     }
 }
