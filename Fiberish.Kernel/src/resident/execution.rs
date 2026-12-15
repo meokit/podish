@@ -1,0 +1,467 @@
+//! Execution-right ledger for one kernel session.
+//!
+//! The caller holds the session mutex (the existing `ExitCoordinator::State`
+//! path) around every operation. This ledger owns no lock, queue or scheduler;
+//! it only reserves one lane, one engine and one logical task for an execution
+//! right until the exact issuing ticket is explicitly retired. Task close or
+//! cancellation never retires a right on its own.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const LANE_COUNT: usize = 64;
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+// Match resident pool generation allocation: zero is rejected and counter
+// exhaustion leaves the counter untouched.
+fn allocate_generation(counter: &AtomicU64) -> Option<u64> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            if current == 0 {
+                None
+            } else {
+                current.checked_add(1)
+            }
+        })
+        .ok()
+}
+
+fn allocate_local_generation(next: &mut u64) -> Option<u64> {
+    if *next == 0 || *next == u64::MAX {
+        return None;
+    }
+    let generation = *next;
+    *next += 1;
+    Some(generation)
+}
+
+/// Active execution right stored at its lane index. A zero generation marks
+/// an empty slot; issued generations are always nonzero.
+#[derive(Clone, Copy, Default)]
+struct Active {
+    tid: i32,
+    epoch: u64,
+    engine: u64,
+    generation: u64,
+}
+
+/// Externally unforgeable receipt for one claimed execution right. The private
+/// session identity rejects receipts from another `RunBook` even when every
+/// getter and generation value matches.
+///
+/// A copy identifies one execution only; it cannot extend that execution's
+/// lifetime or authorize late operations after retirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunTicket {
+    session: u64,
+    tid: i32,
+    epoch: u64,
+    engine: u64,
+    lane: u32,
+    generation: u64,
+}
+
+impl RunTicket {
+    pub fn tid(self) -> i32 {
+        self.tid
+    }
+
+    pub fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub fn engine(self) -> u64 {
+        self.engine
+    }
+
+    pub fn lane(self) -> u32 {
+        self.lane
+    }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+/// Bounded execution-right ledger: fixed per-lane storage, no allocation on
+/// claim or retirement, and one in-flight right per lane, engine and logical
+/// task `(tid, epoch)`.
+pub(crate) struct RunBook {
+    session: u64,
+    next_generation: u64,
+    active: u64,
+    lanes: [Active; LANE_COUNT],
+}
+
+impl Default for RunBook {
+    fn default() -> Self {
+        Self {
+            session: allocate_generation(&NEXT_SESSION).unwrap_or(0),
+            next_generation: 1,
+            active: 0,
+            lanes: [Active::default(); LANE_COUNT],
+        }
+    }
+}
+
+impl RunBook {
+    pub(crate) fn claim(
+        &mut self,
+        tid: i32,
+        epoch: u64,
+        lane: u32,
+        engine: u64,
+    ) -> Option<RunTicket> {
+        if self.session == 0 || tid <= 0 || epoch == 0 || engine == 0 || lane >= LANE_COUNT as u32 {
+            return None;
+        }
+        if self.lane_busy(lane) || self.engine_busy(engine) || self.task_busy(tid, epoch) {
+            return None;
+        }
+        let generation = allocate_local_generation(&mut self.next_generation)?;
+        let index = lane as usize;
+        self.lanes[index] = Active {
+            tid,
+            epoch,
+            engine,
+            generation,
+        };
+        self.active |= 1u64 << lane;
+        Some(RunTicket {
+            session: self.session,
+            tid,
+            epoch,
+            engine,
+            lane,
+            generation,
+        })
+    }
+
+    pub(crate) fn is_current(&self, ticket: RunTicket) -> bool {
+        if ticket.session == 0 || ticket.session != self.session {
+            return false;
+        }
+        let Some(active) = self.lanes.get(ticket.lane as usize) else {
+            return false;
+        };
+        active.generation != 0
+            && active.generation == ticket.generation
+            && active.tid == ticket.tid
+            && active.epoch == ticket.epoch
+            && active.engine == ticket.engine
+    }
+
+    pub(crate) fn retire(&mut self, ticket: RunTicket) -> bool {
+        if !self.is_current(ticket) {
+            return false;
+        }
+        let index = ticket.lane as usize;
+        self.lanes[index] = Active::default();
+        self.active &= !(1u64 << ticket.lane);
+        true
+    }
+
+    pub(crate) fn lane_busy(&self, lane: u32) -> bool {
+        if lane >= LANE_COUNT as u32 {
+            return false;
+        }
+        self.active & (1u64 << lane) != 0
+    }
+
+    fn active_any(&self, mut matches: impl FnMut(&Active) -> bool) -> bool {
+        let mut mask = self.active;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            if matches(&self.lanes[lane]) {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        false
+    }
+
+    pub(crate) fn engine_busy(&self, engine: u64) -> bool {
+        engine != 0 && self.active_any(|active| active.engine == engine)
+    }
+
+    pub(crate) fn task_busy(&self, tid: i32, epoch: u64) -> bool {
+        tid > 0
+            && epoch != 0
+            && self.active_any(|active| active.tid == tid && active.epoch == epoch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Barrier, Mutex};
+
+    fn fields(ticket: RunTicket) -> (i32, u64, u64, u32, u64) {
+        (
+            ticket.tid(),
+            ticket.epoch(),
+            ticket.engine(),
+            ticket.lane(),
+            ticket.generation(),
+        )
+    }
+
+    #[test]
+    fn claim_reserves_lane_engine_and_task_until_retire() {
+        let mut book = RunBook::default();
+        let ticket = book.claim(10, 1, 2, 100).unwrap();
+        assert_eq!(fields(ticket), (10, 1, 100, 2, 1));
+        assert!(book.is_current(ticket));
+        assert!(book.lane_busy(2));
+        assert!(book.engine_busy(100));
+        assert!(book.task_busy(10, 1));
+        assert!(!book.task_busy(10, 2));
+        assert!(!book.task_busy(11, 1));
+
+        assert!(book.claim(20, 1, 2, 200).is_none());
+        assert!(book.claim(20, 1, 3, 100).is_none());
+        assert!(book.claim(10, 1, 3, 200).is_none());
+        assert!(book.claim(10, 1, 2, 100).is_none());
+        assert!(book.is_current(ticket));
+        assert!(!book.lane_busy(3));
+        assert!(!book.engine_busy(200));
+
+        assert!(book.retire(ticket));
+        assert!(!book.is_current(ticket));
+        assert!(!book.retire(ticket));
+        assert!(!book.lane_busy(2));
+        assert!(!book.engine_busy(100));
+        assert!(!book.task_busy(10, 1));
+    }
+
+    #[test]
+    fn migration_and_engine_reuse_require_retirement() {
+        let mut book = RunBook::default();
+        let first = book.claim(7, 5, 0, 55).unwrap();
+        assert!(book.claim(7, 5, 1, 66).is_none());
+        assert!(book.retire(first));
+
+        let migrated = book.claim(7, 5, 1, 66).unwrap();
+        assert_ne!(migrated.generation(), first.generation());
+        assert_eq!(fields(migrated), (7, 5, 66, 1, 2));
+        assert!(!book.is_current(first));
+        assert!(!book.retire(first));
+        assert!(book.is_current(migrated));
+        assert!(book.lane_busy(1));
+        assert!(book.engine_busy(66));
+
+        let reused_engine = book.claim(8, 1, 0, 55).unwrap();
+        assert!(book.is_current(reused_engine));
+        assert!(book.engine_busy(55));
+        assert!(book.engine_busy(66));
+        assert!(book.retire(reused_engine));
+        assert!(book.retire(migrated));
+        assert!(!book.lane_busy(0));
+        assert!(!book.lane_busy(1));
+        assert!(!book.engine_busy(55));
+        assert!(!book.engine_busy(66));
+    }
+
+    #[test]
+    fn reused_tid_with_new_epoch_is_distinct_but_keeps_old_resources_busy() {
+        let mut book = RunBook::default();
+        let old = book.claim(9, 1, 4, 40).unwrap();
+        let reused = book.claim(9, 2, 5, 50).unwrap();
+        assert!(book.is_current(old));
+        assert!(book.is_current(reused));
+        assert!(book.task_busy(9, 1));
+        assert!(book.task_busy(9, 2));
+        assert!(book.claim(30, 1, 6, 40).is_none());
+        assert!(book.claim(30, 1, 4, 60).is_none());
+        assert!(book.claim(30, 1, 5, 70).is_none());
+        assert!(book.claim(30, 1, 6, 50).is_none());
+
+        assert!(book.retire(reused));
+        assert!(book.is_current(old));
+        assert!(book.lane_busy(4));
+        assert!(book.engine_busy(40));
+        assert!(book.task_busy(9, 1));
+        assert!(!book.task_busy(9, 2));
+        assert!(book.retire(old));
+        assert!(!book.lane_busy(4));
+        assert!(!book.engine_busy(40));
+    }
+
+    #[test]
+    fn stale_retire_after_same_identity_reclaimed_leaves_new_ticket_current() {
+        let mut book = RunBook::default();
+        let first = book.claim(42, 3, 63, 900).unwrap();
+        assert!(book.retire(first));
+        let second = book.claim(42, 3, 63, 900).unwrap();
+        assert_eq!(
+            (first.tid(), first.epoch(), first.engine(), first.lane()),
+            (second.tid(), second.epoch(), second.engine(), second.lane())
+        );
+        assert_ne!(second.generation(), first.generation());
+
+        assert!(!book.is_current(first));
+        assert!(!book.retire(first));
+        assert!(book.is_current(second));
+        assert!(book.lane_busy(63));
+        assert!(book.engine_busy(900));
+        assert!(book.task_busy(42, 3));
+        assert!(book.claim(43, 3, 63, 901).is_none());
+        assert!(book.claim(43, 3, 62, 900).is_none());
+        assert!(book.claim(42, 3, 62, 901).is_none());
+
+        assert!(book.retire(second));
+        assert!(!book.retire(second));
+        assert!(!book.lane_busy(63));
+        assert!(!book.engine_busy(900));
+        assert!(!book.task_busy(42, 3));
+    }
+
+    #[test]
+    fn foreign_receipt_with_identical_fields_is_rejected() {
+        let mut first = RunBook::default();
+        let mut second = RunBook::default();
+        let first_ticket = first.claim(5, 1, 4, 77).unwrap();
+        let second_ticket = second.claim(5, 1, 4, 77).unwrap();
+        assert_eq!(fields(first_ticket), fields(second_ticket));
+        assert_ne!(first_ticket, second_ticket);
+
+        assert!(first.is_current(first_ticket));
+        assert!(!first.is_current(second_ticket));
+        assert!(second.is_current(second_ticket));
+        assert!(!second.is_current(first_ticket));
+        assert!(!first.retire(second_ticket));
+        assert!(first.is_current(first_ticket));
+        assert!(!second.retire(first_ticket));
+        assert!(second.is_current(second_ticket));
+    }
+
+    #[test]
+    fn invalid_requests_reject_without_mutation() {
+        let mut book = RunBook::default();
+        for (tid, epoch, lane, engine) in [
+            (0, 1, 0, 1),
+            (-1, 1, 0, 1),
+            (1, 0, 0, 1),
+            (1, 1, 0, 0),
+            (1, 1, 64, 1),
+            (1, 1, u32::MAX, 1),
+        ] {
+            assert!(book.claim(tid, epoch, lane, engine).is_none());
+        }
+        assert!(!book.lane_busy(0));
+        assert!(!book.lane_busy(63));
+        assert!(!book.lane_busy(64));
+        assert!(!book.lane_busy(u32::MAX));
+        assert!(!book.engine_busy(0));
+        assert!(!book.engine_busy(1));
+        assert!(!book.task_busy(0, 1));
+        assert!(!book.task_busy(-1, 1));
+        assert!(!book.task_busy(1, 0));
+        assert!(!book.task_busy(1, 1));
+
+        let ticket = book.claim(1, 1, 63, 1).unwrap();
+        assert_eq!(ticket.generation(), 1);
+        assert!(book.is_current(ticket));
+    }
+
+    #[test]
+    fn all_lanes_are_bounded_and_lane_63_is_usable() {
+        let mut book = RunBook::default();
+        let mut tickets = Vec::with_capacity(LANE_COUNT);
+        for lane in 0..LANE_COUNT as u32 {
+            tickets.push(
+                book.claim(1000 + lane as i32, 1, lane, 5000 + u64::from(lane))
+                    .unwrap(),
+            );
+        }
+        for (lane, ticket) in tickets.iter().copied().enumerate() {
+            assert!(book.is_current(ticket));
+            assert!(book.lane_busy(lane as u32));
+            assert!(book.engine_busy(5000 + lane as u64));
+            assert!(book.task_busy(1000 + lane as i32, 1));
+        }
+        assert!(book.is_current(tickets[63]));
+        assert!(book.claim(2000, 1, 64, 6000).is_none());
+        assert!(book.claim(2000, 1, 0, 6000).is_none());
+        assert!(book.claim(2000, 1, 63, 6000).is_none());
+
+        assert!(book.retire(tickets[63]));
+        assert!(!book.lane_busy(63));
+        assert!(!book.engine_busy(5063));
+        assert!(book.lane_busy(0));
+        assert!(book.is_current(tickets[0]));
+    }
+
+    #[test]
+    fn session_counter_rejects_zero_and_saturates_without_wrap() {
+        let zero = AtomicU64::new(0);
+        assert_eq!(allocate_generation(&zero), None);
+        assert_eq!(zero.load(Ordering::Relaxed), 0);
+
+        let fresh = AtomicU64::new(1);
+        assert_eq!(allocate_generation(&fresh), Some(1));
+        assert_eq!(fresh.load(Ordering::Relaxed), 2);
+
+        let last = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_generation(&last), Some(u64::MAX - 1));
+        assert_eq!(last.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(allocate_generation(&last), None);
+        assert_eq!(allocate_generation(&last), None);
+        assert_eq!(last.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn local_generation_exhaustion_fails_closed_without_touching_globals() {
+        let mut book = RunBook {
+            next_generation: u64::MAX - 1,
+            ..RunBook::default()
+        };
+        let ticket = book.claim(1, 1, 0, 10).unwrap();
+        assert_eq!(ticket.generation(), u64::MAX - 1);
+
+        assert!(book.claim(2, 1, 1, 20).is_none());
+        assert!(!book.lane_busy(1));
+        assert!(!book.engine_busy(20));
+        assert!(!book.task_busy(2, 1));
+        assert!(book.task_busy(1, 1));
+        assert!(book.is_current(ticket));
+        assert!(book.retire(ticket));
+
+        book.next_generation = 0;
+        assert!(book.claim(2, 1, 1, 20).is_none());
+        assert!(!book.lane_busy(1));
+        assert!(!book.engine_busy(20));
+        assert!(!book.task_busy(2, 1));
+    }
+
+    #[test]
+    fn contention_under_session_mutex_issues_one_ticket() {
+        const THREADS: usize = 8;
+        let book = Mutex::new(RunBook::default());
+        let barrier = Barrier::new(THREADS);
+        let winners = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        book.lock().unwrap().claim(11, 4, 5, 700)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(winners.len(), 1);
+        let winner = winners[0];
+        let mut book = book.lock().unwrap();
+        assert_eq!(fields(winner), (11, 4, 700, 5, 1));
+        assert!(book.is_current(winner));
+        assert!(book.lane_busy(5));
+        assert!(book.engine_busy(700));
+        assert!(book.task_busy(11, 4));
+        assert!(book.retire(winner));
+        assert!(!book.retire(winner));
+    }
+}

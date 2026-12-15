@@ -87,14 +87,71 @@ pub struct MemoryLifetime {
     state: Mutex<LifetimeState>,
 }
 
+impl Default for MemoryLifetime {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(LifetimeState {
+                next_guard: 1,
+                ..LifetimeState::default()
+            }),
+        }
+    }
+}
+
+impl MemoryLifetime {
+    fn enter_guard(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        if state.closing {
+            return 0;
+        }
+        let guard = state.next_guard;
+        let Some(next) = guard.checked_add(1) else {
+            return 0;
+        };
+        if guard == 0 || state.active_guards.insert(guard, ()).is_some() {
+            return 0;
+        }
+        state.next_guard = next;
+        state.active_peak = state.active_peak.max(state.active_guards.len() as u64);
+        guard
+    }
+
+    fn leave_guard(&self, guard: u64) -> bool {
+        if guard == 0 {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.active_guards.remove(&guard).is_some()
+    }
+
+    pub(crate) fn try_enter(&self) -> Option<ExecutionGuard<'_>> {
+        let guard = self.enter_guard();
+        if guard == 0 {
+            None
+        } else {
+            Some(ExecutionGuard {
+                lifetime: self,
+                guard,
+            })
+        }
+    }
+}
+
+pub(crate) struct ExecutionGuard<'a> {
+    lifetime: &'a MemoryLifetime,
+    guard: u64,
+}
+
+impl Drop for ExecutionGuard<'_> {
+    fn drop(&mut self) {
+        let released = self.lifetime.leave_guard(self.guard);
+        debug_assert!(released);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fk_mm_lifetime_new() -> *mut MemoryLifetime {
-    Box::into_raw(Box::new(MemoryLifetime {
-        state: Mutex::new(LifetimeState {
-            next_guard: 1,
-            ..LifetimeState::default()
-        }),
-    }))
+    Box::into_raw(Box::new(MemoryLifetime::default()))
 }
 
 /// # Safety
@@ -112,20 +169,7 @@ pub unsafe extern "C" fn fk_mm_lifetime_drop(lifetime: *mut MemoryLifetime) {
 /// The pointer must be live for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn fk_mm_lifetime_enter(lifetime: *const MemoryLifetime) -> u64 {
-    let mut state = unsafe { &*lifetime }.state.lock().unwrap();
-    if state.closing {
-        return 0;
-    }
-    let guard = state.next_guard;
-    let Some(next) = guard.checked_add(1) else {
-        return 0;
-    };
-    if guard == 0 || state.active_guards.insert(guard, ()).is_some() {
-        return 0;
-    }
-    state.next_guard = next;
-    state.active_peak = state.active_peak.max(state.active_guards.len() as u64);
-    guard
+    unsafe { &*lifetime }.enter_guard()
 }
 
 /// Returns 1 for a live guard, 0 for an unknown or already released token.
@@ -133,11 +177,7 @@ pub unsafe extern "C" fn fk_mm_lifetime_enter(lifetime: *const MemoryLifetime) -
 /// The pointer must be live for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn fk_mm_lifetime_leave(lifetime: *const MemoryLifetime, guard: u64) -> i32 {
-    if guard == 0 {
-        return 0;
-    }
-    let mut state = unsafe { &*lifetime }.state.lock().unwrap();
-    i32::from(state.active_guards.remove(&guard).is_some())
+    i32::from(unsafe { &*lifetime }.leave_guard(guard))
 }
 
 /// Queue one backing resource for release. The caller owns the opaque token
@@ -656,6 +696,130 @@ mod tests {
             assert_eq!(fk_mm_lifetime_retired(&*lifetime), 4 * 500);
             assert_eq!(fk_mm_lifetime_released(&*lifetime), 4 * 500);
             fk_mm_lifetime_drop(lifetime);
+        }
+    }
+
+    #[test]
+    fn safe_guard_scopes_balance_on_same_and_disjoint_mms() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            let other = MemoryLifetime::default();
+            let hold_other = other.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(fk_mm_lifetime_active(&other), 1);
+
+            let first = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_retire(&mm, 1, 0, 0), 1);
+            assert_eq!(fk_mm_lifetime_retire(&other, 9, 0, 0), 1);
+
+            let second = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_active(&mm), 2);
+            drop(second);
+            assert_eq!(fk_mm_lifetime_active(&mm), 1);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            assert!(take(&mm).is_empty());
+
+            drop(first);
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            assert_eq!(take(&mm), vec![1]);
+
+            assert_eq!(fk_mm_lifetime_ready(&other), 0);
+            assert!(take(&other).is_empty());
+            drop(hold_other);
+            assert_eq!(fk_mm_lifetime_ready(&other), 1);
+            assert_eq!(take(&other), vec![9]);
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(fk_mm_lifetime_active(&other), 0);
+        }
+    }
+
+    #[test]
+    fn safe_guard_release_still_requires_invalidation_ack() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            let guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_retire(&mm, 21, 7, 3), 1);
+            assert_eq!(fk_mm_lifetime_active(&mm), 1);
+            drop(guard);
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            assert_eq!(fk_mm_lifetime_released(&mm), 0);
+            assert!(take(&mm).is_empty());
+
+            fk_mm_lifetime_ack(&mm, 7, 2);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 0);
+            assert!(take(&mm).is_empty());
+            fk_mm_lifetime_ack(&mm, 7, 3);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(take(&mm), vec![21]);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 0);
+            assert_eq!(fk_mm_lifetime_released(&mm), 1);
+        }
+    }
+
+    #[test]
+    fn safe_guard_panic_unwind_balances_registration() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = mm.try_enter().unwrap();
+                assert_eq!(fk_mm_lifetime_active(&mm), 1);
+                assert_eq!(fk_mm_lifetime_retire(&mm, 5, 0, 0), 1);
+                panic!("simulated worker unwind");
+            }));
+            assert!(panic.is_err());
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(take(&mm), vec![5]);
+            assert!(mm.try_enter().is_some());
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+        }
+    }
+
+    #[test]
+    fn close_waits_for_inflight_guard_and_rejects_later_admission() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            let guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_close(&mm), 0);
+            // The failed close leaves admission open for the current ABI.
+            let extra = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_active(&mm), 2);
+            assert_eq!(fk_mm_lifetime_retire(&mm, 3, 0, 0), 1);
+            drop(extra);
+            assert_eq!(fk_mm_lifetime_close(&mm), 0);
+            drop(guard);
+            assert_eq!(fk_mm_lifetime_active(&mm), 0);
+            assert_eq!(fk_mm_lifetime_close(&mm), 1);
+            assert!(mm.try_enter().is_none());
+            assert_eq!(fk_mm_lifetime_retire(&mm, 4, 0, 0), 0);
+            assert_eq!(fk_mm_lifetime_try_immediate(&mm, 0, 0), 0);
+            // Closing neither consumes nor drops already deferred tokens.
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            assert_eq!(take(&mm), vec![3]);
+        }
+    }
+
+    #[test]
+    fn deferred_token_is_not_consumed_on_guard_drop_or_admission() {
+        unsafe {
+            let mm = MemoryLifetime::default();
+            let guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_retire(&mm, 33, 0, 0), 1);
+            drop(guard);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            assert_eq!(fk_mm_lifetime_released(&mm), 0);
+            let guard = mm.try_enter().unwrap();
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_ready(&mm), 1);
+            drop(guard);
+            assert_eq!(fk_mm_lifetime_pending(&mm), 1);
+            assert_eq!(fk_mm_lifetime_released(&mm), 0);
+            assert_eq!(take(&mm), vec![33]);
         }
     }
 }

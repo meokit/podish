@@ -154,6 +154,22 @@ Rust 端可以调用 [`Pool::observe()`](../Fiberish.Kernel/src/resident/pool.rs
 
 [`resident::boundaries` 双线程回归](../Fiberish.Kernel/src/resident/boundaries.rs)把这些状态放进同一个 NativePool。lane 1 让出并保留恢复票据。lane 0 上的任务 A 挂起异步操作后，提交方在同一 lane 派发任务 B。B 确认 A 仍在等待且无法再次被领取。测试随后观察到 lane 0 的驱动已登记等待，核对 A 的结果只能取一次，再关闭池准入、恢复 lane 1。只有取回最后一份结果后才能重新开放准入，旧快照随即失效。该测试覆盖 Rust 任务与池的状态转换，任务选择由测试提交方完成，未运行 guest 指令或宿主驱动。
 
+### B30 受控 Rust 任务集
+
+[`DispatchSession`](../Fiberish.Kernel/src/exit/controlled.rs) 为 Rust worker 提供有界的 `run_ready` 调用。每次调用由当前线程为自己的 lane 反复领取任务，达到次数上限、没有合适任务或领取失败时返回实际执行次数。执行器只收到本次的只读票据。一次调用可以先让任务 A 等待，再在同一线程上运行任务 B，期间无需提交方取回结果或再次授权。
+
+- [任务与线程组](../Fiberish.Kernel/src/exit.rs)按生命周期代次登记。[调度器](../Fiberish.Kernel/src/exit/dispatch.rs)在同一个会话锁内选择并移除[就绪票据](../Fiberish.Kernel/src/scheduler.rs)，同时取得[执行权](../Fiberish.Kernel/src/resident/execution.rs)。同一任务、lane 或引擎在会话内只能有一个执行者。先按 CPU 亲和性筛选，再按有效优先级从高到低、`order` 从小到大、同值先进先出的顺序选择。
+- 时钟和执行回调都在会话锁外运行。执行期间持有该任务的 [MM 读取保护](../Fiberish.Kernel/src/mm_lifetime.rs)。回调返回后先释放保护，再归还执行权。`Requeue` 刷新等待起点并排到同等条件任务的队尾，`Park` 等待该任务句柄唤醒，`Exit` 移除当前代次。受控接口的 `wake` 只接受已经挂起的任务，异步回复先于挂起到达的交接协议属于 B33。
+- 关闭正在执行的任务立即撤销后续准入，原 lane 和引擎在回调结束前仍由旧执行票据占用。复用 TID 后，旧回调不能让新任务重新入队或退出。关闭句柄本身不能代替等待执行结束。
+
+[Native 验收测试](../Fiberish.Kernel/src/exit/dispatch/acceptance.rs)在 2 和 4 个真实工作线程上各执行一次场景。lane 0 在回调里等待，其余每个 lane 都必须在一次 `run_ready` 内先挂起一个任务、再结束另一个任务，返回次数均为 2 后才放行 lane 0。另有 8 个线程竞争同一任务的测试，覆盖两个允许执行的 lane。
+
+这些测试使用 Rust 回调和会话内的引擎编号。生产 guest 仍使用 B28 的托管选取、整轮借用和最终汇合。受控组持有独立的 Rust 内存生命周期对象，尚不能直接借用托管 SafeHandle 或替代真实引擎的页表失效确认。
+
+```sh
+cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --release --lib exit::
+```
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

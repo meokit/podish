@@ -355,9 +355,10 @@ migrated state directly. The three columns advance independently. See the owners
 
 ## Ownership audit
 
-- **Scheduling** — At B28, Rust retires individual lane jobs and can
-  resubmit eligible tasks within a managed submission. Managed selection,
-  round-scoped grants and the final rendezvous still limit independence.
+- **Scheduling** — [B30 controlled Rust sessions](../Fiberish.Kernel/src/exit/controlled.rs)
+  let each worker select and run multiple tasks under separate execution
+  tickets and memory guards. Production guest engines still use B28 managed
+  selection, round-scoped grants and a final rendezvous.
   [B29–B38](native-rust-workers.md) moves selection, service completion,
   Binder and resource ownership into Rust and removes that dependency.
 - **VFS** — The Native Rust path covers name resolution and mutation

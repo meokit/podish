@@ -3,7 +3,7 @@
 mod async_op;
 use crate::lane_status::LaneStatus;
 use std::sync::{
-    atomic::{AtomicI32, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
     Arc, Mutex, RwLock,
 };
 
@@ -61,6 +61,9 @@ pub struct Task {
     pub(crate) ready_slot: Arc<AtomicI32>,
     wait: Mutex<Wait>,
     async_op: Mutex<async_op::AsyncOperationState>,
+    // One logical scheduler assignment for this task handle's whole lifetime,
+    // including after the task leaves the ready queue or its session closes.
+    dispatch_bound: AtomicBool,
 }
 
 // Non-null references at the ABI are borrowed only for the SafeHandle call.
@@ -73,17 +76,36 @@ pub extern "C" fn fk_process_new() -> *mut Process {
 pub unsafe extern "C" fn fk_process_drop(ptr: *mut Process) {
     drop(Box::from_raw(ptr));
 }
+impl Task {
+    pub(crate) fn new(process: &Process, tid: i32) -> Self {
+        Self {
+            process: Process(process.0.clone()),
+            tid,
+            pid: process.0.read().unwrap().tgid,
+            status: LaneStatus::default(),
+            ready_slot: Arc::new(AtomicI32::new(-1)),
+            wait: Mutex::default(),
+            async_op: Mutex::default(),
+            dispatch_bound: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn claim_dispatch_binding(&self) -> bool {
+        self.dispatch_bound
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    // Only a failed bind, before assignment state is installed, releases the bit.
+    pub(crate) fn rollback_dispatch_binding(&self) {
+        debug_assert!(self.dispatch_bound.load(Ordering::Acquire));
+        self.dispatch_bound.store(false, Ordering::Release);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fk_task_new(process: &Process, tid: i32) -> *mut Task {
-    Box::into_raw(Box::new(Task {
-        process: Process(process.0.clone()),
-        tid,
-        pid: process.0.read().unwrap().tgid,
-        status: LaneStatus::default(),
-        ready_slot: Arc::new(AtomicI32::new(-1)),
-        wait: Mutex::default(),
-        async_op: Mutex::default(),
-    }))
+    Box::into_raw(Box::new(Task::new(process, tid)))
 }
 #[no_mangle]
 pub unsafe extern "C" fn fk_task_drop(ptr: *mut Task) {
@@ -479,5 +501,124 @@ mod tests {
         let next = fk_wait_begin(&task);
         assert_eq!(fk_wait_set(&task, id, 2, 0), 0);
         assert_eq!(fk_wait_set(&task, next, 3, 0), 1);
+    }
+
+    #[test]
+    fn task_constructor_matches_ffi_and_shares_existing_process_arc() {
+        use crate::scheduler::{fk_ready_pop, fk_ready_push, ReadyQueue};
+        use std::sync::atomic::Ordering;
+
+        let process = Process::default();
+        assert_eq!(fk_process_write(&process, 0, 55), 0);
+        let direct = Arc::new(Task::new(&process, 12));
+        let ffi = unsafe { Box::from_raw(fk_task_new(&process, 12)) };
+        assert!(Arc::ptr_eq(&process.0, &direct.process.0));
+        assert!(Arc::ptr_eq(&process.0, &ffi.process.0));
+        assert_eq!(fk_task_identity(&direct, 14), 12);
+        assert_eq!(fk_task_identity(&direct, 15), 55);
+        assert_eq!(fk_task_identity(&ffi, 14), 12);
+        assert_eq!(fk_task_identity(&ffi, 15), 55);
+        assert!(!Arc::ptr_eq(&direct.status.0, &ffi.status.0));
+        assert!(!Arc::ptr_eq(&direct.ready_slot, &ffi.ready_slot));
+
+        let status = direct.status.clone();
+        let ready_slot = direct.ready_slot.clone();
+        let mut queue = ReadyQueue::default();
+        assert_eq!(fk_ready_push(&mut queue, &direct), 0);
+        assert_eq!(ready_slot.load(Ordering::Acquire), 0);
+        assert_eq!(fk_ready_pop(&mut queue), 0);
+        assert_eq!(ready_slot.load(Ordering::Acquire), -1);
+        assert_eq!(fk_task_claim_ready(&direct), 1);
+        assert!(status.is_running());
+        assert_eq!(fk_task_status(&direct), 1);
+
+        fk_process_write(&process, 0, 77);
+        drop(process);
+        assert_eq!(fk_task_identity(&direct, 0), 77);
+        assert_eq!(fk_task_identity(&ffi, 0), 77);
+        assert_eq!(fk_task_identity(&direct, 15), 55);
+        assert_eq!(fk_task_identity(&ffi, 15), 55);
+    }
+
+    #[test]
+    fn old_retained_task_does_not_alias_reused_tid() {
+        let process = Process::default();
+        fk_process_write(&process, 0, 100);
+        let old = Arc::new(Task::new(&process, 7));
+        let old_wait = fk_wait_begin(&old);
+        assert_eq!(fk_wait_set(&old, old_wait, 3, 0), 1);
+        let old_async = fk_task_async_park(&old);
+        assert_ne!(old_async, 0);
+        assert_eq!(fk_task_claim_ready(&old), 1);
+
+        let replacement = Arc::new(Task::new(&process, 7));
+        assert!(Arc::ptr_eq(&old.process.0, &replacement.process.0));
+        assert!(!Arc::ptr_eq(&old.status.0, &replacement.status.0));
+        assert!(!Arc::ptr_eq(&old.ready_slot, &replacement.ready_slot));
+        assert_eq!(fk_task_identity(&old, 14), 7);
+        assert_eq!(fk_task_identity(&replacement, 14), 7);
+        assert_eq!(fk_task_identity(&old, 15), 100);
+        assert_eq!(fk_task_identity(&replacement, 15), 100);
+        assert_eq!(fk_wait_active(&replacement), 0);
+        assert_eq!(fk_wait_reason(&old), 3);
+        assert!(old.status.is_running());
+        assert_eq!(fk_task_status(&replacement), 0);
+        assert_eq!(fk_task_claim_ready(&replacement), 1);
+
+        let replacement_wait = fk_wait_begin(&replacement);
+        assert_eq!(fk_wait_set(&replacement, replacement_wait, 4, 0), 1);
+        assert_eq!(fk_wait_reason(&old), 3);
+        let replacement_async = fk_task_async_park(&replacement);
+        assert_ne!(replacement_async, 0);
+        assert_ne!(replacement_async, old_async);
+        assert_eq!(fk_task_async_wake(&replacement, old_async), 0);
+        assert_ne!(fk_task_async_phase(&old, old_async), 0);
+
+        fk_process_write(&process, 0, 101);
+        assert_eq!(fk_task_identity(&old, 0), 101);
+        assert_eq!(fk_task_identity(&replacement, 0), 101);
+        assert_eq!(fk_wait_complete(&old, old_wait), 3);
+        assert_eq!(fk_wait_complete(&replacement, replacement_wait), 4);
+
+        drop(replacement);
+        assert_eq!(fk_wait_active(&old), 0);
+        let mut result = i64::MIN;
+        assert_eq!(fk_task_async_wake(&old, old_async), 1);
+        assert_eq!(fk_task_async_claim(&old, old_async), 1);
+        assert_eq!(fk_task_async_publish(&old, old_async, 44), 1);
+        assert_eq!(fk_task_async_take(&old, old_async, &mut result), 1);
+        assert_eq!(result, 44);
+    }
+
+    #[test]
+    fn dropping_task_handle_keeps_shared_membership_and_waiting_state() {
+        use crate::scheduler::{fk_ready_pop, fk_ready_push, ReadyQueue};
+        use std::sync::atomic::Ordering;
+
+        let process = Process::default();
+        let task = Arc::new(Task::new(&process, 21));
+        let watcher = Arc::clone(&task);
+        let wait_id = fk_task_async_park(&task);
+        assert_ne!(wait_id, 0);
+        let mut queue = ReadyQueue::default();
+        assert_eq!(fk_ready_push(&mut queue, &task), 0);
+        let membership = task.ready_slot.clone();
+        let status = task.status.clone();
+        assert_eq!(membership.load(Ordering::Acquire), 0);
+
+        drop(task);
+        assert_eq!(membership.load(Ordering::Acquire), 0);
+        assert_eq!(fk_ready_pop(&mut queue), 0);
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+
+        assert_ne!(fk_task_async_phase(&watcher, wait_id), 0);
+        assert_eq!(fk_task_async_wake(&watcher, wait_id), 1);
+        assert_eq!(fk_task_async_claim(&watcher, wait_id), 1);
+        assert_eq!(fk_task_async_publish(&watcher, wait_id, 9), 1);
+        let mut result = 0;
+        assert_eq!(fk_task_async_take(&watcher, wait_id, &mut result), 1);
+        assert_eq!(result, 9);
+        assert!(!status.is_running());
+        assert_eq!(fk_task_status(&watcher), 0);
     }
 }

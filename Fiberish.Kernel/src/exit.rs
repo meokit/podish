@@ -8,6 +8,9 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
+pub(crate) mod controlled;
+pub(crate) mod dispatch;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TaskKey {
     pub(crate) tid: i32,
@@ -29,6 +32,7 @@ struct State {
     next_epoch: u64,
     groups: HashMap<i32, GroupSlot>,
     tasks: HashMap<i32, TaskSlot>,
+    dispatch: Option<Box<dispatch::DispatchState>>,
 }
 
 impl State {
@@ -54,10 +58,25 @@ impl State {
         if let Some(group) = self.groups.get_mut(&task.tgid) {
             group.members.remove(&tid);
         }
-        Some(TaskKey {
+        let key = TaskKey {
             tid,
             epoch: task.epoch,
-        })
+        };
+        if let Some(dispatch) = self.dispatch.as_deref_mut() {
+            dispatch.remove_task(key);
+        }
+        Some(key)
+    }
+
+    fn remove_task_if_epoch(&mut self, key: TaskKey) -> bool {
+        if self
+            .tasks
+            .get(&key.tid)
+            .is_none_or(|task| task.epoch != key.epoch)
+        {
+            return false;
+        }
+        self.remove_task(key.tid).is_some()
     }
 
     fn remove_group(&mut self, tgid: i32, expected_epoch: Option<u64>) -> Option<usize> {
@@ -91,6 +110,26 @@ fn allocate(state: &mut State) -> Option<u64> {
     let next = state.next_epoch.checked_add(1)?;
     state.next_epoch = next;
     Some(next)
+}
+
+// Shared by the managed ensure entry and controlled Rust groups. The caller
+// rejects an existing group before calling this when creation must be unique.
+fn ensure_group_locked(state: &mut State, tgid: i32) -> Option<u64> {
+    if tgid <= 0 {
+        return None;
+    }
+    if let Some(group) = state.groups.get(&tgid) {
+        return Some(group.epoch);
+    }
+    let epoch = allocate(state)?;
+    state.groups.insert(
+        tgid,
+        GroupSlot {
+            epoch,
+            members: HashSet::new(),
+        },
+    );
+    Some(epoch)
 }
 
 #[no_mangle]
@@ -130,24 +169,8 @@ pub extern "C" fn fk_exit_group_register(coord: &ExitCoordinator, tgid: i32) -> 
 // An unregistered process in a unit test can still own a live task group.
 #[no_mangle]
 pub extern "C" fn fk_exit_group_ensure(coord: &ExitCoordinator, tgid: i32) -> u64 {
-    if tgid <= 0 {
-        return 0;
-    }
     let mut state = coord.lock();
-    if let Some(group) = state.groups.get(&tgid) {
-        return group.epoch;
-    }
-    let Some(epoch) = allocate(&mut state) else {
-        return 0;
-    };
-    state.groups.insert(
-        tgid,
-        GroupSlot {
-            epoch,
-            members: HashSet::new(),
-        },
-    );
-    epoch
+    ensure_group_locked(&mut state, tgid).unwrap_or(0)
 }
 
 #[no_mangle]

@@ -8,6 +8,30 @@ use std::sync::{
     Arc,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ReadyTicket {
+    pub(crate) slot: i32,
+    pub(crate) generation: u64,
+}
+
+/// Scheduling inputs for a queued ticket; `now` and `since` use scheduler
+/// time units, and aging applies once the wait reaches 100 units.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadySpec {
+    /// CPU affinity mask; bit `n` permits lane `n` for `0..64`. Mask `0` is
+    /// invalid and rejected.
+    pub allowed: u64,
+    /// Base priority rank; higher ranks run first. Ranks below `100` age to
+    /// `99` after waiting at least 100 scheduler time units.
+    pub rank: i32,
+    /// Scheduler time when the task became ready, subtracted from `now` for
+    /// aging with saturating arithmetic.
+    pub since: i64,
+    /// Secondary ordering key used after rank and aging; lower values run
+    /// first, with queue FIFO order breaking ties.
+    pub order: i64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Candidate {
@@ -48,14 +72,24 @@ impl Placement {
     }
 }
 
+fn effective_rank(rank: i32, since: i64, now: i64) -> i32 {
+    if rank < 100 && now.saturating_sub(since) >= 100 {
+        99
+    } else {
+        rank
+    }
+}
+
+fn order_key(candidate: &Candidate) -> (Reverse<i32>, i64, i32) {
+    (Reverse(candidate.rank), candidate.order, candidate.sequence)
+}
+
 fn plan(items: &mut [Candidate], now: i64, cpus: u32) {
     for item in items.iter_mut() {
         item.cpu = -1;
-        if item.rank < 100 && now.saturating_sub(item.since) >= 100 {
-            item.rank = 99;
-        }
+        item.rank = effective_rank(item.rank, item.since, now);
     }
-    items.sort_unstable_by_key(|c| (Reverse(c.rank), c.order, c.sequence));
+    items.sort_unstable_by_key(order_key);
     if cpus <= 1 || cpus > 64 {
         return;
     }
@@ -74,7 +108,7 @@ fn plan(items: &mut [Candidate], now: i64, cpus: u32) {
         }
     }
     // Keep both the scheduled and deferred groups in priority order.
-    items.sort_unstable_by_key(|c| (c.cpu < 0, Reverse(c.rank), c.order, c.sequence));
+    items.sort_unstable_by_key(|c| (c.cpu < 0, order_key(c)));
 }
 
 // Keep order separate from token ownership. A detached task's TID and
@@ -99,23 +133,18 @@ pub struct ReadyQueue {
 }
 
 impl ReadyQueue {
-    fn push(&mut self, membership: &Arc<AtomicI32>) -> i32 {
-        let Some(generation) = self.last_generation.checked_add(1) else {
-            return -1;
-        };
+    pub(crate) fn admit(&mut self, membership: &Arc<AtomicI32>) -> Option<ReadyTicket> {
+        let generation = self.last_generation.checked_add(1)?;
         let slot = match self.free.last() {
             Some(&slot) => slot,
-            None => match i32::try_from(self.tokens.len()) {
-                Ok(slot) => slot,
-                Err(_) => return -1,
-            },
+            None => i32::try_from(self.tokens.len()).ok()?,
         };
         // Only one queue can admit this exact task, including across schedulers.
         if membership
             .compare_exchange(-1, slot, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return -1;
+            return None;
         }
         if self.free.pop().is_none() {
             self.tokens.push(None);
@@ -126,7 +155,75 @@ impl ReadyQueue {
             membership: membership.clone(),
         });
         self.slots.push_back(slot);
-        slot
+        Some(ReadyTicket { slot, generation })
+    }
+
+    pub(crate) fn remove_ticket(&mut self, ticket: ReadyTicket) -> bool {
+        let Ok(slot) = usize::try_from(ticket.slot) else {
+            return false;
+        };
+        let Some(token) = self.tokens.get(slot).and_then(Option::as_ref) else {
+            return false;
+        };
+        if token.generation != ticket.generation {
+            return false;
+        }
+        let Some(position) = self.slots.iter().position(|&s| s == ticket.slot) else {
+            return false;
+        };
+        self.slots.remove(position);
+        self.tokens[slot] = None;
+        self.free.push(ticket.slot);
+        true
+    }
+
+    pub(crate) fn pick(
+        &self,
+        lane: u32,
+        now: i64,
+        mut resolve: impl FnMut(ReadyTicket) -> Option<ReadySpec>,
+    ) -> Option<ReadyTicket> {
+        if lane >= 64 {
+            return None;
+        }
+        let bit = 1u64 << lane;
+        let mut best: Option<(Candidate, ReadyTicket)> = None;
+        for (sequence, &slot) in self.slots.iter().enumerate() {
+            let Some(token) = self.tokens.get(slot as usize).and_then(Option::as_ref) else {
+                continue;
+            };
+            let ticket = ReadyTicket {
+                slot,
+                generation: token.generation,
+            };
+            let Some(spec) = resolve(ticket) else {
+                continue;
+            };
+            if spec.allowed == 0 || spec.allowed & bit == 0 {
+                continue;
+            }
+            let candidate = Candidate {
+                generation: ticket.generation,
+                order: spec.order,
+                since: spec.since,
+                allowed: spec.allowed,
+                rank: effective_rank(spec.rank, spec.since, now),
+                slot,
+                cpu: -1,
+                sequence: sequence as i32,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(current, _)| order_key(&candidate) < order_key(current))
+            {
+                best = Some((candidate, ticket));
+            }
+        }
+        best.map(|(_, ticket)| ticket)
+    }
+
+    fn push(&mut self, membership: &Arc<AtomicI32>) -> i32 {
+        self.admit(membership).map_or(-1, |ticket| ticket.slot)
     }
 
     fn generation(&self, slot: i32) -> u64 {
@@ -401,6 +498,251 @@ mod tests {
         }
         slots.sort_unstable();
         assert_eq!(slots, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    fn new_membership() -> Arc<AtomicI32> {
+        Arc::new(AtomicI32::new(-1))
+    }
+
+    fn resolve_from(specs: &[ReadySpec]) -> impl FnMut(ReadyTicket) -> Option<ReadySpec> + '_ {
+        move |ticket| {
+            usize::try_from(ticket.slot)
+                .ok()
+                .and_then(|slot| specs.get(slot))
+                .copied()
+        }
+    }
+
+    #[test]
+    fn membership_releases_once_and_stale_tickets_do_not_touch_reused_slots() {
+        let membership = new_membership();
+        let mut queue = ReadyQueue::default();
+        let ticket = queue.admit(&membership).unwrap();
+        assert_eq!(ticket.slot, 0);
+        assert_eq!(ticket.generation, 1);
+        assert_eq!(membership.load(Ordering::Acquire), 0);
+        assert!(queue.admit(&membership).is_none());
+        assert_eq!(queue.slots.len(), 1);
+        assert_eq!(membership.load(Ordering::Acquire), 0);
+
+        assert!(queue.remove_ticket(ticket));
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+        assert!(!queue.remove_ticket(ticket));
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+        assert!(queue.slots.is_empty());
+
+        let reused = queue.admit(&membership).unwrap();
+        assert_eq!(reused.slot, ticket.slot);
+        assert_ne!(reused.generation, ticket.generation);
+        assert_eq!(membership.load(Ordering::Acquire), reused.slot);
+        assert!(!queue.remove_ticket(ticket));
+        assert_eq!(membership.load(Ordering::Acquire), reused.slot);
+        assert_eq!(queue.slots.len(), 1);
+        assert!(queue.remove_ticket(reused));
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+
+        assert!(!queue.remove_ticket(ReadyTicket {
+            slot: -1,
+            generation: 1,
+        }));
+        assert!(!queue.remove_ticket(ReadyTicket {
+            slot: 99,
+            generation: 1,
+        }));
+
+        let unqueued = queue.admit(&membership).unwrap();
+        assert!(!queue.remove_ticket(ReadyTicket {
+            slot: unqueued.slot,
+            generation: unqueued.generation.wrapping_add(1),
+        }));
+        assert_eq!(membership.load(Ordering::Acquire), unqueued.slot);
+        assert_eq!(queue.slots.len(), 1);
+
+        fk_ready_clear(&mut queue);
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+        assert!(!queue.remove_ticket(unqueued));
+        let requeued = queue.admit(&membership).unwrap();
+        assert_eq!(membership.load(Ordering::Acquire), requeued.slot);
+        assert!(!queue.remove_ticket(unqueued));
+        assert_eq!(membership.load(Ordering::Acquire), requeued.slot);
+        drop(queue);
+        assert_eq!(membership.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn generation_overflow_rejects_admission_without_mutating_ownership() {
+        let mut queue = ReadyQueue {
+            last_generation: u64::MAX - 1,
+            ..ReadyQueue::default()
+        };
+        let first = new_membership();
+        let ticket = queue.admit(&first).unwrap();
+        assert_eq!(ticket.generation, u64::MAX);
+        let second = new_membership();
+        assert!(queue.admit(&second).is_none());
+        assert_eq!(second.load(Ordering::Acquire), -1);
+        assert_eq!(queue.slots.len(), 1);
+        assert_eq!(queue.last_generation, u64::MAX);
+        assert!(queue.remove_ticket(ticket));
+        assert_eq!(first.load(Ordering::Acquire), -1);
+        assert!(queue.admit(&second).is_none());
+        assert_eq!(second.load(Ordering::Acquire), -1);
+        assert!(queue.slots.is_empty());
+    }
+
+    #[test]
+    fn pick_orders_by_rank_age_order_and_fifo_without_mutating() {
+        let mut queue = ReadyQueue::default();
+        let memberships: Vec<_> = (0..6).map(|_| new_membership()).collect();
+        let tickets: Vec<_> = memberships
+            .iter()
+            .map(|membership| queue.admit(membership).unwrap())
+            .collect();
+        let specs = [
+            ReadySpec {
+                allowed: 1,
+                rank: 10,
+                since: 100,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1,
+                rank: 10,
+                since: 100,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1,
+                rank: 60,
+                since: 100,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1,
+                rank: 50,
+                since: 0,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1,
+                rank: 150,
+                since: 100,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1,
+                rank: 10,
+                since: 100,
+                order: -1,
+            },
+        ];
+        let slots_before = queue.slots.clone();
+        assert_eq!(queue.pick(0, 0, resolve_from(&specs)), Some(tickets[4]));
+        assert_eq!(queue.pick(0, 0, resolve_from(&specs)), Some(tickets[4]));
+        assert_eq!(queue.slots, slots_before);
+        assert!(memberships
+            .iter()
+            .enumerate()
+            .all(|(i, membership)| membership.load(Ordering::Acquire) == i as i32));
+
+        assert!(queue.remove_ticket(tickets[4]));
+        assert_eq!(queue.pick(0, 0, resolve_from(&specs)), Some(tickets[2]));
+        assert_eq!(queue.pick(0, 100, resolve_from(&specs)), Some(tickets[3]));
+        assert!(queue.remove_ticket(tickets[3]));
+        for slot in [2, 5, 0, 1] {
+            assert_eq!(queue.pick(0, 0, resolve_from(&specs)), Some(tickets[slot]));
+            assert!(queue.remove_ticket(tickets[slot]));
+        }
+        assert!(queue.slots.is_empty());
+    }
+
+    #[test]
+    fn pick_honors_all_affinity_bits_and_rejects_zero_or_missing_specs() {
+        let mut queue = ReadyQueue::default();
+        let memberships: Vec<_> = (0..4).map(|_| new_membership()).collect();
+        let tickets: Vec<_> = memberships
+            .iter()
+            .map(|membership| queue.admit(membership).unwrap())
+            .collect();
+        let specs = [
+            ReadySpec {
+                allowed: 1u64 << 63,
+                rank: 200,
+                since: 0,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1u64 << 63,
+                rank: 100,
+                since: 0,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 1 | (1u64 << 63),
+                rank: 50,
+                since: 0,
+                order: 0,
+            },
+            ReadySpec {
+                allowed: 0,
+                rank: 300,
+                since: 0,
+                order: 0,
+            },
+        ];
+        assert_eq!(queue.pick(63, 0, resolve_from(&specs)), Some(tickets[0]));
+        assert_eq!(queue.pick(0, 0, resolve_from(&specs)), Some(tickets[2]));
+        assert_eq!(queue.pick(64, 0, resolve_from(&specs)), None);
+        assert_eq!(queue.pick(u32::MAX, 0, resolve_from(&specs)), None);
+        assert_eq!(
+            queue.pick(63, 0, |ticket| (ticket != tickets[0])
+                .then(|| specs[ticket.slot as usize])),
+            Some(tickets[1])
+        );
+        assert_eq!(queue.pick(63, 0, |_| None), None);
+        assert!(queue.remove_ticket(tickets[0]));
+        assert_eq!(queue.pick(63, 0, resolve_from(&specs)), Some(tickets[1]));
+        assert!(queue.remove_ticket(tickets[1]));
+        assert_eq!(queue.pick(63, 0, resolve_from(&specs)), Some(tickets[2]));
+        assert!(queue.remove_ticket(tickets[2]));
+        assert_eq!(queue.pick(63, 0, resolve_from(&specs)), None);
+    }
+
+    #[test]
+    fn requeue_appends_fifo_position_and_old_ticket_stays_stale() {
+        let mut queue = ReadyQueue::default();
+        let first = new_membership();
+        let second = new_membership();
+        let first_ticket = queue.admit(&first).unwrap();
+        let second_ticket = queue.admit(&second).unwrap();
+        fn resolve(_: ReadyTicket) -> Option<ReadySpec> {
+            Some(ReadySpec {
+                allowed: 1,
+                rank: 100,
+                since: 0,
+                order: 0,
+            })
+        }
+        assert_eq!(queue.pick(0, 0, resolve), Some(first_ticket));
+        assert!(queue.remove_ticket(first_ticket));
+        assert_eq!(first.load(Ordering::Acquire), -1);
+        assert_eq!(queue.pick(0, 0, resolve), Some(second_ticket));
+        let requeued = queue.admit(&first).unwrap();
+        assert_eq!(requeued.slot, first_ticket.slot);
+        assert_ne!(requeued.generation, first_ticket.generation);
+        assert_eq!(first.load(Ordering::Acquire), requeued.slot);
+        assert_eq!(
+            queue.slots,
+            VecDeque::from([second_ticket.slot, requeued.slot])
+        );
+        assert_eq!(queue.pick(0, 0, resolve), Some(second_ticket));
+        assert!(!queue.remove_ticket(first_ticket));
+        assert_eq!(first.load(Ordering::Acquire), requeued.slot);
+        assert!(queue.remove_ticket(second_ticket));
+        assert_eq!(second.load(Ordering::Acquire), -1);
+        assert_eq!(queue.pick(0, 0, resolve), Some(requeued));
+        assert!(queue.remove_ticket(requeued));
+        assert_eq!(first.load(Ordering::Acquire), -1);
     }
 
     #[test]

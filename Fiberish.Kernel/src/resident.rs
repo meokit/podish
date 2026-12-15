@@ -8,14 +8,20 @@ mod boundaries;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 pub(crate) mod cpu;
+pub(crate) mod execution;
 mod pool;
 pub mod stop_trace;
 #[cfg(not(target_arch = "wasm32"))]
 mod threads;
 mod worker;
 
+pub use crate::exit::controlled::{DispatchGroup, DispatchSession, DispatchTask};
+pub use crate::exit::dispatch::Disposition;
+pub use crate::scheduler::ReadySpec;
+pub use execution::RunTicket;
 pub use pool::{
-    Pool, PoolError, PoolFinish, PoolObservation, PoolState, PoolToken, ResumeRejection,
+    CompletionPhase, Pool, PoolError, PoolFinish, PoolObservation, PoolState, PoolToken,
+    ResumeRejection, TrackedCompletion, TrackedTicket,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use threads::{InlineOutcome, NativePool, ShutdownError, StartError, StepHandler};
