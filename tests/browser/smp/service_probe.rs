@@ -11,6 +11,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 
 const LANE_COUNTS: [usize; 2] = [2, 4];
+const FILLER_COUNT: usize = 15;
+const FILLER_RESULT: i64 = 0x6000;
 const NOW: i64 = 1000;
 const A_SUBMITTED: u32 = 1;
 const A_STARTED: u32 = 2;
@@ -47,9 +49,20 @@ fn secondary(lane: usize) -> TaskSpec {
     }
 }
 
+fn independent(lane: usize) -> TaskSpec {
+    TaskSpec {
+        lane,
+        tid: 0x6400 + lane as i32,
+        engine: 0x7400 + lane as u64,
+        payload: 0,
+        result: 0,
+    }
+}
+
 struct Shared {
     session: DispatchSession,
     lanes: usize,
+    saturated: bool,
     owner: ThreadId,
     abort: AtomicU32,
     stage: AtomicU32,
@@ -60,10 +73,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(lanes: usize) -> Self {
+    fn new(lanes: usize, saturated: bool) -> Self {
         Self {
             session: DispatchSession::default(),
             lanes,
+            saturated,
             owner: std::thread::current().id(),
             abort: AtomicU32::new(0),
             stage: AtomicU32::new(0),
@@ -128,6 +142,87 @@ fn run_one(
     Ok(count)
 }
 
+fn prefill(s: &Shared) -> Result<Vec<ServiceTicket>, String> {
+    let group = s
+        .session
+        .create_group(0x63F0 + s.lanes as i32)
+        .ok_or("create prefill group failed")?;
+    let mut tickets = Vec::with_capacity(FILLER_COUNT);
+    for i in 0..FILLER_COUNT {
+        let tid = 0x6300 + i as i32;
+        let engine = 0x7300 + i as u64;
+        let payload = 0xF000 + i as u64;
+        let Some(_task) = group.admit(
+            tid,
+            engine,
+            ReadySpec {
+                allowed: 1,
+                rank: 100,
+                since: NOW,
+                order: i as i64,
+            },
+        ) else {
+            let _ = group.close();
+            return Err(format!("admit filler {i} failed"));
+        };
+        let mut fresh = None;
+        let submitted = run_one(s, 0, |run| {
+            if (run.lane(), run.tid(), run.engine()) != (0, tid, engine) {
+                return Err(format!("filler {i}: wrong run"));
+            }
+            fresh = Some(
+                s.session
+                    .submit_service(run, payload)
+                    .map_err(|code| format!("filler {i}: submit {code}"))?,
+            );
+            Ok(Disposition::Park)
+        });
+        if let Err(error) = submitted {
+            let _ = group.close();
+            return Err(error);
+        }
+        let Some(ticket) = fresh else {
+            let _ = group.close();
+            return Err(format!("filler {i}: missing ticket"));
+        };
+        if s.session.start_service() != Some((ticket, payload))
+            || s.session.start_service().is_some()
+        {
+            let _ = group.close();
+            return Err(format!("filler {i}: start mismatch"));
+        }
+        tickets.push(ticket);
+    }
+    if !group.close() {
+        return Err("prefill group close failed".to_string());
+    }
+    Ok(tickets)
+}
+
+fn start_secondary(
+    s: &Shared,
+    started: &mut Vec<(ServiceTicket, usize)>,
+    what: &str,
+) -> Result<(), String> {
+    let Some((ticket, payload)) = s.session.start_service() else {
+        return Err(format!("missing {what}"));
+    };
+    let lane = payload
+        .checked_sub(0x1000)
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|&lane| lane < s.lanes)
+        .ok_or_else(|| format!("bad secondary payload {payload:#x}"))?;
+    let expected = s.sec_tickets[lane]
+        .get()
+        .copied()
+        .ok_or_else(|| format!("lane {lane}: missing ticket"))?;
+    if ticket != expected || started.iter().any(|&(seen, _)| seen == ticket) {
+        return Err(format!("lane {lane}: ticket mismatch"));
+    }
+    started.push((ticket, lane));
+    Ok(())
+}
+
 fn submit(
     s: &Shared,
     run: RunTicket,
@@ -173,9 +268,36 @@ fn worker_body(s: &Shared, thread: ThreadId, lane: usize) -> Result<u32, String>
     }
     await_stage(s, A_STARTED, "A started")?;
     let spec = secondary(lane);
-    runs += run_one(s, lane as u32, |run| {
-        submit(s, run, spec, thread, &s.sec_tickets[lane])
-    })?;
+    if s.saturated {
+        runs += run_one(s, lane as u32, |run| {
+            verify(s, run, spec, thread)?;
+            if s.session.submit_service(run, spec.payload) != Err(-11) {
+                return Err(format!("lane {lane}: saturation not rejected"));
+            }
+            let ticket = s
+                .session
+                .submit_service_or_wait(run, spec.payload)
+                .map_err(|code| format!("lane {lane}: wait {code}"))?;
+            s.sec_tickets[lane]
+                .set(ticket)
+                .map_err(|_| format!("lane {lane}: duplicate ticket"))?;
+            if s.session.submit_service(run, spec.payload) != Err(-16)
+                || s.session.submit_service_or_wait(run, spec.payload) != Err(-16)
+            {
+                return Err(format!("lane {lane}: duplicate accepted"));
+            }
+            Ok(Disposition::Requeue)
+        })?;
+        let independent_spec = independent(lane);
+        runs += run_one(s, lane as u32, |run| {
+            verify(s, run, independent_spec, thread)?;
+            Ok(Disposition::Exit)
+        })?;
+    } else {
+        runs += run_one(s, lane as u32, |run| {
+            submit(s, run, spec, thread, &s.sec_tickets[lane])
+        })?;
+    }
     s.sec_submitted.fetch_add(1, Release);
     await_stage(s, SEC_RELEASED, "secondary release")?;
     let ticket = s.sec_tickets[lane]
@@ -235,7 +357,7 @@ fn complete_once(
     Ok(())
 }
 
-fn owner_flow(s: &Shared) -> Result<(), String> {
+fn owner_flow(s: &Shared, fillers: &[ServiceTicket]) -> Result<(), String> {
     let session = &s.session;
     wait_for(s, || s.stage.load(Acquire) >= A_SUBMITTED, "A submit")?;
     let a_ticket = s.a_ticket.get().copied().ok_or("missing A ticket")?;
@@ -256,26 +378,39 @@ fn owner_flow(s: &Shared) -> Result<(), String> {
         "secondary submit",
     )?;
     let mut started_sec = Vec::with_capacity(s.lanes);
-    for _ in 0..s.lanes {
-        let Some((ticket, payload)) = session.start_service() else {
-            return Err("missing secondary request".to_string());
-        };
-        let lane = payload
-            .checked_sub(0x1000)
-            .and_then(|value| usize::try_from(value).ok())
-            .filter(|&lane| lane < s.lanes)
-            .ok_or_else(|| format!("bad secondary payload {payload:#x}"))?;
-        let expected = s.sec_tickets[lane]
-            .get()
-            .copied()
-            .ok_or_else(|| format!("lane {lane}: missing ticket"))?;
-        if ticket != expected || started_sec.iter().any(|&(seen, _)| seen == ticket) {
-            return Err(format!("lane {lane}: ticket mismatch"));
+    if s.saturated {
+        for lane in 0..s.lanes {
+            expect_no_ready(session, lane as u32, "saturated ready")?;
         }
-        started_sec.push((ticket, lane));
-    }
-    if session.start_service().is_some() {
-        return Err("extra secondary request".to_string());
+        if session.start_service().is_some() {
+            return Err("startable waiting secondary".to_string());
+        }
+        for lane in 0..s.lanes {
+            let ticket = s.sec_tickets[lane]
+                .get()
+                .copied()
+                .ok_or_else(|| format!("lane {lane}: missing ticket"))?;
+            if session.complete_service(ticket, secondary(lane).result, NOW) {
+                return Err(format!("lane {lane}: waiting secondary completed"));
+            }
+        }
+        if fillers.len() != FILLER_COUNT {
+            return Err(format!("fillers: {}", fillers.len()));
+        }
+        for filler in &fillers[..s.lanes] {
+            complete_once(session, *filler, FILLER_RESULT, "detached filler")?;
+            start_secondary(s, &mut started_sec, "promoted secondary request")?;
+            if session.start_service().is_some() {
+                return Err("extra promoted secondary request".to_string());
+            }
+        }
+    } else {
+        for _ in 0..s.lanes {
+            start_secondary(s, &mut started_sec, "secondary request")?;
+        }
+        if session.start_service().is_some() {
+            return Err("extra secondary request".to_string());
+        }
     }
     for (ticket, lane) in started_sec.into_iter().rev() {
         complete_once(
@@ -292,12 +427,21 @@ fn owner_flow(s: &Shared) -> Result<(), String> {
         "secondary exit",
     )?;
     expect_no_ready(session, 0, "A while withheld")?;
+    if s.saturated {
+        for filler in &fillers[s.lanes..] {
+            complete_once(session, *filler, FILLER_RESULT, "detached filler")?;
+        }
+        if session.start_service().is_some() {
+            return Err("drained filler request queued".to_string());
+        }
+        expect_no_ready(session, 0, "A while withheld after drain")?;
+    }
     complete_once(session, a_ticket, TASK_A.result, "A")?;
     s.stage.store(A_RELEASED, Release);
     Ok(())
 }
 
-fn join_validate(handles: Vec<Join>, lanes: usize) -> Result<(), String> {
+fn join_validate(handles: Vec<Join>, lanes: usize, saturated: bool) -> Result<(), String> {
     let owner = std::thread::current().id();
     let mut threads = Vec::with_capacity(lanes);
     let mut failure = None;
@@ -311,7 +455,12 @@ fn join_validate(handles: Vec<Join>, lanes: usize) -> Result<(), String> {
         };
         match result {
             Ok((thread, runs)) => {
-                let expected = if lane == 0 { 4 } else { 2 };
+                let expected = match (lane == 0, saturated) {
+                    (true, true) => 5,
+                    (false, true) => 3,
+                    (true, false) => 4,
+                    (false, false) => 2,
+                };
                 if thread == owner || threads.contains(&thread) || runs != expected {
                     failure.get_or_insert_with(|| format!("lane {lane}: bad worker runs={runs}"));
                 } else {
@@ -329,11 +478,16 @@ fn join_validate(handles: Vec<Join>, lanes: usize) -> Result<(), String> {
     }
 }
 
-fn test_lanes(lanes: usize) -> Result<(), String> {
+fn test_lanes(lanes: usize, saturated: bool) -> Result<(), String> {
     if !(2..=super::POOL_WORKERS).contains(&lanes) {
         return Err(format!("invalid lane count {lanes}"));
     }
-    let shared = Arc::new(Shared::new(lanes));
+    let shared = Arc::new(Shared::new(lanes, saturated));
+    let fillers = if saturated {
+        prefill(shared.as_ref())?
+    } else {
+        Vec::new()
+    };
     let Some(group) = shared.session.create_group(0x6100 + lanes as i32) else {
         return Err("create_group failed".to_string());
     };
@@ -362,6 +516,14 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
             return Err(format!("admit secondary lane={lane} failed"));
         };
         tasks.push(task);
+        if saturated {
+            let spec = independent(lane);
+            let Some(task) = admit(spec.tid, spec.engine, lane, 100, 2) else {
+                let _ = group.close();
+                return Err(format!("admit independent lane={lane} failed"));
+            };
+            tasks.push(task);
+        }
     }
     let mut handles = Vec::with_capacity(lanes);
     let mut spawn_error = None;
@@ -380,12 +542,12 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
     }
     let owner_result = match spawn_error {
         Some(error) => Err(error),
-        None => owner_flow(shared.as_ref()),
+        None => owner_flow(shared.as_ref(), &fillers),
     };
     if owner_result.is_err() {
         shared.abort.store(1, Release);
     }
-    let join_result = join_validate(handles, lanes);
+    let join_result = join_validate(handles, lanes, saturated);
     let mut outcome = match (owner_result, join_result) {
         (Ok(()), other) => other,
         (Err(owner), Ok(())) => Err(owner),
@@ -424,8 +586,10 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
 
 pub(super) fn run() -> Result<(), String> {
     for lanes in LANE_COUNTS {
-        test_lanes(lanes)?;
+        test_lanes(lanes, false)?;
+        test_lanes(lanes, true)?;
     }
     println!("[b33] browser rust service ok lanes=2,4 workers=distinct pinned=all a=withheld secondary=reverse duplicates=rejected results=unique_once a=blocked_until_reply lane0=stable");
+    println!("[b33] browser rust service credit ok lanes=2,4 prefill=15 detached=15 waiting=blocked independent=exit promoted=matched replies=reverse results=unique_once a=withheld_last drained=exact duplicates=rejected");
     Ok(())
 }

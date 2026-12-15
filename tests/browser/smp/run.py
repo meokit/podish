@@ -146,6 +146,9 @@ try {
     b33_marker = "[b33] browser rust service ok lanes=2,4 workers=distinct pinned=all a=withheld secondary=reverse duplicates=rejected results=unique_once a=blocked_until_reply lane0=stable"
     require(sum(mark == b33_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust service probe evidence: {b33_marker}; log={rust_thread_marks}")
+    b33_credit_marker = "[b33] browser rust service credit ok lanes=2,4 prefill=15 detached=15 waiting=blocked independent=exit promoted=matched replies=reverse results=unique_once a=withheld_last drained=exact duplicates=rejected"
+    require(sum(mark == b33_credit_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust service credit evidence: {b33_credit_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

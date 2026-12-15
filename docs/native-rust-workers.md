@@ -331,6 +331,14 @@ Fiberish.Netstack/target/release/tlb_api_test
 
 可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib credit` 复现。本阶段只覆盖 Rust 标量请求的名额，生产 C# 服务泵和文件 I/O 队列尚未接入。
 
+### B33g 在 Browser pthread 上耗尽服务名额
+
+[Chrome 服务探针](../tests/browser/smp/service_probe.rs)保留 B33d 的场景，并在 2 条和 4 条 pthread 上分别增加一次满队列测试。先启动 15 份请求，再关闭它们的任务组。任务 A 在 lane 0 占用最后一个名额，测试驱动将 A 的回复留到最后。
+
+每条线程在同一次执行中先确认非阻塞提交返回 `-EAGAIN`，再登记等待并取得票据。重复提交返回 `-EBUSY`。即使回调请求 `Requeue`，等待名额的任务仍应挂起。每条线程都要先执行完一个固定在本 lane 的独立任务，驱动才开始释放名额。
+
+驱动核对等待中的请求无法启动或提前完成。每结算一份已退出任务组的请求，只能启动一份递补请求，票据和参数必须匹配。驱动按启动的逆序回复，逐条线程核对结果只能领取一次，最后结算剩余请求和 A。[运行脚本](../tests/browser/smp/run.py)要求每次 Chrome 启动各收到一条完整的 `[b33] browser rust service ok` 和 `[b33] browser rust service credit ok` 记录。
+
 ### B33h 文件读取的队列与交付边界
 
 [Native 读取入口](../Fiberish.Core/VFS/NativeSilkPayloadReader.cs)直接向 [HostIoQueue](../Fiberish.Core/Core/HostIoQueue.cs) 提交。[Browser 的整页 pread](../Fiberish.Kernel/src/browser/pread.rs) 可经[文件表](../Fiberish.Kernel/src/fd/browser.rs)预留一个 ID 和 4096 字节。预留时没有可派发的请求。工作线程返回后，[卷的所有者](../Fiberish.Core/Core/HostIoQueue.Browser.cs)核对队列、打开的文件、inode 和映射版本，Rust 再核对 inode、偏移和长度。采用成功的请求沿用原有额度。两端目前都通过[托管等待登记](../Fiberish.Core/Core/BrowserSchedulerHostBridge.cs)恢复任务。
