@@ -404,6 +404,12 @@ ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
 
 可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib exit::dispatch::service::page` 复测。生产文件系统仍使用 B33h 所述的托管入口。
 
+### B33l 在 Browser pthread 上验证页读交付
+
+[Browser 页读探针](../tests/browser/smp/page_probe.rs)用两个真实 pthread 运行受控会话。宿主启动 A 的请求并暂缓回复。原线程接着运行 B，宿主在 B 返回前交付 4 字节并覆盖源缓冲区，确认另一条线程此时还不能运行 B。原回调结束后，B 迁移到另一条线程，先用过小的缓冲区尝试领取，再重试并核对内容、未写入的尾部和重复领取行为。B 退出后，A 才收到完整的 4096 字节。
+
+[Chrome 验收](../tests/browser/smp/run.py)要求每轮恰好出现一次完整的 `[b33] browser rust page ok` 记录。探针用内存数据模拟宿主回复，覆盖 Rust 卷队列与任务交接，未经过 OPFS 或 guest 系统调用。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

@@ -13,6 +13,8 @@ mod dispatch_probe;
 #[cfg(target_arch = "wasm32")]
 #[path = "idle_probe.rs"]
 mod idle_probe;
+#[path = "page_probe.rs"]
+mod page_probe;
 #[path = "service_probe.rs"]
 mod service_probe;
 
@@ -1209,6 +1211,7 @@ fn run_all() -> Result<(), String> {
     }
     dispatch_probe::run()?;
     service_probe::run()?;
+    page_probe::run()?;
     Ok(())
 }
 
