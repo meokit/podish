@@ -91,11 +91,32 @@ impl DispatchSession {
         self.coordinator.request_interrupt(ticket, reason)
     }
 
-    /// Read the accumulated reasons for one exact current run. Stale, foreign
-    /// and retired tickets return `None`; a current run with no request
-    /// returns an empty set.
+    /// Read the accumulated reasons for one exact current run. Returns the
+    /// union of exact sticky run interrupts and the pending task-scoped hints
+    /// on the ticket's task entry, including while the task is running.
+    /// Stale, foreign, retired and wrong-session tickets return `None`; a
+    /// current run with no requests returns an empty set.
     pub fn interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
         self.coordinator.interrupts(ticket)
+    }
+
+    /// Atomically consume the task-scoped hints for this exact task while
+    /// `ticket` is still its exact current run. Stale, foreign, retired and
+    /// wrong-session tickets return `None`. A current run consumes and returns
+    /// only the coalesced task hints (`Some(empty)` if none); exact sticky
+    /// run interrupts on the ticket are never erased, even for the same
+    /// reason, and remain visible through `interrupts`.
+    ///
+    /// Linearization is the single session mutex shared with
+    /// `DispatchTask::request_interrupt`, claim, close and retirement. A hint
+    /// posted after this take either waits for a later take across
+    /// `Requeue`/`Park` and lane migration, or is dropped if the task closes
+    /// before it is consumed. Hints never wake a lane, unpark a task, complete
+    /// a parked operation or authorize signal payload delivery; callers that
+    /// need execution must perform an explicit `wake` and must re-check exact
+    /// sticky interrupts separately.
+    pub fn take_task_interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
+        self.coordinator.take_task_interrupts(ticket)
     }
 
     /// Report whether the run named by a receipt has retired. Receipts are
@@ -164,6 +185,27 @@ pub struct DispatchTask {
 }
 
 impl DispatchTask {
+    /// Record one coalesced task-scoped cooperative hint for this exact task
+    /// epoch. Accepts only `Preempt`, `Debug` and `Signal`; `Exit` and
+    /// `Invalidate` require the close and scope protocols. Returns false for
+    /// stale, dead, group-closed, closing, unbound and session-gone tasks.
+    ///
+    /// Linearizes under the session mutex on the task's live entry, so the
+    /// hint follows the task across Ready, Running and Parked and across lane
+    /// migration until `take_task_interrupts` consumes it or close/terminal
+    /// cancellation drops it. Repeated equal requests coalesce. Posting never
+    /// allocates, runs callbacks under the lock, mutates the ready queue or
+    /// wait state, or wakes any lane (including unrelated lanes); a parked
+    /// task retains the hint until an explicit `wake`. A hint is a safe-point
+    /// request only: it is not a signal payload and does not authorize
+    /// completing a parked operation.
+    pub fn request_interrupt(&self, reason: InterruptReason) -> bool {
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return false;
+        };
+        coordinator.request_task_interrupt(self.key, reason)
+    }
+
     /// Wake this exact parked task once and append it to the ready queue.
     pub fn wake(&self, now: i64) -> bool {
         let Some(coordinator) = self.coordinator.upgrade() else {

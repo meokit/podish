@@ -21,6 +21,12 @@ pub enum InterruptReason {
 }
 
 impl InterruptReason {
+    /// Task-scoped hints are safe-point requests for a live dispatch task.
+    /// `Exit` and `Invalidate` require the close and scope protocols instead.
+    pub(crate) fn is_task_hint(self) -> bool {
+        matches!(self, Self::Preempt | Self::Debug | Self::Signal)
+    }
+
     fn bit(self) -> u8 {
         match self {
             Self::Preempt => 1 << 0,
@@ -45,8 +51,12 @@ impl InterruptSet {
         self.0 == 0
     }
 
-    fn insert(&mut self, reason: InterruptReason) {
+    pub(crate) fn insert(&mut self, reason: InterruptReason) {
         self.0 |= reason.bit();
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 

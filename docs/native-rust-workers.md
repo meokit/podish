@@ -191,6 +191,10 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 `interrupt_retired(receipt)` 对外部会话返回 `None`。在原会话中，执行权仍有效时返回 `Some(false)`，回调结束、释放 MM 读取保护并归还执行权后才返回 `Some(true)`。请求可能在最后一次安全点检查后才到达，因此确认只证明该次执行结束。发送方若需要确认信号已处理、TLB 已同步或任务无法重新进入，仍需相应子系统的协议。
 
+需要跟随任务迁移的抢占、调试和信号提示通过 `DispatchTask::request_interrupt(reason)` 登记。提示按任务代次合并。若在上一次安全点检查后到达，任务重新排队或挂起时仍保留提示，直到当前执行者领取或任务关闭。提示不会唤醒挂起的任务，等待条件满足后仍须显式调用 `wake`。
+
+`interrupts(ticket)` 同时显示本次执行的中断和任务提示。`take_task_interrupts(ticket)` 只取走任务提示，同名的执行中断保留到执行权归还。[迁移回归](../Fiberish.Kernel/src/exit/dispatch/routing_tests.rs)覆盖任务从 lane 0 转到 lane 1 再回到 lane 0 的过程。即使任务、引擎和 lane 全部相同，旧票据也无法查看、取走或追加当前执行的中断。
+
 [空闲通知](../Fiberish.Kernel/src/resident/doorbell.rs)按 lane 区分实例、上线代次和通知序号。等待方先取令牌，再检查是否有工作。发布方先发布工作，再递增通知序号。即使通知先于休眠到达，等待方也能发现序号已改变。Native worker 可限时等待，Browser 事件循环可用 `recheck` 检查。遇到 `RecheckBusy` 时应在后续事件循环重试。过期的上线代次不能唤醒或关闭重新上线的 lane。
 
 在受控 Rust 会话中，[`arm_idle`](../Fiberish.Kernel/src/exit/dispatch/idle.rs) 持同一把会话锁检查执行权、就绪队列和空闲登记。已有可运行任务时，登记失败，worker 应重试选取任务。登记成功后，首次入队、唤醒已挂起任务和重新排队只通知亲和性允许且已登记的 lane。通知提示 worker 重新检查队列，不预留任务。worker 等待时不持会话锁，重试派发前须释放 `IdleWait`。最后一个持有会话的强引用释放时，仍在等待的 lane 收到离线通知。

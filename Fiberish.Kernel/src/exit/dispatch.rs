@@ -58,6 +58,10 @@ struct Entry {
     mm: Arc<MemoryLifetime>,
     spec: ReadySpec,
     phase: Phase,
+    // Task-scoped cooperative hint bits. They follow the entry across Ready,
+    // Running and Parked and across lane migration until taken or dropped with
+    // the entry on close/terminal retirement.
+    pending: InterruptSet,
 }
 
 #[derive(Default)]
@@ -122,9 +126,11 @@ impl DispatchState {
                         terminate(&entry.task);
                     }
                     Phase::Running | Phase::Closing => {
+                        let entry = occupied.get_mut();
+                        entry.pending = InterruptSet::default();
                         self.runbook.signal_exit(key.tid, key.epoch);
                         if matches!(phase, Phase::Running) {
-                            occupied.get_mut().phase = Phase::Closing;
+                            entry.phase = Phase::Closing;
                         }
                     }
                 }
@@ -307,6 +313,7 @@ impl ExitCoordinator {
                             mm,
                             spec,
                             phase: Phase::Ready(ticket),
+                            pending: InterruptSet::default(),
                         },
                     );
                     true
@@ -421,10 +428,63 @@ impl ExitCoordinator {
         dispatch.runbook.request_interrupt(ticket, reason)
     }
 
+    /// Coalesce a task-scoped cooperative hint on a live, non-closing entry.
+    /// Linearizes under the session mutex with close, wake and claim; never
+    /// touches the ready queue, parked wait state or idle doorbells.
+    pub(crate) fn request_task_interrupt(&self, key: TaskKey, reason: InterruptReason) -> bool {
+        if !reason.is_task_hint() {
+            return false;
+        }
+        let mut state = self.lock();
+        if !state.is_live(key) {
+            return false;
+        }
+        let Some(dispatch) = state.dispatch.as_deref_mut() else {
+            return false;
+        };
+        let Some(entry) = dispatch.entries.get_mut(&key) else {
+            return false;
+        };
+        if matches!(entry.phase, Phase::Closing) {
+            return false;
+        }
+        entry.pending.insert(reason);
+        true
+    }
+
+    /// Union of exact sticky run reasons for a current ticket and the pending
+    /// task hints stored on its entry. Stale, foreign and retired tickets
+    /// return `None`.
     pub(crate) fn interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
         let state = self.lock();
         let dispatch = state.dispatch.as_deref()?;
-        dispatch.runbook.interrupts(ticket)
+        let sticky = dispatch.runbook.interrupts(ticket)?;
+        let key = TaskKey {
+            tid: ticket.tid(),
+            epoch: ticket.epoch(),
+        };
+        let pending = dispatch
+            .entries
+            .get(&key)
+            .map_or(InterruptSet::default(), |entry| entry.pending);
+        Some(sticky.union(pending))
+    }
+
+    /// Consume only the task-scoped hints when `ticket` is still the exact
+    /// current run for its exact task. Exact sticky ticket interrupts are
+    /// never cleared, even for the same reason.
+    pub(crate) fn take_task_interrupts(&self, ticket: RunTicket) -> Option<InterruptSet> {
+        let mut state = self.lock();
+        let dispatch = state.dispatch.as_deref_mut()?;
+        if !dispatch.runbook.is_current(ticket) {
+            return None;
+        }
+        let key = TaskKey {
+            tid: ticket.tid(),
+            epoch: ticket.epoch(),
+        };
+        let entry = dispatch.entries.get_mut(&key)?;
+        Some(std::mem::take(&mut entry.pending))
     }
 
     /// A same-session receipt is unforgeable and was issued only for a current
@@ -473,6 +533,9 @@ impl ExitCoordinator {
         true
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod routing_tests;
 
 #[cfg(test)]
 mod tests {
