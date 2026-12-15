@@ -23,6 +23,11 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
     private readonly NativeIoQueue _queue = new();
     private readonly Lock _gate = new();
     private KernelScheduler? _owner;
+#if FIBER_NATIVE_KERNEL
+    // Hostfs attaches the original open handle to a ticket, independently of
+    // which waiter dispatches it. Only an accepted Begin transfers ownership.
+    private readonly Dictionary<int, Lease> _bindings = [];
+#endif
 
     // Stopwatch ticks per volume. For transports without worker timestamps,
     // service time includes notification latency.
@@ -31,23 +36,38 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
     internal long ServiceTicks { get; private set; }
     internal long WakeTicks { get; private set; }
 
-    private sealed class Lease(HostIoQueue owner, int id) : IDisposable
+    private sealed class Lease(HostIoQueue owner) : IDisposable
     {
-        public void Dispose() => owner.Retire(id);
+        internal int Id;
+#if FIBER_NATIVE_KERNEL
+        internal Func<NativeIoQueue.Submission, byte[], int>? Operation;
+        internal IDisposable? Handle;
+#endif
+        public void Dispose()
+        {
+            lock (owner._gate)
+            {
+                if (Id > 0) owner.Retire(Id);
+#if FIBER_NATIVE_KERNEL
+                Handle?.Dispose();
+                Handle = null;
+#endif
+            }
+        }
     }
 
     private void Wake() => BrowserSchedulerHostBridge.WakeHostIoWaiters(_owner);
 
     private void Retire(int id)
     {
-        lock (_gate)
-        {
-            if (_queue.IsClosed) return;
-            var actions = NativeIoQueue.Retire(_queue, id);
-            _timestamps.Remove(id);
-            if ((actions & 1) != 0) transport.Cancel(id);
-            if ((actions & 2) != 0) Wake();
-        }
+        if (_queue.IsClosed) return;
+#if FIBER_NATIVE_KERNEL
+        _bindings.Remove(id);
+#endif
+        var actions = NativeIoQueue.Retire(_queue, id);
+        _timestamps.Remove(id);
+        if ((actions & 1) != 0) transport.Cancel(id);
+        if ((actions & 2) != 0) Wake();
     }
 
     private unsafe int Submit(HostIoOperation op, long ino, long offset, ReadOnlySpan<byte> source, int length)
@@ -63,7 +83,21 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
             var start = Stopwatch.GetTimestamp();
             var source = request.Op == (int)HostIoOperation.Write
                 ? new ReadOnlySpan<byte>(NativeIoQueue.Buffer(_queue, request.Id), request.Length) : default;
-            var rc = transport.Begin(_owner!, request, source);
+            int rc;
+#if FIBER_NATIVE_KERNEL
+            if (_bindings.TryGetValue(request.Id, out var binding))
+            {
+                rc = ((NativeHostIoTransport)transport).Begin(_owner!, request, source, binding.Operation, binding.Handle);
+                if (rc == 0)
+                {
+                    binding.Handle = null;
+                    binding.Operation = null;
+                    _bindings.Remove(request.Id);
+                }
+            }
+            else
+#endif
+                rc = transport.Begin(_owner!, request, source);
             if (rc == Pending)
             {
                 NativeIoQueue.Defer(_queue, request.Id);
@@ -119,70 +153,92 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
             ExecuteAsync(task, HostIoOperation.Read, ino, offset, default, destination, timeoutMs);
 
     internal async ValueTask<int> ExecuteAsync(FiberTask task, HostIoOperation op, long ino, long offset,
-        ReadOnlyMemory<byte> source, Memory<byte> destination, int timeoutMs = 30_000)
+        ReadOnlyMemory<byte> source, Memory<byte> destination,
+#if FIBER_NATIVE_KERNEL
+        int timeoutMs = 30_000, Func<NativeIoQueue.Submission, byte[], int>? nativeOperation = null,
+        IDisposable? nativeLease = null)
+#else
+        int timeoutMs = 30_000)
+#endif
     {
+        var lease = new Lease(this);
+#if FIBER_NATIVE_KERNEL
+        if (nativeOperation != null || nativeLease != null)
+        {
+            if (transport is not NativeHostIoTransport)
+            {
+                nativeLease?.Dispose();
+                return -(int)Errno.EINVAL;
+            }
+            lease.Operation = nativeOperation;
+            lease.Handle = nativeLease;
+        }
+#endif
+        if (task.IsRetiring || task.Exited)
+        {
+            lease.Dispose();
+            return IoError;
+        }
+        // Register before capacity waits as well. A retiring task need not
+        // resume the async state machine to release its original handle.
+        using var registration = BrowserSchedulerHostBridge.TrackHostIoRequest(task, lease);
         if ((op != HostIoOperation.Read && !destination.IsEmpty) ||
             (op != HostIoOperation.Write && !source.IsEmpty)) return -(int)Errno.EINVAL;
         var deadline = Environment.TickCount64 + timeoutMs;
         var submitted = Stopwatch.GetTimestamp();
         var id = 0;
-        IDisposable? registration = null;
         var reason = WakeReason.None;
-        try
+        while (true)
         {
-            while (true)
+            bool interruptible;
+            lock (_gate)
             {
-                bool interruptible;
-                lock (_gate)
+                if (_queue.IsClosed) return IoError;
+                if (task.IsRetiring || task.Exited) return IoError;
+                _owner ??= task.CommonKernel;
+                if (_owner != task.CommonKernel) return IoError;
+                DrainDetached();
+                // Another waiter may have dispatched this ticket since
+                // the signal arrived. Only unissued mutations may restart.
+                var state = id > 0 && reason != WakeReason.None ? NativeIoQueue.Status(_queue, id, out _) : 0;
+                if (state == 0 && (reason == WakeReason.Timer || Environment.TickCount64 >= deadline))
+                    return IoError;
+                if (reason == WakeReason.Signal && (op == HostIoOperation.Read || state == 0))
+                    return -(int)Errno.ERESTARTSYS;
+                if (id <= 0)
                 {
-                    if (_queue.IsClosed) return IoError;
-                    if (task.IsRetiring || task.Exited) return IoError;
-                    _owner ??= task.CommonKernel;
-                    if (_owner != task.CommonKernel) return IoError;
-                    DrainDetached();
-                    // Another waiter may have dispatched this ticket since
-                    // the signal arrived. Only unissued mutations may restart.
-                    var state = id > 0 && reason != WakeReason.None ? NativeIoQueue.Status(_queue, id, out _) : 0;
-                    if (state == 0 && (reason == WakeReason.Timer || Environment.TickCount64 >= deadline))
-                        return IoError;
-                    if (reason == WakeReason.Signal && (op == HostIoOperation.Read || state == 0))
-                        return -(int)Errno.ERESTARTSYS;
-                    if (id <= 0)
-                    {
-                        id = Submit(op, ino, offset, source.Span, source.Length + destination.Length);
-                        if (id > 0)
-                        {
-                            _timestamps.Add(id, submitted);
-                            registration = BrowserSchedulerHostBridge.TrackHostIoRequest(task, new Lease(this, id));
-                            source = default;
-                        }
-                        else if (id != Pending) return id;
-                    }
-                    Dispatch();
-                    interruptible = true;
+                    id = Submit(op, ino, offset, source.Span, source.Length + destination.Length);
                     if (id > 0)
                     {
-                        switch (NativeIoQueue.Status(_queue, id, out var result))
-                        {
-                            case 0: break;
-                            case 1:
-                                result = Poll(id, destination.Span);
-                                if (result != Pending) return result;
-                                interruptible = op == HostIoOperation.Read;
-                                break;
-                            case 2: return result;
-                            default: return IoError;
-                        }
+                        _timestamps.Add(id, submitted);
+                        lease.Id = id;
+#if FIBER_NATIVE_KERNEL
+                        if (lease.Operation != null || lease.Handle != null) _bindings.Add(id, lease);
+#endif
+                        source = default;
+                    }
+                    else if (id != Pending) return id;
+                }
+                Dispatch();
+                interruptible = true;
+                if (id > 0)
+                {
+                    switch (NativeIoQueue.Status(_queue, id, out var result))
+                    {
+                        case 0: break;
+                        case 1:
+                            result = Poll(id, destination.Span);
+                            if (result != Pending) return result;
+                            interruptible = op == HostIoOperation.Read;
+                            break;
+                        case 2: return result;
+                        default: return IoError;
                     }
                 }
-                var remaining = deadline - Environment.TickCount64;
-                if (remaining <= 0 || reason == WakeReason.Timer) return IoError;
-                reason = await new BrowserSchedulerHostBridge.HostIoWait(task, (int)remaining, interruptible);
             }
-        }
-        finally
-        {
-            registration?.Dispose();
+            var remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0 || reason == WakeReason.Timer) return IoError;
+            reason = await new BrowserSchedulerHostBridge.HostIoWait(task, (int)remaining, interruptible);
         }
     }
 
@@ -193,6 +249,14 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
             if (_queue.IsClosed) return;
             int id;
             while ((id = NativeIoQueue.Shutdown(_queue)) > 0) transport.Cancel(id);
+#if FIBER_NATIVE_KERNEL
+            foreach (var lease in _bindings.Values)
+            {
+                lease.Handle?.Dispose();
+                lease.Handle = null;
+            }
+            _bindings.Clear();
+#endif
             _timestamps.Clear();
             _queue.Dispose();
             if (_owner != null) Wake();
