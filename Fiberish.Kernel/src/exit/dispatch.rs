@@ -7,6 +7,8 @@
 use super::{ExitCoordinator, TaskKey};
 pub(crate) mod idle;
 pub(crate) mod mm_pause;
+pub(crate) mod service;
+use crate::host_service::ServiceQueue;
 use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{
     InterruptReason, InterruptReceipt, InterruptSet, RunBook, RunTicket,
@@ -63,6 +65,10 @@ struct Entry {
     // Running and Parked and across lane migration until taken or dropped with
     // the entry on close/terminal retirement.
     pending: InterruptSet,
+    // One outstanding host service link: queue ticket and the exact task async
+    // operation id that owns the result slot. Cleared once consumed or when
+    // terminal cleanup detaches the queue entry.
+    service: Option<service::ServiceLink>,
 }
 
 #[derive(Default)]
@@ -75,14 +81,22 @@ pub(super) struct DispatchState {
     runbook: RunBook,
     pauses: mm_pause::MemoryPauses,
     idle: idle::IdleRegistry,
+    service: ServiceQueue<service::ServiceRequest>,
 }
 
 impl Drop for DispatchState {
     fn drop(&mut self) {
-        for (_, entry) in self.entries.drain() {
+        let Self {
+            entries,
+            idle,
+            service,
+            ..
+        } = self;
+        for (_, mut entry) in entries.drain() {
+            service::cleanup_service(service, &mut entry);
             terminate(&entry.task);
         }
-        self.idle.offline_all();
+        idle.offline_all();
     }
 }
 
@@ -102,35 +116,85 @@ impl DispatchState {
     }
 
     fn clear_slot(&mut self, ticket: ReadyTicket, key: TaskKey) {
+        Self::clear_slot_in(&mut self.slots, ticket, key);
+    }
+
+    fn clear_slot_in(slots: &mut [Option<(TaskKey, u64)>], ticket: ReadyTicket, key: TaskKey) {
         let Ok(index) = usize::try_from(ticket.slot) else {
             return;
         };
-        if let Some(slot) = self.slots.get_mut(index) {
+        if let Some(slot) = slots.get_mut(index) {
             if *slot == Some((key, ticket.generation)) {
                 *slot = None;
             }
         }
     }
 
+    /// Shared parked admission for external wakes and host completions. On
+    /// failure the entry remains parked and no ready token or idle notification
+    /// is left behind, including on ready queue generation exhaustion.
+    fn wake_parked_entry(&mut self, key: TaskKey, now: i64) -> bool {
+        let ticket = {
+            let Self {
+                queue,
+                slots,
+                entries,
+                ..
+            } = self;
+            let Some(entry) = entries.get_mut(&key) else {
+                return false;
+            };
+            if !matches!(entry.phase, Phase::Parked)
+                || entry.task.status.0.load(Ordering::Acquire) != TASK_WAITING
+            {
+                return false;
+            }
+            let Some(ticket) = queue.admit(&entry.task.ready_slot) else {
+                return false;
+            };
+            if !entry.task.status.make_ready() {
+                let _ = queue.remove_ticket(ticket);
+                return false;
+            }
+            Self::set_slot_in(slots, ticket, key);
+            entry.spec.since = now;
+            entry.phase = Phase::Ready(ticket);
+            ticket
+        };
+        self.notify_ready(ticket);
+        true
+    }
+
     pub(super) fn remove_task(&mut self, key: TaskKey) {
-        match self.entries.entry(key) {
+        let Self {
+            queue,
+            slots,
+            entries,
+            runbook,
+            service,
+            ..
+        } = self;
+        match entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 let phase = occupied.get().phase;
                 match phase {
                     Phase::Ready(ticket) => {
-                        let entry = occupied.remove();
-                        let _ = self.queue.remove_ticket(ticket);
-                        self.clear_slot(ticket, key);
+                        let mut entry = occupied.remove();
+                        service::cleanup_service(service, &mut entry);
+                        let _ = queue.remove_ticket(ticket);
+                        Self::clear_slot_in(slots, ticket, key);
                         terminate(&entry.task);
                     }
                     Phase::Parked => {
-                        let entry = occupied.remove();
+                        let mut entry = occupied.remove();
+                        service::cleanup_service(service, &mut entry);
                         terminate(&entry.task);
                     }
                     Phase::Running | Phase::Closing => {
                         let entry = occupied.get_mut();
                         entry.pending = InterruptSet::default();
-                        self.runbook.signal_exit(key.tid, key.epoch);
+                        service::cleanup_service(service, entry);
+                        runbook.signal_exit(key.tid, key.epoch);
                         if matches!(phase, Phase::Running) {
                             entry.phase = Phase::Closing;
                         }
@@ -159,6 +223,7 @@ impl DispatchState {
                 queue,
                 slots,
                 entries,
+                service,
                 ..
             } = self;
             let Some(entry) = entries.get_mut(&key) else {
@@ -167,6 +232,10 @@ impl DispatchState {
             let terminal = if !matches!(entry.phase, Phase::Running) {
                 true
             } else {
+                // A pending service decides the retirement: an unresolved
+                // operation parks the task, while an already published but
+                // untaken result requeues it once so the next run can take it.
+                let outcome = service::resolve_outcome(entry, outcome);
                 match outcome {
                     RunOutcome::Failed => true,
                     RunOutcome::Finished(Disposition::Exit) => true,
@@ -197,6 +266,7 @@ impl DispatchState {
                 }
             };
             if terminal {
+                service::cleanup_service(service, entry);
                 terminate(&entry.task);
             }
             !terminal
@@ -327,6 +397,7 @@ impl ExitCoordinator {
                             spec,
                             phase: Phase::Ready(ticket),
                             pending: InterruptSet::default(),
+                            service: None,
                         },
                     );
                     Some(ticket)
@@ -513,6 +584,7 @@ impl ExitCoordinator {
     }
 
     /// Move one parked task back to ready exactly once, resetting its wait age.
+    /// External wakes reject while an outstanding service link owns readiness.
     pub(crate) fn wake_parked(&self, key: TaskKey, now: i64) -> bool {
         let mut state = self.lock();
         if !state.is_live(key) {
@@ -521,30 +593,14 @@ impl ExitCoordinator {
         let Some(dispatch) = state.dispatch.as_deref_mut() else {
             return false;
         };
-        let Some(mut entry) = dispatch.entries.remove(&key) else {
-            return false;
-        };
-        if !matches!(entry.phase, Phase::Parked)
-            || entry.task.status.0.load(Ordering::Acquire) != TASK_WAITING
+        if dispatch
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.service.is_some())
         {
-            dispatch.entries.insert(key, entry);
             return false;
         }
-        let Some(ticket) = dispatch.queue.admit(&entry.task.ready_slot) else {
-            dispatch.entries.insert(key, entry);
-            return false;
-        };
-        if !entry.task.status.make_ready() {
-            let _ = dispatch.queue.remove_ticket(ticket);
-            dispatch.entries.insert(key, entry);
-            return false;
-        }
-        dispatch.set_slot(ticket, key);
-        entry.spec.since = now;
-        entry.phase = Phase::Ready(ticket);
-        dispatch.entries.insert(key, entry);
-        dispatch.notify_ready(ticket);
-        true
+        dispatch.wake_parked_entry(key, now)
     }
 }
 

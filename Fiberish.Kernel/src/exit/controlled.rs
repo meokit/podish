@@ -3,6 +3,7 @@
 //! `exit::dispatch` under the existing `ExitCoordinator` authority. These
 //! handles bind capabilities to exact group/task epochs and drive bounded
 //! callbacks without owning a second scheduler or state table.
+use super::dispatch::service::ServiceTicket;
 use super::{ensure_group_locked, ExitCoordinator, TaskKey};
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
@@ -131,6 +132,38 @@ impl DispatchSession {
     /// ban on reentry.
     pub fn interrupt_retired(&self, receipt: InterruptReceipt) -> Option<bool> {
         self.coordinator.interrupt_retired(receipt)
+    }
+
+    /// Submit one owned opaque scalar host-service request for this exact
+    /// live running ticket. Returns `-22` for a stale, foreign, closing or
+    /// non-running ticket, `-16` when the task already owns an outstanding
+    /// operation (including an unread result), and `-11` when the bounded
+    /// 16-entry queue is saturated. Saturation rolls back the provisional task
+    /// operation so the caller can retry.
+    pub fn submit_service(&self, run: RunTicket, payload: u64) -> Result<ServiceTicket, i32> {
+        self.coordinator.submit_service(run, payload)
+    }
+
+    /// Start the oldest queued host-service request. Multiple active requests
+    /// may coexist and complete out of order; total queued plus active is
+    /// bounded by the shared queue capacity.
+    pub fn start_service(&self) -> Option<(ServiceTicket, u64)> {
+        self.coordinator.start_service()
+    }
+
+    /// Retire one active host-service ticket and deliver its result to its
+    /// task. Returns true only for the first retirement of an active ticket,
+    /// including a ticket detached after task close; queued, canceled, stale,
+    /// foreign and duplicate tickets return false.
+    pub fn complete_service(&self, ticket: ServiceTicket, result: i64, now: i64) -> bool {
+        self.coordinator.complete_service(ticket, result, now)
+    }
+
+    /// Take the published host-service result exactly once while `run` is the
+    /// task's live exact current execution. Stale, foreign, closing and
+    /// non-running tickets return `None`.
+    pub fn take_service_result(&self, run: RunTicket) -> Option<(ServiceTicket, i64)> {
+        self.coordinator.take_service_result(run)
     }
 }
 

@@ -229,6 +229,17 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 现有 `fk_host_service_next` 调用 `start(1)`，[C# 服务泵](../Fiberish.Core/Core/KernelScheduler.HostService.cs)仍按单请求运行。多请求测试覆盖 Rust 队列本身，可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib host_service::tests` 复现。
 
+### B33b 只挂起等待服务的任务
+
+[受控 Rust 会话](../Fiberish.Kernel/src/exit/dispatch/service.rs)用 `submit_service` 把一次执行票据关联到任务代次和[异步操作](../Fiberish.Kernel/src/task/async_op.rs)。请求携带一个 `u64`，结果为 `i64`。每个任务最多保留一个请求或一份未领取的结果。队列满时撤销临时登记，调用方收到 `-EAGAIN` 后可以重试。服务端用 `start_service` 领取请求，在会话锁外处理，再用 `complete_service` 按票据回复。
+
+- 回调返回时回复尚未到达，即使回调请求重新排队，也只挂起当前任务。其他任务可使用它释放的 lane。普通 `wake` 不能让任务越过未完成的请求。
+- 回复先到时，当前执行者可以直接调用 `take_service_result` 领取结果。未领取的结果会让原本要挂起或重新排队的任务在归还执行权后入队一次。回复不能让同一任务并发执行。
+- 回复到达已经挂起的任务时，只将该任务重新入队。两种入队路径都遵守 B32 的地址空间暂停和亲和性限制。暂停期间保留结果，解除暂停时再通知符合条件的空闲 lane。
+- 任务退出时，排队请求被取消，未读结果被丢弃。已启动的请求继续占用名额，直到服务端交回票据。此时 `complete_service` 返回真只表示票据首次结算，迟到的回复不能唤醒复用相同 TID 的新任务。
+
+当前验证使用 Rust 内部的标量请求。生产 ioctl、文件读取和异步缺页尚未切换到这条路径。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

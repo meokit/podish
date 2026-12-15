@@ -2,6 +2,7 @@
 //! its process so late completions cannot observe a recycled process ID.
 mod async_op;
 use crate::lane_status::LaneStatus;
+pub(crate) use async_op::{PHASE_PARKED, PHASE_PUBLISHED};
 use std::sync::{
     atomic::{AtomicBool, AtomicI32, Ordering},
     Arc, Mutex, RwLock,
