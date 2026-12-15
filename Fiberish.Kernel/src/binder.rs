@@ -41,8 +41,12 @@
 //!   at the device boundary. Binding a second live epoch for an occupied TID
 //!   returns `EBUSY`; manager UID is `u32` rather than managed `int` EUID.
 //!
-//! Remaining B36a object graph (not in this slice): nodes, handles, strong/weak
-//! references, death cookies/notifications and their generations. Later stages:
+//! `binder/device/death.rs` adds the first death-notification slice for the
+//! device model's context handle 0: explicit manager/holder watches, deferred
+//! clear, single-delivery events and exact-generation acknowledgement.
+//!
+//! Remaining B36a object graph (not in this slice): nodes, ordinary handles,
+//! strong/weak references and non-context death watches. Later stages:
 //! transactions/queues/priority (B36b), arena/FD (B36c), managed switch and
 //! checkpoint restore/rollback (B36d), plus ioctl ABI/ISA gating and production
 //! syscall entry points.
@@ -51,6 +55,6 @@ mod device;
 
 pub use device::{
     BinderDevice, BinderError, BinderResult, ConnectionHandle, ConnectionInfo, ContextManagerInfo,
-    DeviceId, DeviceMetadata, ManagerExt, ManagerId, ProcessIdentity, ThreadHandle, ThreadIdentity,
-    ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    DeathEvent, DeathEventKind, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId,
+    ProcessIdentity, ThreadHandle, ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };

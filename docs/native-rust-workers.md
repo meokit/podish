@@ -88,13 +88,17 @@ Rust 维护每个 MM 的代次和活跃 lane 集合。破坏性修改先阻止�
 
 第一版每 Binder 设备一个短锁，先确保跨连接事务一致。持锁只做管理和发布。先准备请求、固定资源，在锁外完成可能缺页的复制与 FD 预留，再校验代次并提交或回滚。接收方不得观察到部分安装的描述符。发布后释放锁再唤醒，禁止持锁等待回复、宿主、MM 确认或调度器。只在测出竞争后拆分锁，并为跨连接操作规定稳定顺序。
 
-### B36a 设备、连接与线程身份
+### B36a 设备、连接、线程身份和死亡通知
 
 [Rust 设备模型](../Fiberish.Kernel/src/binder/device.rs)用一个设备锁保护连接、线程绑定和 context manager。每次打开产生独立的连接句柄，复制同一打开描述符时应共享该句柄。连接的使用者必须匹配进程身份和生命周期代次。关闭 manager 所在的连接会撤销本次注册，设备保留首次成功注册的 UID。相同 UID 可以重新注册，旧 manager 句柄随之失效。
 
 Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定。此时 TID 和任务代次都没有变化，因此每次新绑定还要分配独立代次。当前任务同步退出使用 `exit_thread`。异步清理使用 `retire_thread` 和原绑定句柄，迟到的清理不能删除新绑定。
 
-目前调用方提供进程和任务身份。生产 ioctl 仍由托管 Binder 处理，Rust 设备模型尚未接入任务退出、对象引用和死亡通知。运行设备测试可使用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::device::tests`。
+[句柄 0 的死亡通知](../Fiberish.Kernel/src/binder/device/death.rs)按设备、持有连接、manager 代次和登记代次识别一次订阅。manager 关闭时，设备向仍存活的订阅方各投递一次 `DeadBinder`。订阅方按队列顺序领取，领取后才能确认。死亡通知已入队但尚未确认时，清除请求会推迟到确认后，再投递一次 `ClearDeathDone`。关闭订阅方连接会丢弃它的订阅和待领事件。
+
+[重启测试](../Fiberish.Kernel/src/binder/device/death/tests.rs)让同一连接用相同 cookie 订阅两代 manager，在两代都关闭后先后领取、逆序确认。Rust 接口要求提供订阅句柄和 cookie。生产 ioctl 仍由托管 Binder 处理，后续适配层需要将 guest 仅提供 cookie 的确认关联到已交付的订阅。当前模型由调用方提供进程和任务身份，任务退出、普通对象引用和普通句柄死亡通知仍待接入。
+
+运行设备与死亡通知测试可使用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib binder::device::`。
 
 ## 实施顺序和退出条件
 

@@ -10,6 +10,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+mod death;
+
+pub use self::death::{DeathEvent, DeathEventKind, DeathWatchId};
+
 /// `FLAT_BINDER_FLAG_ACCEPTS_FDS` from `BinderDeviceInode.Objects.cs`.
 pub const FLAT_BINDER_FLAG_ACCEPTS_FDS: u32 = 0x100;
 
@@ -238,6 +242,7 @@ struct State {
     /// retained across connection close/manager restart for the device lifetime.
     manager_uid: Option<u32>,
     manager: Option<ContextManagerInfo>,
+    death: death::DeathState,
 }
 
 impl State {
@@ -353,12 +358,18 @@ impl BinderDevice {
                 .connections
                 .remove(&connection.generation)
                 .ok_or(BinderError::PermissionDenied)?;
-            if state
+            let closed_manager = if state
                 .manager
                 .is_some_and(|manager| manager.connection == connection)
             {
-                state.manager = None;
+                state.manager.take().map(|manager| manager.id)
+            } else {
+                None
+            };
+            if let Some(manager) = closed_manager {
+                state.on_manager_closed(manager, connection);
             }
+            state.on_connection_closed(connection);
             record
         };
         // `_detached` (including its thread map) drops after the state lock.
