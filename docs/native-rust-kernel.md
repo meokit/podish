@@ -296,6 +296,33 @@ The owner adopts a parked wait through its original syscall handler without
 a second comparison or enqueue. All paths use the same Rust ticket
 allocator and buckets.
 
+## Cooperative stops and address-space invalidation
+
+The [round stop word](../libfibercpu/src/guest_round_stop.h) is shared by
+the participating lanes. A worker can request service (bit 0). The
+[scheduler](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs) publishes
+urgent work before setting bit 1 and checks the queue again when starting
+a round. [AArch64](../libfibercpu/src/aarch64_engine.cpp) polls at execution
+checkpoints. Browser workers also watch the host interrupt sequence.
+Service stops allow limited exceptions, including a local futex waiter
+parking again. Neither bit acknowledges that a particular CPU has stopped.
+The owner drains outstanding jobs before changing shared mappings.
+
+* **TLB.** Each MMU core keeps a [1,024-entry invalidation ring](../libfibercpu/src/mem/mmu.h).
+  [AArch64 engines](../libfibercpu/src/mem/arm_mmu.cpp) consume page tags
+  from their own cursor and flush the TLB on overflow or identity change.
+  The ring relies on serialized publication. Reader guards protect backing
+  lifetime. Code-cache acknowledgments track a separate sequence.
+* **Exclusive access.** An [i386 LOCK](../libfibercpu/src/i386/ops/ops_locked.cpp)
+  without a safe atomic target leaves EIP at the instruction for owner
+  replay after the join. A [Browser wide atomic](../libfibercpu/src/aarch64/memory.h)
+  can request page promotion. The owner publishes that change after
+  outstanding unguarded accesses have retired.
+* **Tracing.** [ptrace](../Fiberish.Core/Syscalls/SyscallHandlers.Ptrace.cs)
+  stops a task by identity. System call tracing stops at entry and exit.
+  Single stepping reports a trap on completion of the instruction.
+  Stopping one tracee does not establish that its address space is idle.
+
 ## Futex queues and the SMP join
 
 The queue discipline follows [Asterinas futex.rs](https://github.com/asterinas/asterinas/blob/main/kernel/core/src/process/posix_thread/futex.rs).
