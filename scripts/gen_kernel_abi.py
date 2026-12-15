@@ -56,7 +56,7 @@ def exports():
 
 
 def imports():
-    for file in sorted(f for project in ('Fiberish.Core', 'Fiberish.SilkFS')
+    for file in sorted(f for project in ('Fiberish.Core', 'Fiberish.SilkFS', 'Fiberish.X86')
                        for f in (ROOT / project).rglob('*.cs')):
         if {'obj', 'bin'} & set(file.parts):
             continue

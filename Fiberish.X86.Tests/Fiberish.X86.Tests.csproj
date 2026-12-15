@@ -26,4 +26,23 @@
     </Content>
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- The managed TLB bootstrap resolves the existing Rust kernel library.
+       Request only Fiberish.Netstack's Cargo target so standalone CPU tests
+       don't build the managed Core project or the CMake CPU library. -->
+  <PropertyGroup>
+    <NetstackRuntimeBuildProperties>Configuration=$(Configuration)</NetstackRuntimeBuildProperties>
+    <NetstackRuntimeBuildProperties Condition="'$(RuntimeIdentifier)' != ''">$(NetstackRuntimeBuildProperties);RuntimeIdentifier=$(RuntimeIdentifier)</NetstackRuntimeBuildProperties>
+  </PropertyGroup>
+
+  <Target Name="PrepareNetstackRuntimeLibrary" BeforeTargets="BeforeBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' And '$(IsBrowserWasm)' != 'true' And '$(RuntimeIdentifier)' != 'browser-wasm'">
+    <MSBuild Projects="../Fiberish.Core/Fiberish.Core.csproj" Targets="BuildNetstackNative"
+             Properties="$(NetstackRuntimeBuildProperties)" RebaseOutputs="true">
+      <Output TaskParameter="TargetOutputs" ItemName="_NetstackRuntimeLibrary" />
+    </MSBuild>
+    <Error Condition="'@(_NetstackRuntimeLibrary)' == ''"
+           Text="Fiberish.Core BuildNetstackNative did not return the native fiberish_netstack library." />
+    <Copy SourceFiles="@(_NetstackRuntimeLibrary)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

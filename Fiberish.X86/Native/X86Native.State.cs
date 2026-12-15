@@ -61,15 +61,8 @@ public unsafe partial class X86Native
     [LibraryImport(LibName, EntryPoint = "X86_ReadBlockDump")]
     public static partial int ReadBlockDump(IntPtr block, BlockDumpHeader* header, BlockDumpOp* ops, uint capacity);
 
-    /// <summary>Creates an engine without process-wide signal handlers when options bit 0 is set.</summary>
-    [LibraryImport(LibName, EntryPoint = "X86_CreateWithOptions")]
-    public static partial IntPtr CreateWithOptions(uint options);
-
     [LibraryImport(LibName, EntryPoint = "X86_CreateRun")]
     public static partial IntPtr CreateRun(byte* args, nuint size, byte* error, nuint errorSize);
-
-    [LibraryImport(LibName, EntryPoint = "X86_CreateForRun")]
-    public static partial IntPtr CreateForRun(IntPtr run);
 
     [LibraryImport(LibName, EntryPoint = "X86_FinishRun")]
     public static partial int FinishRun(IntPtr run, byte* error, nuint errorSize);

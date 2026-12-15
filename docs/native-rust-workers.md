@@ -239,11 +239,11 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 生产代码目前仍使用 [MmuCore 的 C++ 环形日志](../libfibercpu/src/mem/mmu.h)。切换前保留现有映射写入限制。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。
 
-**链接与初始化。** [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)已提供带版本和大小的 C 函数表，`libfibercpu` 已提供安装入口。各宿主仍需在首次创建 `MmuCore` 前完成安装。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，回调代码的生命周期须覆盖所有核心。
+**链接与初始化。** [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)已提供带版本和大小的 C 函数表，`libfibercpu` 已提供安装入口。各宿主须在首次创建 `MmuCore` 前完成安装。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，回调代码的生命周期须覆盖所有核心。
 
-- Native 动态库分别加载 `fibercpu` 和 `fiberish_netstack`。可沿用 [传入 Rust 入口地址](../Fiberish.Core/Core/Engine.AArch64Smp.cs) 的做法，安装入口须覆盖单核、i386 和 AArch64。
+- Native 动态库分别加载 `fibercpu` 和 `fiberish_netstack`。托管程序通过 [X86Native](../Fiberish.X86/Native/X86Native.Tlb.cs) 安装函数表，单核、i386 和 AArch64 共用同一入口。
 - [NativeAOT](../Podish.Cli/Podish.Cli.csproj)、[Browser](../Podish.Browser/Podish.Browser.csproj) 和 [Browser SMP 探针](../tests/browser/smp/Probe.csproj) 已链接两个归档。每个进程或 Wasm 实例只保留一份 Rust 内核。
-- [独立 CMake 测试](../libfibercpu/CMakeLists.txt) 和 [X86 单独测试](../Fiberish.X86.Tests/Fiberish.X86.Tests.csproj) 需要显式提供并安装同一份 Rust 实现。切换前验证这些入口，避免在 C++ 维护第二套日志。
+- [独立 CMake 测试](../libfibercpu/CMakeLists.txt) 也需要显式提供并安装同一份 Rust 实现。
 
 **所有权和读取顺序。** 每个 `MmuCore` 持有一个日志，最后一个核心引用释放时销毁。共享核心的各引擎分别保存日志身份和已应用的序号。换核心时先清本地 TLB，再建立新游标。i386 记录对齐页地址，[AArch64](../libfibercpu/src/mem/arm_mmu.cpp) 记录页号。切换表示时发布全量刷新。
 
@@ -269,7 +269,7 @@ c++ -std=c++23 -DNDEBUG -O2 -Ilibfibercpu/src tests/native/tlb_api_test.cpp \
 Fiberish.Netstack/target/release/tlb_api_test
 ```
 
-[Chrome 探针](../tests/browser/smp/run.py)每次启动须恰好输出一条 `[b32] tlb api v1 ok`。目前只有测试调用该表，生产引擎尚未安装它。数据页访问权限仍需在引擎接入后按 B32e 验证。
+[Chrome 探针](../tests/browser/smp/run.py)每次启动须恰好输出一条 `[b32] tlb api v1 ok`。该标记只证明函数表可用。数据页访问权限仍需在引擎接入后按 B32e 验证。
 
 ### B32i 安装函数表与管理日志句柄
 
@@ -290,6 +290,12 @@ c++ -std=c++23 -pthread -O2 -DNDEBUG -Ilibfibercpu/src \
     -o Fiberish.Netstack/target/release/tlb_bridge_test
 Fiberish.Netstack/target/release/tlb_bridge_test
 ```
+
+### B32k1、B32k2 在托管入口安装函数表
+
+[创建入口](../Fiberish.X86/Native/X86Native.Tlb.cs)覆盖 `Create`、`CreateForRun`、`CreateWithOptions`、`Clone` 和 `MmuCreateEmpty`。首次调用其中任何一个方法时，CLR 先执行嵌套类型的静态构造函数。它按平台指针宽度计算表大小，向 Rust 获取函数表，要求安装和状态查询均返回 1。初始化失败会阻止创建，后续调用也无法绕过失败。仅创建运行上下文的 `CreateRun` 不会构造 MMU。
+
+[独立 X86 测试项目](../Fiberish.X86.Tests/Fiberish.X86.Tests.csproj)调用现有 `BuildNetstackNative` 目标，将返回的动态库复制到测试输出目录，无需引用托管 Core 程序集。[入口测试](../Fiberish.X86.Tests/TlbBootstrapTests.cs)分别覆盖直接创建空 MMU、创建独立 CPU 和共享内存克隆。单独运行某一项可验证该入口在新进程中的首次安装。可用 `python3 scripts/gen_kernel_abi.py --check` 核对 X86 的 Rust 导入。
 
 ### B33a 宿主请求的启动与完成
 

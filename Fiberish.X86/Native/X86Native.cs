@@ -57,15 +57,10 @@ public unsafe partial class X86Native
     {
 #if !FIBERISH_BROWSER_WASM
         NativeLibraryResolver.Register(typeof(X86Native), LibName);
+        NativeLibraryResolver.Register(typeof(X86Native), NetstackLibName);
 #endif
     }
 #pragma warning restore CA2255
-
-    [LibraryImport(LibName, EntryPoint = "X86_Create")]
-    public static partial IntPtr Create();
-
-    [LibraryImport(LibName, EntryPoint = "X86_Clone")]
-    public static partial IntPtr Clone(IntPtr parent, int shareMem);
 
     [LibraryImport(LibName, EntryPoint = "X86_Destroy")]
     public static partial int Destroy(IntPtr state);
@@ -191,10 +186,6 @@ public unsafe partial class X86Native
     [LibraryImport(LibName, EntryPoint = "X86_MemMapHostPage")]
     [SuppressGCTransition]
     public static partial int MemMapHostPage(IntPtr state, uint addr, void* hostPage, byte perms);
-
-    [LibraryImport(LibName, EntryPoint = "X86_MmuCreateEmpty")]
-    [SuppressGCTransition]
-    public static partial IntPtr MmuCreateEmpty();
 
     [LibraryImport(LibName, EntryPoint = "X86_MmuRetain")]
     [SuppressGCTransition]
