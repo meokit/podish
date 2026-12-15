@@ -221,6 +221,24 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 这一步仅约束受控会话内的任务派发。生产 guest 的映射修改还需覆盖共享 backing 的其他地址空间，并确认 TLB 和代码缓存失效。仅凭 `is_drained()` 无法安全地改写页表或回收页面。
 
+### B32e 将数据 TLB 失效日志接入生产路径的方案
+
+生产代码目前仍使用 [MmuCore 的 C++ 环形日志](../libfibercpu/src/mem/mmu.h)。切换前保留现有映射写入限制。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。
+
+**链接与初始化。** 计划由 [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)提供一张带版本和大小的 C 函数表。宿主在首次创建 `MmuCore` 前安装，C++ 校验并保存表，之后拒绝替换。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，表及其代码的生命周期须覆盖所有核心。
+
+- Native 动态库分别加载 `fibercpu` 和 `fiberish_netstack`。可沿用 [传入 Rust 入口地址](../Fiberish.Core/Core/Engine.AArch64Smp.cs) 的做法，安装入口须覆盖单核、i386 和 AArch64。
+- [NativeAOT](../Podish.Cli/Podish.Cli.csproj)、[Browser](../Podish.Browser/Podish.Browser.csproj) 和 [Browser SMP 探针](../tests/browser/smp/Probe.csproj) 已链接两个归档。每个进程或 Wasm 实例只保留一份 Rust 内核。
+- [独立 CMake 测试](../libfibercpu/CMakeLists.txt) 和 [X86 单独测试](../Fiberish.X86.Tests/Fiberish.X86.Tests.csproj) 需要显式提供并安装同一份 Rust 实现。切换前验证这些入口，避免在 C++ 维护第二套日志。
+
+**所有权和读取顺序。** 每个 `MmuCore` 持有一个日志，最后一个核心引用释放时销毁。共享核心的各引擎分别保存日志身份和已应用的序号。换核心时先清本地 TLB，再建立新游标。i386 记录对齐页地址，[AArch64](../libfibercpu/src/mem/arm_mmu.cpp) 记录页号。切换表示时发布全量刷新。
+
+1. A 在序号 5 完成同步，B 发布 6，随后 A 发布 7。A 必须从 5 读取并处理 6、7，处理完才把读取游标推进到 7。直接采用发布返回值会跳过 B 的失效。跨写者的相同页号也必须保留。
+2. 单批写入连续发布。批次超过容量时发布一次全量刷新。读者落后超过容量、跨过全量刷新标记或身份不匹配时，清空本地 TLB 后才采用快照游标。读取快照的锁不得覆盖本地刷新。
+3. [混合 ISA 兼容性检查](../libfibercpu/src/bindings.cpp) 只读取已提交的序号，不推进任何引擎游标。[缓存命中路径](../libfibercpu/src/mem/mmu_impl.h) 也会检查失效。序号未变时避免加锁、分配和复制页列表，实测 Native 与 Browser 的调用开销。
+
+**切换验收。** 用两个共享核心的引擎预热数据 TLB，交错发布并撤销页面访问权限，检查旧映射无法再读写。分别覆盖恰好 1024 页、落后 1025 页、重新挂接核心和 ISA 切换。独立运行 i386、AArch64 和混合架构回归，再跑 Browser pthread 探针。现有 [TestArmShootdownOverflow](../tests/native/aarch64_smp_memory_test.cpp) 检查 JIT 代码块失效，数据页权限需要单独断言。
+
 ### B33a 宿主请求的启动与完成
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。
