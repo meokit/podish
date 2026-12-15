@@ -207,6 +207,8 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 `target_mask()` 记录最初的目标 lane。`remaining_mask()` 逐一核对原始票据，回调退出、内存保护释放、执行权归还后，才从剩余集合移除对应的 lane。其他地址空间可立即复用该 lane。即使 `is_drained()` 已返回真，暂停仍然有效。同一地址空间的就绪任务可以排队，但无法被选中，也不会通知空闲 worker。释放暂停句柄后，调度器按就绪任务的亲和性通知已登记的空闲 lane。提前释放句柄会重新允许派发，已发出的中断仍保留到对应执行结束。
 
+[多线程回归](../Fiberish.Kernel/src/exit/dispatch/mm_acceptance.rs)让地址空间 A 的两个任务分别占用 lane 0 和 1。暂停 A 后，先让 lane 0 的任务退出，再让地址空间 B 的任务在 lane 0 上运行并退出。此时剩余目标仍只有 lane 1。测试还覆盖暂停期间复用 TID、提前取消暂停以及释放时按亲和性通知。
+
 这一步仅约束受控会话内的任务派发。生产 guest 的映射修改还需覆盖共享 backing 的其他地址空间，并确认 TLB 和代码缓存失效。仅凭 `is_drained()` 无法安全地改写页表或回收页面。
 
 ### B33a 宿主请求的启动与完成
