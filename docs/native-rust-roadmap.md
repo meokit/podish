@@ -35,6 +35,7 @@ completion, VFS drivers and address-space changes.
 | 14 | [OverlayFS](browser-rust-syscalls.md#overlayfs-复制与重命名) shares Rust copy-up staging, whiteout state, marker decoding, rename validation and publication decisions | The owner still calls the upper driver, merges directory entries, rebinds open files and migrates mappings. Async lower reads release the namespace gate |
 | 15 | [SilkFS](browser-rust-syscalls.md#silkfs-元数据和持久化) shares Rust mount validation, orphan recovery plans, raw name indexes, link accounting, quota, payload selection and flush ordering | C# still holds the per-volume session gate and calls the payload driver. OPFS writes and flushes can block the scheduler owner |
 | 16a | [Rust SQLite store](browser-rust-syscalls.md#silkfs-和-rusqlite) owns connections, schema checks, migration, cached statements and complete metadata transactions | Metadata calls are synchronous. The managed adapter sends typed operations and decodes owned results. The emulator worker owns the OPFS metadata handles |
+| 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Mutation ordering is tested with a delayed transport. Production writes and flushes are still synchronous |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -77,7 +78,7 @@ completion separate from task scheduling so backends can share the contract.
 Measure direct hits, deferred calls and owner time with service profiling.
 Use only a separate build of `main` for performance comparisons.
 
-Batch 16b extends the [existing read queue](../Fiberish.Kernel/src/io_queue.rs).
+Batch 17 connects OPFS mutations to the [shared queue](../Fiberish.Kernel/src/io_queue.rs).
 Keep cache hits local. Give each request owned bytes or retained pages and
 an explicit file identity. Order dependent operations on each file and reserve
 a barrier for flush and final close. A canceled waiter must never cause a
@@ -86,7 +87,8 @@ waiting. Track queue delay, execution time and scheduler wakeup latency separate
 
 Use a 500 ms delay to verify progress of CPU tasks, futex wakeups, tmpfs,
 resident reads, networking and independent file operations. Browser keeps
-the payload worker. Native uses a bounded worker pool. The existing OPFS
+the payload worker. Native currently limits background reads per volume on the .NET thread pool.
+Batch 18 introduces dedicated workers. The existing OPFS
 SQLite build is single-threaded, so a dedicated Browser executor must own
 all calls to that SQLite instance, including initialization and close.
 Keep testing [SilkFS recovery](browser-rust-syscalls.md#silkfs-元数据和持久化)

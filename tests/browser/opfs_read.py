@@ -6,16 +6,36 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from threading import Event, Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
-from cold_file_io import HERE, ProbeServer, handler_for, write_fixture
+from cold_file_io import HERE, PAGE, ProbeServer, handler_for, write_fixture
+
+
+# Reflect one UDP packet on the isolated guest tunnel while OPFS is paused.
+# Swapping address and port pairs preserves both checksums.
+PROBE_PAGE = PAGE.replace("podishWorker.startRunLoop();", """
+    podishWorker.startRunLoop();
+    window.echoGuest = async () => {
+        if (!await podishWorker.waitForTunnelOutput(5000)) throw Error("missing guest UDP output");
+        const pkt = podishWorker.readTunnelPacket();
+        if (!pkt || pkt.length !== 32 || pkt[0] !== 0x45 || pkt[9] !== 17 ||
+            decoder.decode(pkt.subarray(28)) !== "PING") throw Error("unexpected guest packet");
+        const view = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+        if (view.getUint32(16) !== 0x0a580001 || view.getUint16(22) !== 26054)
+            throw Error("unexpected guest destination");
+        for (const [i, j] of [[12,16],[13,17],[14,18],[15,19],[20,22],[21,23]])
+            [pkt[i], pkt[j]] = [pkt[j], pkt[i]];
+        if (podishWorker.writeTunnelPacket(pkt) !== pkt.length) throw Error("guest UDP ingress failed");
+    };
+""")
 
 
 def payload_handler(fixture, wwwroot, requested, release):
-    # Inject a gate into the served copy only. Hold the first queued read
+    # Inject a gate into the served copy only. Let the guest warm the page at 16 KiB, then hold its first cold read
     # inside dispatch so the real worker still serializes subsequent calls.
     worker = "podish-opfs-payload-worker.mjs"
     source = (wwwroot / worker).read_text()
@@ -25,14 +45,14 @@ def payload_handler(fixture, wwwroot, requested, release):
     payload = source.replace(marker, """
 let held = false;
 async function dispatch(data) {
-    if (data.op === 'readQueued' && !held) {
+    if (data.op === 'readQueued' && data.offset < 16384 && !held) {
         held = true;
         const reply = await fetch('/hold');
         if (!reply.ok) throw Error('payload gate timed out');
     }
 """, 1).encode()
 
-    class Handler(handler_for(fixture)):
+    class Handler(handler_for(fixture, page=PROBE_PAGE)):
         armed = Event()
 
         def do_GET(self):
@@ -60,7 +80,7 @@ def run_case(browser, options, case):
         guest = fixture / "guest"
         define = [] if case == "read" else [f"-DTEST_{case.upper()}"]
         target = "x86-linux-musl" if options.arch == "i386" else "aarch64-linux-musl"
-        subprocess.run([options.zig, "cc", "-target", target, "-O3", "-static", "-s",
+        subprocess.run([options.zig, "cc", "-target", target, "-O3", "-static", "-pthread", "-s",
                         *define, HERE / "opfs_read_guest.c", "-o", guest], check=True)
         write_fixture(fixture, guest.read_bytes(), extra_dirs=["/data", "/run"])
         requested = Event()
@@ -86,9 +106,13 @@ def run_case(browser, options, case):
                     if not seed:
                         if not requested.wait(10):
                             raise RuntimeError("no queued OPFS request")
+                        # Keep the real payload worker occupied for at least 500 ms.
+                        until = time.monotonic() + 0.5
                         page.evaluate("window.advanceGuest()")
+                        page.evaluate("window.echoGuest()")
                         page.wait_for_function("document.querySelector('pre').textContent.includes('SIBLING completed')",
                                                timeout=10000)
+                        time.sleep(max(0, until - time.monotonic()))
                         if "PAYLOAD completed" in result.inner_text():
                             raise RuntimeError("guest read returned before the gate was released")
                         release.set()

@@ -1,8 +1,7 @@
 # Native Rust kernel
 
 Native builds of Fiberish.Core and Fiberish.Tests select `FIBER_NATIVE_KERNEL`.
-[The kernel crate](../Fiberish.Kernel/src/lib.rs) uses Rust std with no third-party
-dependencies. [Fiberish.Netstack](../Fiberish.Netstack/Cargo.toml) links it into
+[The kernel crate](../Fiberish.Kernel/src/lib.rs) uses Rust std and rusqlite. [Fiberish.Netstack](../Fiberish.Netstack/Cargo.toml) links it into
 the existing Native cdylib and staticlib so NativeAOT links one Rust runtime and
 allocator. All kernel exports use the `fk_` prefix. Rebuild libfibercpu, the Rust artifact
 and the managed assembly together. A pre-migration netstack binary lacks those
@@ -12,10 +11,33 @@ shared futex and FD tables, per-round borrows and direct SVC coverage.
 The [file-read completion policy](../Fiberish.Kernel/src/page_read.rs)
 also runs in both builds. Native validates the address-space generation.
 Browser uses a per-VMA generation to avoid retrying unrelated reads.
-The shared [host read queue](../Fiberish.Kernel/src/io_queue.rs) owns
-submission order, active requests and completion tickets for
-[Browser OPFS reads](browser-rust-syscalls.md#silkfs-外置文件异步读取).
-Native tests exercise the same queue with a simulated transport.
+The [shared host I/O queue](../Fiberish.Kernel/src/io_queue.rs) owns
+admission, ordered dispatch and completions for
+[Browser OPFS](browser-rust-syscalls.md#silkfs-外置文件异步读取) and
+[Native SilkFS](../Fiberish.Core/VFS/NativeSilkPayloadReader.cs) software-cache
+misses. Each volume has 32 tickets, 16 active slots and a 64 KiB Rust buffer
+budget including undelivered results. Earlier reads of an inode may overlap.
+Any other operation on that inode waits for its predecessors, including a
+dispatched write whose task has exited. Other inodes can pass that barrier.
+A busy backend keeps the original ticket queued until the next wakeup.
+
+The [scheduler adapter](../Fiberish.Core/Core/HostIoQueue.cs) borrows Rust
+buffers only during submission and polling. Each worker owns its bytes.
+On Native, the .NET thread pool opens and reads external payload files.
+A canceled read retains its physical slot until the worker reports completion.
+The scheduler checks the ticket before copying data. SilkFS and the pager
+check inode and mapping versions before publishing pages. The default Auto
+and HostMapped modes keep their existing behavior. Use
+`SILKFS_PAGE_CACHE_MODE=Software` to exercise this path.
+The adapter accumulates Stopwatch ticks for queue delay, dispatch to backend
+completion and completion to scheduler polling. Worker timestamps are optional.
+Without one, service time includes wakeup latency.
+
+The queue supports write, truncate, open, remove, flush and close requests.
+[Delayed transport tests](../Fiberish.Tests/Core/HostIoQueueTests.cs) cover
+their ordering and cancellation. Both production transports currently
+dispatch reads only. Hostfs, writeback and database calls can still occupy
+the scheduler thread.
 
 The [LayerFS index](../Fiberish.Kernel/src/layer_index.rs) assigns stable
 slots to normalized paths and indexes raw child names in insertion order.
@@ -495,6 +517,7 @@ cli=Podish.Cli/bin/aarch64-smp/Release/net12.0/osx-arm64/publish/Podish.Cli
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 1
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 2
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 4
+SILKFS_PAGE_CACHE_MODE=Software python3 tests/aarch64/native-kernel.py "$cli" --vcpus 4
 ```
 
 The runner also accepts a managed Podish.Cli.dll. The first guest exercises
@@ -506,6 +529,11 @@ unlink before mmap, private and shared faults after close, fork, COW,
 writeback and a partial unmap. After the CLI exits, the runner reopens the
 SilkFS database read-only with Python's sqlite3 module and verifies database
 integrity, foreign keys and that only the root inode remains.
+The [cold-read guest](../tests/aarch64/native-silk-read.c) starts twice
+with software caching. The first boot persists a 24 KiB external file.
+The second boot checks separate pages via read, pread and mmap after
+closing the descriptor. The runner verifies the payload size between boots
+and checks the database again after unlink.
 The futex guest checks masked waits,
 CMP_REQUEUE, WAKE_OP and cross-process
 shared mapping identity after fork. Eleven stress cases then cover oversubscribed compute, futex,

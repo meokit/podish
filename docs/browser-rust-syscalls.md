@@ -105,11 +105,11 @@ done
 第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。内联数据、SQLite 元数据、打开文件、写入和刷盘仍可能同步占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
 
 1. [SilkInode](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs) 按文件页提交最多 4096 字节的请求。普通读在恢复时重查 inode 版本和驻留页，保留并发写入的数据。缺页由现有的 VMA 完成路径重验。
-2. 每个卷拥有一个 [Rust 请求队列](../Fiberish.Kernel/src/io_queue.rs)，同一时间最多容纳 32 个请求，其中最多 16 个交给 Worker。请求按提交顺序派发，按独立 ID 取回结果。队列满时，[调度器桥接层](../Fiberish.Core/Core/BrowserHostReads.cs)挂起申请者。释放槽位时会唤醒等待者，即使取消操作没有产生 Worker 中断。
-3. [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs) 按顺序处理同一卷的操作，避免后续写入或关闭越过等待中的读取。每个异步请求使用独立的共享缓冲区。完成后通过与 HTTP 共用的 `IRQ_HTTP_RPC` 通知调度器，调度器按 ID 检查结果。仅在同步复制结果的瞬间固定目标缓冲区。
-4. 信号中断返回 `-ERESTARTSYS`，单次请求含排队至多等待 30 秒，超时返回 `-EIO`。任务退出时释放票据并取消对应邮箱。迟到的回复无法改写下一个请求的缓冲区。
+2. 第 16b 批让 Browser 和 Native 共用每卷一个的 [Rust 请求队列](../Fiberish.Kernel/src/io_queue.rs)。每卷最多容纳 32 个请求，最多 16 个在执行。Rust 请求缓冲区共用 64 KiB 额度，包含尚未领取的结果。同一文件的读可以并行派发，修改操作要等该文件的前序请求完成。队列满时，[调度器桥接层](../Fiberish.Core/Core/HostIoQueue.cs)挂起申请者。后端暂时没有空位时，按原票据和位置等待重试。
+3. [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs) 按顺序处理同一卷的操作，避免后续写入或关闭越过等待中的读取。每个异步请求使用独立的共享缓冲区。完成后通过与 HTTP 共用的 `IRQ_HTTP_RPC` 通知调度器，调度器按 ID 检查结果。Worker 在发布完成状态前记录时刻，调度器轮询时分别累计排队、后端服务和唤醒耗时。轮询只借用 Rust 缓冲区，验证返回长度后才复制到调用方。
+4. 信号中断返回 `-ERESTARTSYS`，单次请求含排队至多等待 30 秒，超时返回 `-EIO`。任务退出时释放读票据并取消对应邮箱。已投递的邮箱继续占用 Worker 名额，直到 Worker 确认取消。迟到的回复无法改写下一个请求的缓冲区。
 
-[Chrome 回归](../tests/browser/opfs_read.py)在同源卷上启动两次。第一次写入 16 KiB 文件并执行 fsync，第二次只在测试服务器提供的 Worker 脚本里暂停首个异步请求。此时另一个任务必须完成 tmpfs 写入。恢复后检查跨页的 5120 字节和共享偏移，mmap 用例在首次访问前关闭读取者的 fd。
+[Chrome 回归](../tests/browser/opfs_read.py)在同源卷上启动两次。第一次写入 20 KiB 文件并执行 fsync，第二次先读入最后一页，再通过测试服务器提供的 Worker 脚本暂停其他页的首个冷读至少 500 毫秒。放行前，另一个任务必须读到同文件的驻留页、唤醒 futex 等待线程、通过隔离的浏览器隧道与测试页完成 UDP 往返，并写入 tmpfs。恢复后检查跨页的 5120 字节和共享偏移，mmap 用例在首次访问前关闭读取者的 fd。
 
 ```sh
 python3 -B tests/browser-storage/opfs_handle_smoke.py
@@ -267,7 +267,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 16b 批，把外置文件读队列扩展为 Browser 和 Native 共用的 Rust I/O 提交与完成队列。用 500 ms 延迟核对其他任务的进度和写入顺序。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 17 批，将 OPFS 打开、写入、截断、删除和刷盘接到共享队列。用 500 ms 刷盘延迟核对其他任务的进度和写入顺序。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

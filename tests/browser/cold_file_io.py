@@ -71,7 +71,7 @@ class ProbeServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def handler_for(fixture, requested=None, release=None, *, fail_first=False, hold_range=None):
+def handler_for(fixture, requested=None, release=None, *, fail_first=False, hold_range=None, page=PAGE):
     class Handler(CoopCoepHandler):
         slow_ranges = []
         slow_lock = Lock()
@@ -92,7 +92,7 @@ def handler_for(fixture, requested=None, release=None, *, fail_first=False, hold
         def do_GET(self):
             path = urlsplit(self.path).path
             if path == "/probe":
-                payload = PAGE.encode()
+                payload = page.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(payload)))
