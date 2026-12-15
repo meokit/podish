@@ -303,6 +303,22 @@ for n in 1 2 4; do
 done
 ```
 
+## 共享任务状态和就绪队列
+
+第 22 批让 Browser 和 Native 共用 Rust 的[任务与进程状态](../Fiberish.Kernel/src/task.rs)、[PID/TID 注册表](../Fiberish.Kernel/src/registry.rs)和[就绪队列](../Fiberish.Kernel/src/scheduler.rs)。C# 为队列槽位保留任务引用，提供基础优先级、等待依赖、入队时间和 CPU 亲和性。Rust 计算优先级继承、等待过久的任务提权和 CPU 分配。
+
+任务的运行状态和队列槽位分别记录。任务再次进入等待时，旧槽位可能还在队列中。唤醒时复用该槽位，避免同一任务排队两次。排序时 Rust 同时检查槽号和入队代次，拒绝槽位回收前取出的旧快照。调度线程取出任务后，通过原子操作把就绪状态改为运行中。迟到的唤醒无法让僵尸或已终止的任务重新运行。
+
+Browser 仍由调度线程选择本轮任务，等待所有通道返回后再分派。第 23 批将允许常驻 Worker 在授权范围内自行领取后续任务。
+
+在已发布的站点上运行调度回归。
+
+```sh
+python3 -B tests/browser/ready_queue.py "$WWWROOT" --arch aarch64 --vcpus 4 --chromium "$CHROME"
+```
+
+AArch64 覆盖 1、2、3、4 个 vCPU，i386 覆盖单核。每次运行分三批创建线程，每批 12 个线程各完成 12 次 futex 等待与唤醒，共 432 次。用例还检查 CPU 亲和性、线程身份、nice 值，以及 fork 前后的文件描述符上限和 umask。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -332,6 +348,6 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 优先推进[独立调度路线图](native-rust-roadmap.md#independent-browser-scheduling)。第 22 批统一 Rust 任务、等待和就绪队列。第 23 批让常驻 Worker 在授权范围内自行领取后续任务。
+1. 按[独立调度路线图](native-rust-roadmap.md#independent-browser-scheduling)推进第 23 批。复用 Native 的任务租约协议，验证 Worker 能在两次调度线程分派之间切换任务，并覆盖重复领取、过期租约、公平性和紧急停轮。
 2. 第 24 至 26 批依次接入 Rust 异步恢复、托管驱动服务、信号和定时器。第 27 批处理跨核内存失效和延迟回收。第 28 批去除常规停轮，保留检查点等必要的全局安全点。
 3. 暂缓第 21b 批的非整页、跨页定位读和共享偏移授权。恢复这项工作时要验证 lseek 竞争、短传输和多核在途 I/O 的真实快照恢复。

@@ -243,11 +243,17 @@ logical values and identities, never an FFI address or an allocator index.
 
 ## Native ready queue
 
-Each scheduler owns a Rust FIFO and a pool of reusable slot numbers.
+Native and Browser use the same [Rust queue](../Fiberish.Kernel/src/scheduler.rs).
+Each scheduler owns a FIFO and a pool of reusable slot numbers.
 [NativeReadyQueue](../Fiberish.Core/Core/KernelScheduler.Native.cs) holds one
 managed root per live slot. An old dequeue token can outlive TID reuse, so
 lookup always uses the slot and task reference. A waiting task can retain
 its token. The next wake marks it ready without duplicating the entry.
+Every token holds the task's atomic slot cell until removal or queue teardown.
+Rust checks both slot and admission generation before ordering a snapshot,
+so slot reuse invalidates stale input. After dequeue the owner claims a task
+with an atomic Ready-to-Running transition. Late wakes cannot revive zombie
+or terminated tasks.
 
 Before the first run, concurrent admissions and owner binding share a
 scheduler-local lock. Once bound, only the owner changes the queue.
@@ -256,6 +262,8 @@ current slice never places a second token on the queue. The owner lends
 a reusable buffer to Rust for ordering and CPU assignment. Mixed and i386
 cohorts remove selected positions in one pass, preserving skipped entries.
 Checkpoint restore discards provisional slots and rebuilds the saved order.
+Native also supports the separate worker leases described below. Browser
+still dispatches from the owner and joins all lanes at the end of the round.
 
 ## Direct vCPU entry
 

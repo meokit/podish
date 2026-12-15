@@ -112,9 +112,8 @@ binary is a CI dependency.
 
 The ABI audit is read-only and fail-closed. It checks the exact logical
 inventory of fingerprinted Wasm modules recorded in `audit_shared_browser.py`.
-Use `--smp` when auditing the default AArch64 and dual builds. These also include
-`System.Collections.Immutable` for [SMP](browser-smp.md). For single-core builds
-(`publish --no-smp`, i386-only or hot profiling), omit `--smp`.
+The [SMP](browser-smp.md) and single-core builds now share a Rust task registry
+and the same inventory. Existing invocations can still pass `--smp`.
 All must import one wasm32 shared memory (flags 3,
 maximum 65536 pages); the runtime owns env.memory with initial 8192 pages,
 and all WebCIL/R2R modules import webcil.memory with compatible minima.

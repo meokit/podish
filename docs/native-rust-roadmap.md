@@ -11,8 +11,10 @@ task-to-table registries, name lookup, directory caches, inode lifecycle,
 mount topology, inode page indices, shmem storage and open file descriptions
 with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
 dispatches eligible SVCs on the Worker whenever a parallel round runs.
-The managed scheduler still owns Browser admission, task registration,
-completion, VFS drivers and address-space changes.
+Rust stores task and process registrations, task status and the ready queue
+on both targets. The managed scheduler still initiates Browser admission,
+selects the tasks for each round and coordinates completion, VFS drivers
+and address-space changes.
 
 ## Browser progress
 
@@ -41,6 +43,7 @@ completion, VFS drivers and address-space changes.
 | 19 | [Native connection threads](../Fiberish.Kernel/src/silk_db/executor.rs) and [Browser volume workers](../Podish.Browser/frontend/public/podish-silk-worker.mjs) own SQLite from open to close. Queued flush and orphan removal submit whole transactions | Synchronous reads, namespace edits, inline transitions and shutdown wait for the same FIFO. SQLite requests still originate on the owner |
 | 20 | [Shared file mapping policy](../Fiberish.Kernel/src/mapped_io.rs) covers restartable page reads, msync and writeback ranges. [SilkFS](browser-rust-syscalls.md#共享文件映射和-msync) tracks dirty generations and queues range barriers. Native Unix Hostfs workers prefetch eligible mapped pages | The scheduler snapshots dirty mappings and installs pages. Hostfs writable shared faults, synchronous unmap and teardown can still occupy it |
 | 21a | [Browser AArch64 Worker submissions](browser-rust-syscalls.md#worker-提交整页定位读) reserve real per-volume tickets for aligned 4 KiB pread64 on external SilkFS files | The owner validates and adopts cold reads, dispatches OPFS, parks the task and copies out. Shared offsets, vectors, writes and mapped faults still enter through the owner |
+| 22 | [Shared task state and ready queues](browser-rust-syscalls.md#共享任务状态和就绪队列) use Rust for PID/TID lookup, wait generations, queue membership, priority inheritance, aging and CPU placement | The owner supplies scheduling inputs, holds managed references and claims dequeued tasks. Browser workers still join every round |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -58,7 +61,7 @@ to an asynchronous service and account for its CPU cost separately.
 
 | Batch | Deliverable | Evidence required |
 | --- | --- | --- |
-| 22 | Share Rust task and wait state, run queue membership, priority inheritance, aging and CPU placement across Browser and Native | Reject duplicate admission and stale generations. Exercise TID reuse, priority, affinity, repeated waits, exit and checkpoint queue order on both targets |
+| 22 (landed) | Share Rust task and wait state, run queue membership, priority inheritance, aging and CPU placement across Browser and Native | Reject duplicate admission and stale generations. Exercise TID reuse, priority, affinity, repeated waits, exit and checkpoint queue order on both targets |
 | 23 | Let resident Browser workers claim additional runnable tasks from bounded per-CPU queues, starting with the Native ready lease protocol | No simultaneous owners or stale claims. Show task switches without an intervening owner dispatch, fair service and prompt urgent stops |
 | 24 | Park and resume Rust syscall operations by task identity and wait generation | Race completion with park, signals and exit. Deliver the result once and allow independent guest work while I/O waits |
 | 25 | Queue managed driver calls to a host service with owned arguments and asynchronous replies | Stall one driver and show unrelated lanes still retire instructions. Check cancellation, saturation and shutdown |
