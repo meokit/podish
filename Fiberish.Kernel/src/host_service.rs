@@ -1,10 +1,11 @@
 //! Bounded per-session FIFO for managed host device drivers.
 //!
-//! Rust owns queue ordering, capacity, nonreusable tickets and the scalar
-//! ioctl arguments copied in from the caller. No guest or host pointer is
-//! retained: a guest address is only a `u64` scalar that the real managed
-//! driver validates at execution time. C# owns the managed file/task roots,
-//! driver invocation and ValueTask completion.
+//! `ServiceQueue` owns queue ordering, capacity, nonreusable tickets, queued
+//! cancellation and out-of-order active completion. `HostService` is the
+//! current single-active ABI adapter over the same core. No guest or host
+//! pointer is retained: a guest address is only a `u64` scalar that the real
+//! managed driver validates at execution time. C# owns the managed file/task
+//! roots, driver invocation and ValueTask completion.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -37,45 +38,102 @@ fn next_ticket() -> Option<i64> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Request {
-    ticket: i64,
     fd: i32,
     request: u32,
     arg: u64,
 }
 
-#[derive(Default)]
-pub struct HostService {
-    queued: VecDeque<Request>,
-    active: Option<Request>,
+// Bounded queue core shared by the single-active managed adapter and Rust
+// clients. Every operation runs under an exclusive caller borrow; storage is
+// reserved once at construction so no operation allocates.
+pub(crate) struct ServiceQueue<T: Copy> {
+    queued: VecDeque<(i64, T)>,
+    active: Vec<(i64, T)>,
     closed: bool,
 }
 
-impl HostService {
+impl<T: Copy> Default for ServiceQueue<T> {
+    fn default() -> Self {
+        Self {
+            queued: VecDeque::with_capacity(DEPTH),
+            active: Vec::with_capacity(DEPTH),
+            closed: false,
+        }
+    }
+}
+
+impl<T: Copy> ServiceQueue<T> {
     fn occupied(&self) -> usize {
-        self.queued.len() + usize::from(self.active.is_some())
+        self.queued.len() + self.active.len()
     }
 
+    // Accept one owned payload or reject it before any external side effect.
+    pub(crate) fn submit(&mut self, payload: T) -> Result<i64, i32> {
+        if self.closed {
+            return Err(CLOSED);
+        }
+        if self.occupied() >= DEPTH {
+            return Err(AGAIN);
+        }
+        let Some(ticket) = next_ticket() else {
+            return Err(OVERFLOW);
+        };
+        self.queued.push_back((ticket, payload));
+        Ok(ticket)
+    }
+
+    // Start the oldest queued entry while fewer than max_active calls are
+    // outstanding. Active calls stay tracked until complete().
+    pub(crate) fn start(&mut self, max_active: usize) -> Option<(i64, T)> {
+        if self.closed || self.active.len() >= max_active.min(DEPTH) {
+            return None;
+        }
+        let entry = self.queued.pop_front()?;
+        self.active.push(entry);
+        Some(entry)
+    }
+
+    // Cancel only a queued entry; an active call already has an external side
+    // effect and must complete through complete().
+    pub(crate) fn cancel(&mut self, ticket: i64) -> Option<T> {
+        let index = self.queued.iter().position(|(id, _)| *id == ticket)?;
+        self.queued.remove(index).map(|(_, payload)| payload)
+    }
+
+    // Release any active ticket exactly once, in any order. Late, duplicate and
+    // foreign tickets are ignored.
+    pub(crate) fn complete(&mut self, ticket: i64) -> Option<T> {
+        let index = self.active.iter().position(|(id, _)| *id == ticket)?;
+        Some(self.active.swap_remove(index).1)
+    }
+
+    // Reject new submissions and starts and drop queued entries. Active calls
+    // remain until completed so their accepted side effects are not lost.
+    pub(crate) fn close(&mut self) -> usize {
+        self.closed = true;
+        let dropped = self.queued.len();
+        self.queued.clear();
+        dropped
+    }
+}
+
+#[derive(Default)]
+pub struct HostService {
+    queue: ServiceQueue<Request>,
+}
+
+impl HostService {
     // Accept one owned scalar ioctl request or reject it before any managed
     // driver side effect can be scheduled.
     pub(crate) fn submit(&mut self, fd: i32, request: u32, arg: u64, out_ticket: &mut i64) -> i32 {
         *out_ticket = 0;
-        if self.closed {
-            return CLOSED;
+        match self.queue.submit(Request { fd, request, arg }) {
+            Ok(ticket) => {
+                *out_ticket = ticket;
+                0
+            }
+            Err(error) => error,
         }
-        if self.occupied() >= DEPTH {
-            return AGAIN;
-        }
-        let Some(ticket) = next_ticket() else {
-            return OVERFLOW;
-        };
-        self.queued.push_back(Request {
-            ticket,
-            fd,
-            request,
-            arg,
-        });
-        *out_ticket = ticket;
-        0
     }
 
     // Start the oldest accepted operation only when no other driver call is
@@ -92,14 +150,10 @@ impl HostService {
         *out_fd = 0;
         *out_request = 0;
         *out_arg = 0;
-        if self.closed || self.active.is_some() {
-            return 0;
-        }
-        let Some(request) = self.queued.pop_front() else {
+        let Some((ticket, request)) = self.queue.start(1) else {
             return 0;
         };
-        self.active = Some(request);
-        *out_ticket = request.ticket;
+        *out_ticket = ticket;
         *out_fd = request.fd;
         *out_request = request.request;
         *out_arg = request.arg;
@@ -109,34 +163,20 @@ impl HostService {
     // Cancel a request that has not started yet. An active call has already
     // dispatched its side effect and must complete through complete().
     pub(crate) fn cancel(&mut self, ticket: i64) -> i32 {
-        if ticket <= 0 {
-            return 0;
-        }
-        let Some(index) = self.queued.iter().position(|r| r.ticket == ticket) else {
-            return 0;
-        };
-        self.queued.remove(index);
-        1
+        i32::from(self.queue.cancel(ticket).is_some())
     }
 
     // Release the single active ticket exactly once. A late or duplicate
     // completion for a stale ticket is ignored.
     pub(crate) fn complete(&mut self, ticket: i64) -> i32 {
-        if ticket <= 0 || self.active.as_ref().map(|r| r.ticket) != Some(ticket) {
-            return 0;
-        }
-        self.active = None;
-        1
+        i32::from(self.queue.complete(ticket).is_some())
     }
 
     // Close rejects new submissions and drops every queued request. An
     // already active call still completes through complete() so its accepted
     // side effect is not lost.
     pub(crate) fn close(&mut self) -> i32 {
-        let dropped = self.queued.len() as i32;
-        self.closed = true;
-        self.queued.clear();
-        dropped
+        self.queue.close() as i32
     }
 }
 
@@ -190,7 +230,9 @@ pub extern "C" fn fk_host_service_close(service: &mut HostService) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     fn start(service: &mut HostService) -> Option<(i64, i32, u32, u64)> {
         let (mut ticket, mut fd, mut request, mut arg) = (0, 0, 0, 0);
@@ -323,52 +365,271 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_cancel_and_start_never_lose_an_accepted_request() {
-        let service = Arc::new(Mutex::new(HostService::default()));
-        for iteration in 0..500 {
-            let ticket = {
-                let mut guard = service.lock().unwrap();
-                let mut ticket = 0;
-                assert_eq!(guard.submit(iteration, 1, 2, &mut ticket), 0);
-                ticket
-            };
-            // A second queued entry makes cancellation of a non-head entry
-            // observable without changing the active/queue invariant.
-            let barrier = Barrier::new(2);
-            let (canceled, started) = std::thread::scope(|scope| {
-                let canceler = {
-                    let service = service.clone();
-                    let barrier = &barrier;
-                    scope.spawn(move || {
-                        barrier.wait();
-                        service.lock().unwrap().cancel(ticket)
-                    })
-                };
-                let starter = {
-                    let service = service.clone();
-                    let barrier = &barrier;
-                    scope.spawn(move || {
-                        barrier.wait();
-                        let (mut id, mut fd, mut request, mut arg) = (0, 0, 0, 0);
-                        let rc =
-                            service
-                                .lock()
-                                .unwrap()
-                                .next(&mut id, &mut fd, &mut request, &mut arg);
-                        (rc, id)
-                    })
-                };
-                (canceler.join().unwrap(), starter.join().unwrap())
-            });
-            let (rc, started_ticket) = started;
-            assert_eq!(canceled + rc, 1, "exactly one owner resolves the ticket");
-            let mut guard = service.lock().unwrap();
-            if rc == 1 {
-                assert_eq!(started_ticket, ticket);
-                assert_eq!(guard.complete(started_ticket), 1);
-            }
-            let (mut next_id, mut fd, mut request, mut arg) = (0, 0, 0, 0);
-            assert_eq!(guard.next(&mut next_id, &mut fd, &mut request, &mut arg), 0);
+    fn multiple_outstanding_start_and_complete_out_of_order() {
+        let mut queue = ServiceQueue::<u32>::default();
+        let a = queue.submit(10).unwrap();
+        let b = queue.submit(20).unwrap();
+        let c = queue.submit(30).unwrap();
+        assert_eq!(queue.start(2), Some((a, 10)));
+        assert_eq!(queue.start(2), Some((b, 20)));
+        assert_eq!(queue.start(2), None, "max_active bounds starts");
+        assert_eq!(queue.complete(b), Some(20));
+        assert_eq!(queue.complete(b), None, "duplicate completion is ignored");
+        assert_eq!(queue.start(2), Some((c, 30)));
+        assert_eq!(queue.complete(c), Some(30));
+        assert_eq!(queue.complete(a), Some(10), "held oldest completes late");
+        assert_eq!(queue.complete(a), None);
+
+        let d = queue.submit(40).unwrap();
+        assert_eq!(queue.start(0), None, "zero max_active never starts");
+        assert_eq!(queue.start(1), Some((d, 40)));
+        assert_eq!(queue.complete(d), Some(40));
+    }
+
+    #[test]
+    fn mixed_queued_active_saturation_and_cancellation() {
+        let mut queue = ServiceQueue::<u32>::default();
+        let mut tickets = Vec::new();
+        for payload in 0..DEPTH as u32 {
+            tickets.push((queue.submit(payload).unwrap(), payload));
         }
+        assert_eq!(queue.start(2), Some(tickets[0]));
+        assert_eq!(queue.start(2), Some(tickets[1]));
+        assert_eq!(
+            queue.submit(99),
+            Err(AGAIN),
+            "active and queued share DEPTH"
+        );
+
+        assert_eq!(
+            queue.cancel(tickets[0].0),
+            None,
+            "active call cannot be canceled"
+        );
+        let canceled = tickets[5];
+        assert_eq!(queue.cancel(canceled.0), Some(canceled.1));
+        assert_eq!(queue.cancel(canceled.0), None);
+
+        let replacement = queue.submit(100).unwrap();
+        assert!(replacement > tickets.last().unwrap().0);
+        assert_eq!(queue.submit(101), Err(AGAIN));
+        assert_eq!(queue.complete(tickets[1].0), Some(tickets[1].1));
+        assert_eq!(queue.complete(tickets[1].0), None);
+        for ticket in &tickets[2..=4] {
+            assert_eq!(queue.start(2), Some(*ticket));
+            assert_eq!(queue.complete(ticket.0), Some(ticket.1));
+        }
+        assert_eq!(
+            queue.start(2),
+            Some(tickets[6]),
+            "FIFO skips canceled entry"
+        );
+        assert_eq!(queue.complete(tickets[6].0), Some(tickets[6].1));
+        assert_eq!(queue.complete(tickets[0].0), Some(tickets[0].1));
+        assert_eq!(queue.complete(canceled.0), None, "canceled ticket is stale");
+        for (ticket, payload) in tickets[7..]
+            .iter()
+            .copied()
+            .chain(std::iter::once((replacement, 100)))
+        {
+            assert_eq!(queue.start(1), Some((ticket, payload)));
+            assert_eq!(queue.complete(ticket), Some(payload));
+        }
+        assert_eq!(queue.start(1), None);
+    }
+
+    #[test]
+    fn close_drops_queued_preserves_active_and_rejects_new_work() {
+        let mut queue = ServiceQueue::<u32>::default();
+        let a = queue.submit(1).unwrap();
+        let b = queue.submit(2).unwrap();
+        let c = queue.submit(3).unwrap();
+        assert_eq!(queue.start(2), Some((a, 1)));
+        assert_eq!(queue.start(2), Some((b, 2)));
+        assert_eq!(queue.close(), 1, "drops only queued work");
+        assert_eq!(queue.close(), 0);
+        assert_eq!(queue.submit(4), Err(CLOSED));
+        assert_eq!(queue.start(1), None);
+        assert_eq!(queue.cancel(c), None, "queued ticket is gone after close");
+        assert_eq!(queue.complete(a), Some(1));
+        assert_eq!(queue.complete(b), Some(2));
+        assert_eq!(queue.complete(a), None);
+        assert_eq!(queue.complete(b), None);
+        assert_eq!(queue.complete(c), None, "late queued ticket is stale");
+    }
+
+    #[test]
+    fn foreign_tickets_are_rejected_between_live_queues() {
+        let mut first = ServiceQueue::<u32>::default();
+        let mut second = ServiceQueue::<u32>::default();
+        let first_active = first.submit(10).unwrap();
+        let first_queued = first.submit(11).unwrap();
+        let second_active = second.submit(20).unwrap();
+        let second_queued = second.submit(21).unwrap();
+        assert_eq!(first.start(1), Some((first_active, 10)));
+        assert_eq!(second.start(1), Some((second_active, 20)));
+
+        for (queue, active, queued) in [
+            (&mut first, second_active, second_queued),
+            (&mut second, first_active, first_queued),
+        ] {
+            assert_eq!(queue.cancel(active), None);
+            assert_eq!(queue.cancel(queued), None);
+            assert_eq!(queue.complete(active), None);
+            assert_eq!(queue.complete(queued), None);
+        }
+        assert_eq!(first.complete(first_queued), None, "queued cannot complete");
+        assert_eq!(second.cancel(second_active), None, "active cannot cancel");
+
+        assert_eq!(first.complete(first_active), Some(10));
+        assert_eq!(first.cancel(first_queued), Some(11));
+        assert_eq!(second.complete(second_active), Some(20));
+        assert_eq!(second.cancel(second_queued), Some(21));
+        assert_eq!(first.start(1), None);
+        assert_eq!(second.start(1), None);
+    }
+
+    #[test]
+    fn full_depth_starts_with_unbounded_limit_and_drains_reverse_through_close() {
+        let mut queue = ServiceQueue::<u32>::default();
+        let queued_capacity = queue.queued.capacity();
+        let active_capacity = queue.active.capacity();
+        let mut tickets = Vec::new();
+        for payload in 0..DEPTH as u32 {
+            tickets.push((queue.submit(payload).unwrap(), payload));
+        }
+        assert_eq!(queue.submit(999), Err(AGAIN));
+        let mut active = Vec::new();
+        while let Some(entry) = queue.start(usize::MAX) {
+            active.push(entry);
+        }
+        assert_eq!(active, tickets);
+        assert_eq!(queue.start(usize::MAX), None);
+        assert_eq!(
+            queue.submit(999),
+            Err(AGAIN),
+            "active calls still occupy DEPTH"
+        );
+
+        let (last_ticket, last_payload) = active.pop().unwrap();
+        assert_eq!(queue.complete(last_ticket), Some(last_payload));
+        let replacement = queue.submit(999).unwrap();
+        assert!(replacement > tickets.last().unwrap().0);
+        assert_eq!(queue.close(), 1, "drops the released queued replacement");
+        assert_eq!(queue.submit(1000), Err(CLOSED));
+        assert_eq!(queue.start(1), None);
+        for (ticket, payload) in active.into_iter().rev() {
+            assert_eq!(queue.complete(ticket), Some(payload));
+            assert_eq!(queue.complete(ticket), None, "completed ticket stays stale");
+        }
+        assert_eq!(queue.complete(replacement), None, "dropped ticket is stale");
+        assert_eq!(queue.close(), 0);
+        assert_eq!(queue.queued.len(), 0);
+        assert_eq!(queue.active.len(), 0);
+        assert_eq!(
+            queue.queued.capacity(),
+            queued_capacity,
+            "queued storage stays preallocated"
+        );
+        assert_eq!(
+            queue.active.capacity(),
+            active_capacity,
+            "active storage stays preallocated"
+        );
+    }
+
+    #[test]
+    fn cross_thread_start_and_cancel_resolve_each_ticket_once() {
+        const WATCHDOG: Duration = Duration::from_secs(10);
+        let service = Mutex::new(ServiceQueue::<u32>::default());
+        std::thread::scope(|scope| {
+            let service = &service;
+            let (cancel_tx, cancel_rx) = mpsc::sync_channel::<i64>(1);
+            let (start_tx, start_rx) = mpsc::sync_channel::<()>(1);
+            let (cancel_done_tx, cancel_done_rx) = mpsc::sync_channel::<Option<u32>>(1);
+            let (start_done_tx, start_done_rx) = mpsc::sync_channel::<Option<(i64, u32)>>(1);
+            let (cancel_ready_tx, cancel_ready_rx) = mpsc::sync_channel::<()>(1);
+            let (start_ready_tx, start_ready_rx) = mpsc::sync_channel::<()>(1);
+
+            scope.spawn(move || {
+                if cancel_ready_tx.try_send(()).is_err() {
+                    return;
+                }
+                loop {
+                    match cancel_rx.recv_timeout(WATCHDOG) {
+                        Ok(ticket) => {
+                            let canceled = service.lock().unwrap().cancel(ticket);
+                            if cancel_done_tx.try_send(canceled).is_err() {
+                                return;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => panic!("cancel worker timed out"),
+                    }
+                }
+            });
+            scope.spawn(move || {
+                if start_ready_tx.try_send(()).is_err() {
+                    return;
+                }
+                loop {
+                    match start_rx.recv_timeout(WATCHDOG) {
+                        Ok(()) => {
+                            let started = service.lock().unwrap().start(1);
+                            if start_done_tx.try_send(started).is_err() {
+                                return;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => panic!("start worker timed out"),
+                    }
+                }
+            });
+
+            cancel_ready_rx
+                .recv_timeout(WATCHDOG)
+                .expect("cancel worker must become ready");
+            start_ready_rx
+                .recv_timeout(WATCHDOG)
+                .expect("start worker must become ready");
+            for iteration in 0..16u32 {
+                let ticket = service.lock().unwrap().submit(iteration).unwrap();
+                // Hold the mutex across both nonblocking command sends so the
+                // workers race for a common start after both commands are queued.
+                let guard = service.lock().unwrap();
+                cancel_tx
+                    .try_send(ticket)
+                    .expect("cancel worker must accept the ticket");
+                start_tx
+                    .try_send(())
+                    .expect("start worker must accept the start");
+                drop(guard);
+
+                let canceled = cancel_done_rx
+                    .recv_timeout(WATCHDOG)
+                    .expect("cancel worker result");
+                let started = start_done_rx
+                    .recv_timeout(WATCHDOG)
+                    .expect("start worker result");
+                match (canceled, started) {
+                    (Some(payload), None) => {
+                        assert_eq!(payload, iteration);
+                        assert_eq!(
+                            service.lock().unwrap().complete(ticket),
+                            None,
+                            "canceled ticket cannot complete"
+                        );
+                    }
+                    (None, Some((id, payload))) => {
+                        assert_eq!(id, ticket);
+                        assert_eq!(payload, iteration);
+                        assert_eq!(service.lock().unwrap().complete(id), Some(iteration));
+                        assert_eq!(service.lock().unwrap().complete(id), None);
+                    }
+                    other => panic!("exactly one owner must resolve the ticket: {other:?}"),
+                }
+                assert_eq!(service.lock().unwrap().start(1), None);
+            }
+        });
     }
 }

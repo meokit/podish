@@ -201,6 +201,14 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 [Chrome 测试](../tests/browser/smp/dispatch_probe.rs)中，lane 0 在第一次回调向最高编号的 lane 依次发送调试、抢占和调试请求，第二次回调检查目标仍在执行。目标在其他 lane 完成后读取合并的原因。线程结束后，测试检查执行已结束且旧票据不再接受请求。该测试沿用上面的 B30 命令。生产 guest 仍使用共享轮次停止字。
 
+### B33a 宿主请求的启动与完成
+
+[Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。
+
+排队中的请求可直接取消。关闭队列会丢弃未启动的请求，已启动的请求继续占用名额，直到收到完成通知。队列满时提交返回 `-EAGAIN`。按任务等待空余名额和缓冲区字节额度仍待接入。
+
+现有 `fk_host_service_next` 调用 `start(1)`，[C# 服务泵](../Fiberish.Core/Core/KernelScheduler.HostService.cs)仍按单请求运行。多请求测试覆盖 Rust 队列本身，可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib host_service::tests` 复现。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
