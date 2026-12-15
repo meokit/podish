@@ -66,6 +66,28 @@ typedef struct FkTlbApiV1 {
     int32_t (*read_since)(const void*, const FkTlbCursorV1* from, uint32_t* pages, size_t capacity, FkTlbReadV1* out);
 } FkTlbApiV1;
 
+// libfibercpu-private installation for the linked Rust table. The caller must
+// pass an aligned pointer to a readable 8-byte header (version, size); null or
+// misaligned pointers are rejected before any access. Only when version and
+// size match is the full live, immutable, initialized table required and read.
+// The table is then validated completely, copied into immutable image storage
+// with one struct assignment, and published once. X86_SetTlbApiV1 returns 1
+// for the first successful install or for reinstall of an identical table
+// (including an equal table at another address), otherwise 0 without changing
+// state: null, misaligned, wrong version or size, any null callback, or any
+// replacement table even after all logs are gone. No callback runs during
+// installation, and the callback code must stay live until teardown.
+// X86_TlbApiInstalled returns 1 once installed and 0 before that. There is no
+// uninstall.
+#ifdef __cplusplus
+extern "C" {
+#endif
+int32_t X86_SetTlbApiV1(const FkTlbApiV1* api);
+int32_t X86_TlbApiInstalled(void);
+#ifdef __cplusplus
+}
+#endif
+
 #ifdef __cplusplus
 static_assert(std::is_standard_layout_v<FkTlbCursorV1>);
 static_assert(std::is_standard_layout_v<FkTlbReadV1>);

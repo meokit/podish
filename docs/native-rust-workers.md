@@ -239,7 +239,7 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 生产代码目前仍使用 [MmuCore 的 C++ 环形日志](../libfibercpu/src/mem/mmu.h)。切换前保留现有映射写入限制。日志只负责发布失效记录，页表写入准入、跨地址空间别名和旧页面回收仍需分别验证。
 
-**链接与初始化。** [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)已提供带版本和大小的 C 函数表。下一步由宿主在首次创建 `MmuCore` 前安装，C++ 校验并保存表，之后拒绝替换。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，表及其代码的生命周期须覆盖所有核心。
+**链接与初始化。** [现有 Rust 归档](../Fiberish.Netstack/Cargo.toml)已提供带版本和大小的 C 函数表，`libfibercpu` 已提供安装入口。各宿主仍需在首次创建 `MmuCore` 前完成安装。创建失败、表缺失或版本不符时，禁止启动依赖该表的引擎。回调直接进入 Rust，回调代码的生命周期须覆盖所有核心。
 
 - Native 动态库分别加载 `fibercpu` 和 `fiberish_netstack`。可沿用 [传入 Rust 入口地址](../Fiberish.Core/Core/Engine.AArch64Smp.cs) 的做法，安装入口须覆盖单核、i386 和 AArch64。
 - [NativeAOT](../Podish.Cli/Podish.Cli.csproj)、[Browser](../Podish.Browser/Podish.Browser.csproj) 和 [Browser SMP 探针](../tests/browser/smp/Probe.csproj) 已链接两个归档。每个进程或 Wasm 实例只保留一份 Rust 内核。
@@ -270,6 +270,12 @@ Fiberish.Netstack/target/release/tlb_api_test
 ```
 
 [Chrome 探针](../tests/browser/smp/run.py)每次启动须恰好输出一条 `[b32] tlb api v1 ok`。目前只有测试调用该表，生产引擎尚未安装它。数据页访问权限仍需在引擎接入后按 B32e 验证。
+
+### B32i 安装函数表与管理日志句柄
+
+[安装入口](../libfibercpu/src/mem/tlb_bridge.cpp) `X86_SetTlbApiV1` 先校验地址和 8 字节表头。版本和大小匹配后，调用方须提供完整、只读且已初始化的表。入口检查六个函数指针，在锁内复制一次并发布。首次安装和按字段相同的重复安装返回 1，替换或无效输入返回 0，已发布的表保持不变。宿主可通过 `X86_TlbApiInstalled` 查询安装状态。CPU 动态库无需直接链接 Rust 入口。
+
+[RuntimeTlbLog](../libfibercpu/src/mem/tlb_bridge.h) 实例独占一个日志句柄，禁止复制或移动。构造时表缺失或创建失败的实例一直无效，后续安装不会补建句柄。调用方需先结束所有并发读写，再销毁实例。发布操作不推进本地读取游标。把实例放入 `MmuCore` 并替换原有环形日志仍待完成。
 
 ### B33a 宿主请求的启动与完成
 
