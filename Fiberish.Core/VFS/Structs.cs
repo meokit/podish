@@ -2234,71 +2234,6 @@ public abstract class MappingBackedInode : Inode
 
     public virtual FilePageIdentity GetFilePageIdentity(uint pageIndex) => new(SuperBlock?.Dev ?? 0, Ino, pageIndex);
 
-    protected ValueTask<int> FlushBlockingHostOperationAsync(FiberTask? task, SafeFileHandle? handle,
-        string operationName, Func<int> flushOperation, Func<Exception, int> mapException)
-    {
-        if (OperatingSystem.IsBrowser() || task == null)
-            return ValueTask.FromResult(flushOperation());
-
-        var schedulerThreadId = task.CommonKernel.OwnerThreadId;
-        if (schedulerThreadId == 0 || schedulerThreadId != Environment.CurrentManagedThreadId)
-            return ValueTask.FromResult(flushOperation());
-
-        if (handle == null)
-            return ValueTask.FromResult(flushOperation());
-
-        var addRefSucceeded = false;
-        try
-        {
-            handle.DangerousAddRef(ref addRefSucceeded);
-        }
-        catch (Exception ex)
-        {
-            return ValueTask.FromResult(mapException(ex));
-        }
-
-        if (!addRefSucceeded)
-            return ValueTask.FromResult(-(int)Errno.EIO);
-
-        var releasePending = 1;
-
-        void ReleaseHandleOnce()
-        {
-            if (Interlocked.Exchange(ref releasePending, 0) == 0)
-                return;
-            handle.DangerousRelease();
-        }
-
-        return AwaitFlushAsync();
-
-        async ValueTask<int> AwaitFlushAsync()
-        {
-            try
-            {
-                return await new BlockingHostOperationAwaitable(task, operationName, () =>
-                {
-                    try
-                    {
-                        return flushOperation();
-                    }
-                    catch (Exception ex)
-                    {
-                        return mapException(ex);
-                    }
-                    finally
-                    {
-                        ReleaseHandleOnce();
-                    }
-                });
-            }
-            catch
-            {
-                ReleaseHandleOnce();
-                throw;
-            }
-        }
-    }
-
     protected virtual SafeFileHandle? GetOpenHandle(LinuxFile? linuxFile)
     {
         return linuxFile?.PrivateData as SafeFileHandle;
@@ -2329,20 +2264,6 @@ public abstract class MappingBackedInode : Inode
             FlushHandleToDisk(handle);
 
         return flushMetadata ? FlushDeferredMetadata(linuxFile) : 0;
-    }
-
-    protected ValueTask<int> FlushWritebackToDurableCoreAsync(LinuxFile? linuxFile, FiberTask? task,
-        string operationName, bool flushMetadata, Func<Exception, int> mapException)
-    {
-        var handle = GetOpenHandle(linuxFile);
-        return FlushBlockingHostOperationAsync(task, handle, operationName, () =>
-        {
-            if (!FlushMappedWindowsToBacking())
-                return -(int)Errno.EIO;
-            if (handle != null)
-                FlushHandleToDisk(handle);
-            return flushMetadata ? FlushDeferredMetadata(linuxFile) : 0;
-        }, mapException);
     }
 
     private static int GetBatchInsertCapacity(int currentCount, int additionalEntries)
@@ -3407,13 +3328,14 @@ public abstract class MappingBackedInode : Inode
     {
     }
 
+    protected virtual bool UseAsyncVectorRead(FiberTask task) => SupportsAsyncRead;
     protected virtual bool UseHostBufferVectorRead => false;
     protected virtual bool UseHostBufferVectorWrite => false;
 
     public override ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
         long offset, int flags)
     {
-        if (SupportsAsyncRead && task != null)
+        if (task != null && UseAsyncVectorRead(task))
             return ReadVAsync(engine, file, task, iovs, offset, flags);
         if (UseHostBufferVectorRead || (OperatingSystem.IsBrowser() && task != null))
             return ReadVViaHostBuffer(engine, file, task, iovs, offset, flags);

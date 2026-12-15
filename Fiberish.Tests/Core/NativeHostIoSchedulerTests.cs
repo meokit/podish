@@ -1,3 +1,4 @@
+#if FIBER_NATIVE_KERNEL
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.X86.Native;
@@ -5,12 +6,15 @@ using Xunit;
 
 namespace Fiberish.Tests.Core;
 
-public class BlockingHostOperationAwaitableTests
+[Collection("BrowserSchedulerHost")]
+public class NativeHostIoSchedulerTests
 {
     [Fact(Timeout = 5000)]
-    public void BlockingHostOperationAwaitable_CompletionResumesOnSchedulerThread()
+    public void NativeHostIo_CompletionResumesOnSchedulerThread()
     {
-        var scheduler = new KernelScheduler();
+        using var scheduler = new KernelScheduler();
+        using var transport = new NativeHostIoTransport();
+        using var queue = new HostIoQueue(transport);
         var process = TestRuntimeFactory.CreateProcess(900);
         scheduler.RegisterProcess(process);
         var task = new FiberTask(901, process, new MockEngine(), scheduler);
@@ -20,7 +24,8 @@ public class BlockingHostOperationAwaitableTests
 
         async void Entry()
         {
-            result = await new BlockingHostOperationAwaitable(task, "test", () => 0);
+            result = await queue.ExecuteAsync(task, HostIoOperation.Flush, 1, 0, default, default,
+                nativeOperation: (_, _) => 0);
             resumedOnSchedulerThread = scheduler.IsSchedulerThread;
             task.Exited = true;
             task.Status = FiberTaskStatus.Terminated;
@@ -35,9 +40,11 @@ public class BlockingHostOperationAwaitableTests
     }
 
     [Fact(Timeout = 5000)]
-    public void BlockingHostOperationAwaitable_SignalInterruptsWait_AndLateCompletionDoesNotDoubleResume()
+    public void NativeHostIo_SignalInterruptsWait_AndLateCompletionDoesNotDoubleResume()
     {
-        var scheduler = new KernelScheduler();
+        using var scheduler = new KernelScheduler();
+        using var transport = new NativeHostIoTransport();
+        using var queue = new HostIoQueue(transport);
         var process = TestRuntimeFactory.CreateProcess(910);
         scheduler.RegisterProcess(process);
         var task = new FiberTask(911, process, new MockEngine(), scheduler);
@@ -49,15 +56,16 @@ public class BlockingHostOperationAwaitableTests
 
         async void Entry()
         {
-            result = await new BlockingHostOperationAwaitable(task, "test", () =>
-            {
-                workerStarted.Set();
-                // Post from the worker instead of racing a 1 ms timer against
-                // ThreadPool startup. The worker must exist before interruption.
-                scheduler.ScheduleFromAnyThread(() => task.PostSignal((int)Signal.SIGUSR1), task);
-                workerRelease.Wait();
-                return 0;
-            });
+            result = await queue.ExecuteAsync(task, HostIoOperation.Read, 1, 0, default, new byte[1],
+                nativeOperation: (_, _) =>
+                {
+                    workerStarted.Set();
+                    // Post from the worker instead of racing a 1 ms timer against
+                    // worker startup. The worker must exist before interruption.
+                    scheduler.ScheduleFromAnyThread(() => task.PostSignal((int)Signal.SIGUSR1), task);
+                    if (!workerRelease.Wait(3000)) return -(int)Errno.EIO;
+                    return 0;
+                });
             Interlocked.Increment(ref resumed);
             workerRelease.Set();
             task.Exited = true;
@@ -68,15 +76,19 @@ public class BlockingHostOperationAwaitableTests
         scheduler.RegisterTask(task);
         scheduler.Run(1000);
 
+        workerRelease.Set();
+        transport.Drain();
         Assert.True(workerStarted.IsSet);
         Assert.Equal(-(int)Errno.ERESTARTSYS, result);
         Assert.Equal(1, Volatile.Read(ref resumed));
     }
 
     [Fact(Timeout = 5000)]
-    public void BlockingHostOperationAwaitable_TaskRetirementCancelsPendingWait()
+    public void NativeHostIo_TaskRetirementCancelsPendingWait()
     {
-        var scheduler = new KernelScheduler();
+        using var scheduler = new KernelScheduler();
+        using var transport = new NativeHostIoTransport();
+        using var queue = new HostIoQueue(transport);
         var process = TestRuntimeFactory.CreateProcess(920);
         scheduler.RegisterProcess(process);
         var task = new FiberTask(921, process, new MockEngine(), scheduler);
@@ -85,18 +97,20 @@ public class BlockingHostOperationAwaitableTests
         using var workerRelease = new ManualResetEventSlim(false);
         var resumed = 0;
 
-        var awaiter = new BlockingHostOperationAwaitable(task, "test", () =>
-        {
-            workerStarted.Set();
-            workerRelease.Wait();
-            return 0;
-        }).GetAwaiter();
+        var awaiter = queue.ExecuteAsync(task, HostIoOperation.Read, 1, 0, default, new byte[1],
+            nativeOperation: (_, _) =>
+            {
+                workerStarted.Set();
+                if (!workerRelease.Wait(3000)) return -(int)Errno.EIO;
+                return 0;
+            }).GetAwaiter();
 
         awaiter.OnCompleted(() => Interlocked.Increment(ref resumed));
         Assert.True(workerStarted.Wait(1000), "Worker did not start in time.");
 
         scheduler.DetachTask(task);
         workerRelease.Set();
+        transport.Drain();
         scheduler.Run(100);
 
         Assert.Equal(0, Volatile.Read(ref resumed));
@@ -130,3 +144,4 @@ public class BlockingHostOperationAwaitableTests
         }
     }
 }
+#endif

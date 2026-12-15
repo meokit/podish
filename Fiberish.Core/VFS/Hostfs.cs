@@ -32,7 +32,7 @@ public class Hostfs : FileSystem
     }
 }
 
-public class HostSuperBlock : SuperBlock, IDentryCacheDropper
+public partial class HostSuperBlock : SuperBlock, IDentryCacheDropper
 {
     internal const string WindowsDeletedNamePrefix = ".__podish_deleted__.";
 
@@ -404,6 +404,9 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
 
     protected override void Shutdown()
     {
+#if FIBER_NATIVE_KERNEL
+        ShutdownNativeIo();
+#endif
         base.Shutdown();
         lock (Lock)
         {
@@ -1562,6 +1565,13 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
                     _leaseCount--;
             }
         }
+
+#if FIBER_NATIVE_KERNEL
+        public string CurrentPath
+        {
+            get { lock (_gate) return _path; }
+        }
+#endif
 
         public SafeFileHandle? GetReadHandle()
         {
@@ -3108,38 +3118,13 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    protected internal override async ValueTask<int> FlushWritebackToDurableAsync(LinuxFile? linuxFile,
+    protected internal override ValueTask<int> FlushWritebackToDurableAsync(LinuxFile? linuxFile,
         FiberTask? task)
     {
-        if (!OperatingSystem.IsWindows())
-            return await FlushWritebackToDurableCoreAsync(linuxFile, task, "hostfs.FlushToDisk", false,
-                ex => MapHostException(ex));
-
-        SafeFileHandle? handle;
-        try
-        {
-            handle = OpenTransientFlushHandle(linuxFile);
-        }
-        catch (Exception ex)
-        {
-            return MapHostException(ex);
-        }
-
-        return await FlushBlockingHostOperationAsync(task, handle, "hostfs.FlushToDisk", () =>
-        {
-            try
-            {
-                if (!FlushMappedWindowsToBacking())
-                    return -(int)Errno.EIO;
-                if (handle != null)
-                    FlushHandleToDiskInternal(handle);
-                return 0;
-            }
-            finally
-            {
-                handle?.Dispose();
-            }
-        }, ex => MapHostException(ex));
+#if FIBER_NATIVE_KERNEL
+        if (task != null && CanQueueIo(task)) return QueueDurableFlushAsync(task, linuxFile);
+#endif
+        return ValueTask.FromResult(FlushWritebackToDurable(linuxFile));
     }
 
     private static void FlushHandleToDiskInternal(SafeFileHandle handle)
@@ -3721,6 +3706,7 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
 
     protected override int AopsSetPageDirty(long pageIndex)
     {
+        InvalidateAsyncMappingReads();
         lock (_dirtyPageLock)
         {
             _dirtyPageIndexes.Add(pageIndex);
@@ -3736,6 +3722,7 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
 
     protected internal override int TruncateWithContextCore(long length, in FileMutationContext context)
     {
+        InvalidateAsyncMappingReads();
         var previousSize = CachedSizeForShrinkCoordinator;
         var resizeScope = ProcessAddressSpaceSync.SuspendHostMappedFileViewsForResize(this, context);
         var finalSize = previousSize;

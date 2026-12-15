@@ -64,6 +64,135 @@ public class HostfsPageCacheWritebackTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public void QueuedHandle_RetainsOriginalObjectAcrossLastCloseAndNameReuse()
+    {
+        if (OperatingSystem.IsWindows()) return; // Windows opens identity-checked transient handles.
+        var root = Directory.CreateTempSubdirectory("hostfs-queued-handle-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "original");
+            File.WriteAllText(path, "old");
+            var sb = new HostSuperBlock(new FileSystemType { Name = "hostfs" }, root.FullName,
+                HostfsMountOptions.Parse("rw"), memoryContext: _runtime.MemoryContext);
+            sb.Root = sb.GetDentry(root.FullName, FsName.Empty, null)!;
+            var entry = sb.Root.Inode!.Lookup("original")!;
+            var inode = Assert.IsType<HostInode>(entry.Inode);
+            var file = new LinuxFile(entry, FileFlags.O_RDWR, null);
+            HostInode.HostHandleLease lease;
+            using (file)
+                lease = Assert.IsType<HostInode.HostHandleLease>(inode.HoldOpenHandle(file, writable: true));
+            var handle = lease.Handle;
+            using (lease)
+            {
+                Assert.True(file.IsClosed);
+                File.Delete(path);
+                File.WriteAllText(path, "new");
+                Span<byte> bytes = stackalloc byte[3];
+                Assert.Equal(3, RandomAccess.Read(handle, bytes, 0));
+                Assert.True(bytes.SequenceEqual("old"u8));
+                RandomAccess.FlushToDisk(handle);
+            }
+            Assert.True(handle.IsClosed);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact(Timeout = 10000)]
+    public async Task QueuedFlush_IndependentFileCanFinishOnReusedDescriptorBeforeOriginalFlush()
+    {
+        var root = Directory.CreateTempSubdirectory("hostfs-queued-flush-");
+        File.WriteAllText(Path.Combine(root.FullName, "first"), "old");
+        File.WriteAllText(Path.Combine(root.FullName, "second"), "new");
+        using var engine = _runtime.CreateEngine();
+        using var peer = _runtime.CreateEngine();
+        var mm = _runtime.CreateAddressSpace();
+        var sm = new SyscallManager(engine, mm, 0);
+        sm.MountRootHostfs(root.FullName);
+        using var scheduler = new KernelScheduler();
+        var process = new Process(5040, mm, sm);
+        scheduler.RegisterProcess(process);
+        FiberTask Register(int tid, Engine cpu)
+        {
+            var task = new FiberTask(tid, process, cpu, scheduler);
+            scheduler.RegisterTask(task);
+            task.Status = FiberTaskStatus.Waiting;
+            task.ExecutionMode = TaskExecutionMode.WaitingAsyncSyscall;
+            cpu.Owner = task;
+            return task;
+        }
+        var firstTask = Register(5040, engine);
+        var secondTask = Register(5041, peer);
+        var first = new LinuxFile(sm.PathWalkWithFlags("/first", LookupFlags.FollowSymlink), FileFlags.O_RDWR);
+        var second = new LinuxFile(sm.PathWalkWithFlags("/second", LookupFlags.FollowSymlink), FileFlags.O_RDWR);
+        var fd = sm.AllocFD(first, task: firstTask);
+        Assert.True(fd >= 0);
+        var original = Assert.IsType<HostInode>(first.OpenedInode).Identity;
+        var replacement = Assert.IsType<HostInode>(second.OpenedInode).Identity;
+
+        using var blocked = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var firstResult = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondResult = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstWorker = 0;
+        var secondWorker = 0;
+        HostInode.FlushToDiskOverrideForTests = handle =>
+        {
+            if (!HostInodeIdentityResolver.TryResolveOpenHandle(handle, out var id))
+                return -(int)Errno.EIO;
+            if (id == original)
+            {
+                firstWorker = Environment.CurrentManagedThreadId;
+                blocked.Set();
+                if (!release.Wait(8000)) return -(int)Errno.EIO;
+                Span<byte> bytes = stackalloc byte[3];
+                if (RandomAccess.Read(handle, bytes, 0) != 3 || !bytes.SequenceEqual("old"u8))
+                    return -(int)Errno.EIO;
+            }
+            else if (id == replacement)
+                secondWorker = Environment.CurrentManagedThreadId;
+            RandomAccess.FlushToDisk(handle);
+            return 0;
+        };
+
+        var runner = Task.Run(() => scheduler.Run());
+        try
+        {
+            Assert.True(WaitForSchedulerReady(scheduler, firstTask, TimeSpan.FromSeconds(2)));
+            scheduler.ScheduleFromAnyThread(() => StartScheduledAction(
+                () => CallSys(sm, engine, "SysFsync", (uint)fd), firstResult), firstTask);
+            Assert.True(blocked.Wait(2000));
+            scheduler.ScheduleFromAnyThread(() => StartScheduledAction(async () =>
+            {
+                Assert.True(sm.TryFreeFD(fd, firstTask));
+                Assert.Equal(fd, sm.AllocFD(second, fd, task: secondTask));
+                var bytes = new byte[8];
+                var read = second.OpenedInode!.ReadToHostAsync(secondTask, second, bytes, 0);
+                Assert.False(read.IsCompleted);
+                Assert.Equal(3, await read);
+                Assert.True(bytes.AsSpan(0, 3).SequenceEqual("new"u8));
+                return await CallSys(sm, peer, "SysFsync", (uint)fd);
+            }, secondResult), secondTask);
+            Assert.Equal(0, await secondResult.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.False(firstResult.Task.IsCompleted);
+            Assert.NotEqual(0, secondWorker);
+            Assert.NotEqual(firstWorker, secondWorker);
+            Assert.NotEqual(scheduler.OwnerThreadId, secondWorker);
+            release.Set();
+            Assert.Equal(0, await firstResult.Task);
+        }
+        finally
+        {
+            release.Set();
+            HostInode.FlushToDiskOverrideForTests = null;
+            await StopSchedulerAsync(scheduler, firstTask, runner);
+            sm.TryFreeFD(fd, firstTask);
+            sm.TryFreeFD(fd, secondTask);
+            if (!second.IsClosed) second.Close();
+            root.Delete(true);
+        }
+    }
 #endif
 
     private readonly TestRuntimeFactory _runtime = new();

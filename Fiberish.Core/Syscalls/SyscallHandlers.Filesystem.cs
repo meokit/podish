@@ -1914,7 +1914,13 @@ LocResolvedUtimens64:
             ProcessAddressSpaceSync.SyncMappedFile(Mem, engine, file, captureOnly: true);
             return await silk.SyncPayloadAsync(task, file);
         }
-        ProcessAddressSpaceSync.SyncMappedFile(Mem, engine, file);
+        // A queued Hostfs flush owns the durability barrier. Gathering dirty
+        // mappings here must not also flush them synchronously on the owner.
+        var captureOnly = false;
+#if FIBER_NATIVE_KERNEL
+        captureOnly = inode is HostInode host && host.CanQueueIo(task);
+#endif
+        ProcessAddressSpaceSync.SyncMappedFile(Mem, engine, file, captureOnly: captureOnly);
         var writebackRc = inode.WritePages(file, new WritePagesRequest(0, long.MaxValue,
             PageWritebackMode.WritebackOnly));
         BlockingHostOperationDebug.Trace(
