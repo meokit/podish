@@ -996,3 +996,7 @@ mod tests {
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod idle_acceptance;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod interrupt_tests;
