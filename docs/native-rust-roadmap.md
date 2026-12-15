@@ -65,10 +65,10 @@ during the pool migration. Separate host work from guest execution in batch
 | 22 (landed) | Share Rust task and wait state, run queue membership, priority inheritance, aging and CPU placement across Browser and Native | Reject duplicate admission and stale generations. Exercise TID reuse, priority, affinity, repeated waits, exit and checkpoint queue order on both targets |
 | 23a (qualified) | Test Rust thread creation, wake, JS message delivery and shutdown on the shipping toolchains | Chrome receives peer modules through a resumable pthread entry. Explicit lane cleanup survives repeated startup, partial failure, timeout and stop during pending JS traffic |
 | 23b (landed) | Extract one Rust worker state machine, completion protocol and pool lifetime | Tests cover inline and hosted lanes, cancellation, failed siblings, stale resumes, partial startup and joining all started peers |
-| 23c | Replace per-slice managed execution callbacks with a Rust-to-CPU interface | Cover AArch64 on both platforms and Native i386 and mixed cohorts. Verify PC, service results, faults and urgent stops |
-| 23d | Move thread creation, dispatch and teardown into the shared Rust pool on both platforms | Delete the replaced C# thread and C++ pool owners. Preserve worker-local JIT state, cross-worker module reuse and existing single-core behavior |
-| 23e | Share ready leases and bounded per-CPU dispatch for additional eligible AArch64 tasks | No simultaneous owners or stale claims. Show task switches without an intervening owner dispatch, fair service and prompt urgent stops |
-| 24 | Park and resume Rust syscall operations by task identity and wait generation | Race completion with park, signals and exit. Deliver the result once and allow independent guest work while I/O waits |
+| 23c (landed) | Invoke the versioned CPU slice entry from Rust | AArch64 on both platforms and Native i386 and mixed cohorts. Tests check PC, service results, faults, charged work and urgent stops |
+| 23d (landed) | Move thread creation, dispatch and teardown into the shared Rust pool on both platforms | The managed thread pool and C++ pthread owner are gone. Chrome probes cover JIT module reuse, startup rollback and teardown |
+| 23e (landed) | Share ready leases and bounded per-CPU dispatch for eligible AArch64 tasks | The switch guest records two worker TIDs with positive work on one lane in one submission on Chrome and NativeAOT at 2, 3 and 4 vCPUs. Each cohort still joins |
+| 24 (landed) | Park and resume Rust syscall operations by task and operation ID | Tests race registration, wake, retirement and TID reuse. Browser guests exercise delayed OPFS, signal restart, exit and live checkpoint restore |
 | 25 | Queue managed driver calls to a host service with owned arguments and asynchronous replies. Separate lane zero from the host service for SMP | Stall one driver and show unrelated lanes still retire instructions. Check cancellation, saturation, CPU cost, pool capacity and shutdown |
 | 26 | Move timer expiry, signal delivery and exit coordination to Rust safe points | Exercise targeted and process signals, restart, timer ordering, thread group exit and TID reuse |
 | 27 | Protect concurrent MM changes with page pins, deferred reclamation and cross-vCPU translation invalidation | Race faults and native execution with unmap, fork, protection, JIT invalidation and page reuse |
@@ -90,7 +90,7 @@ boundary small enough to run the same scheduling code on both targets.
 | Component | Responsibility |
 | --- | --- |
 | Rust kernel | Extend [resident.rs](../Fiberish.Kernel/src/resident.rs) with pool ownership and a resumable worker loop. Reuse [leases.rs](../Fiberish.Kernel/src/leases.rs), [lanes.rs](../Fiberish.Kernel/src/lanes.rs) and the shared ready queue |
-| Native thread adapter | Start named Rust threads with owned join handles. Retire [managed thread creation](../Fiberish.Core/Core/KernelScheduler.Resident.cs) once the native CPU path can run without managed callbacks |
+| Native thread adapter | [Rust threads](../Fiberish.Kernel/src/resident/threads.rs) own their join handles. The [managed adapter](../Fiberish.Core/Core/KernelScheduler.NativeCpuPool.cs) pins requests, results and task roots until completion |
 | Browser thread adapter | Start and join Emscripten pthreads from Rust using the prewarmed Worker pool. Bind each lane to its pthread, TLS, Wasm instance and JIT channel for its lifetime |
 | C++ engine and JS | Execute a bounded slice, poll interrupts, manage MMU and JIT resources, and deliver browser module messages. Expose lane operations from [browser_smp.cpp](../libfibercpu/src/browser_smp.cpp) without a second scheduler |
 | C# host | Start and stop the session, root managed objects, prepare grants and handle structured requests. Keep driver and checkpoint coordination here while batches 24–28 move the remaining decisions |
@@ -113,6 +113,13 @@ The [worker progress guest](../tests/browser/smp/worker_progress.py)
 also checks 288 registered futex wakes, affinity, signal restart and task
 retirement on both hosts. It passes with owner dispatch and therefore
 cannot establish independent scheduling by itself.
+
+Run `python3 -B tests/browser/smp/lease_switch.py "$wwwroot" --cli "$cli" --vcpus 1 2 3 4`
+to check in-submission dispatch. Each worker runs long enough to cross the
+Browser slice budget before entering the next barrier. The runner checks
+affinity, per-thread checksums and charged work for both tasks. An offered
+lease alone does not establish a switch. This probe leaves the separate
+question of independent lane retirement to batch 28.
 
 **Pool size.** For 23a–23e, run the same Rust dispatch step on the owner
 for lane zero and start N−1 peers. Keep [prewarming](../Podish.Browser/native/smp-worker.js)

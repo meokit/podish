@@ -497,19 +497,31 @@ return `EFBIG` before a page index can wrap. See the
 
 ## Resident worker lifetime
 
-On Native AArch64 and i386 SMP builds, each background vCPU thread enters
-`fk_worker_loop` once per scheduler run. CPU lane zero stays on the owner.
-A worker accepts one job at a time. It spins briefly when the virtual CPUs
-fit the host, then parks on a condition variable. The worker claims a job
-before invoking the managed execution callback outside the lock. It publishes
-completion with release ordering. The owner acquires completion before
-reading the results or reusing the slice. Stop cancels unclaimed work and
-lets an active callback finish. Shutdown joins every thread before freeing
-its callback token. No Rust worker retains a guest pointer between jobs.
+The [shared pool](../Fiberish.Kernel/src/resident/pool.rs) owns admission,
+job state and stop ordering. Native runs named Rust threads. Browser starts
+Emscripten pthreads from Rust and returns to the JS event loop to receive
+JIT modules. A resume must match the pool, lane and suspended step. A failed
+lane closes admission and wakes waiting siblings. Shutdown joins the peers
+before releasing their state.
 
-The owner still chooses primary tasks and joins each cohort. Managed
-callbacks capture exceptions for rethrow after the join. Rust runs the
-worker loop for the lifetime of each background vCPU.
+At the batch 23 boundary, the scheduler selects the primary tasks and
+executes lane zero inline. The [Native adapter](../Fiberish.Kernel/src/resident/cpu.rs)
+and [Browser adapter](../Fiberish.Kernel/src/resident/browser.rs) drive the
+[CPU slice ABI](../libfibercpu/src/cpu_slice.h) outside the pool lock.
+Native retains event callbacks for supported faults and interrupts.
+Browser defers managed services to the owner. The owner joins the cohort
+before reconciling results, releasing grants or reusing request storage.
+This also bounds the lifetime of the Browser stack buffers.
+
+## Asynchronous syscall completion
+
+Each task has a [Rust operation slot](../Fiberish.Kernel/src/task/async_op.rs).
+Registration assigns a fresh ID. The managed observer captures that ID in
+its callback. A matching wake makes the operation ready, and one claimant
+calls `GetResult` outside the Rust lock. Rust publishes the 64-bit result and
+permits one take. A late callback can reclaim a retired source without
+writing guest registers or requeueing a replacement task. C# retains the
+source, exception and other managed roots while the operation is live.
 
 ## Dispatch of ordinary ready tasks
 
@@ -531,8 +543,12 @@ guest services. Unclaimed tasks keep their original positions. The task
 roots and generations stay local to the scheduler and never enter a
 checkpoint.
 
-`FIBERISH_TRACE_READY_LEASES=1`
-prints rounds, offers and claims on scheduler shutdown.
+Use `FIBERISH_TRACE_READY_LEASES=1` on Native or `smpProfile=1` on Browser.
+The [switch guest](../tests/browser/smp/lease_switch.py) checks the guest
+CPU masks, thread IDs and checksums. For SMP it requires a peer lane to
+report nonzero charged work for two distinct workers in one submission.
+The trace samples at most two switches per physical lane. The summary
+counts include unsampled switches.
 
 ## Local dispatch of parked tasks
 
