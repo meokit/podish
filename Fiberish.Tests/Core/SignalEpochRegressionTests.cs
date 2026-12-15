@@ -2,6 +2,7 @@ using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Fiberish.Tests.Core;
@@ -250,9 +251,9 @@ public class SignalEpochRegressionTests
         scheduler.RegisterProcess(process);
         using var validEngine = runtime.CreateEngine();
 
-        // The engine is invalid for post-registration initialization. Failure
-        // must not leave the TID/group/ready queue owned by a half-built task.
-        _ = Assert.ThrowsAny<Exception>(() =>
+        // Null CPU is rejected before registration and before any task state is
+        // created, so the TID remains immediately reusable.
+        _ = Assert.Throws<ArgumentNullException>(() =>
             new FiberTask(1700, process, null!, scheduler));
         Assert.Null(scheduler.GetTask(1700));
         // Drain any stale ready/scheduling work left by failed construction
@@ -266,6 +267,73 @@ public class SignalEpochRegressionTests
         Assert.Single(process.Threads);
         Assert.Same(replacement, process.Threads[0]);
         Assert.Same(replacement, validEngine.Owner);
+    }
+
+    [Fact]
+    public void FailedPostRegistrationInitializationRollsBackAllTaskState()
+    {
+        using var scheduler = new KernelScheduler();
+        var runtime = new TestRuntimeFactory();
+        using var sourceEngine = runtime.CreateEngine();
+        using var engine = runtime.CreateEngine();
+        var memory = runtime.CreateAddressSpace();
+        memory.BindOrAssertAddressSpaceHandle(sourceEngine);
+        var attachedIdentity = memory.AddressSpaceIdentity;
+        var process = new Process(710, memory, new SyscallManager(engine, memory, 0));
+        scheduler.RegisterProcess(process);
+        using var markerEngine = runtime.CreateEngine();
+        engine.ShareMmuFrom(markerEngine);
+        var priorIdentity = engine.CurrentMmuIdentityInternal;
+        Assert.NotEqual(priorIdentity, attachedIdentity);
+        var priorOwner = new object();
+        engine.Owner = priorOwner;
+        Action<Engine, int, string> priorLogHandler = (_, _, _) => { };
+        Func<ulong, bool, bool> priorPageFaultResolver = (_, _) => false;
+        Func<Engine, uint, bool> priorInterruptHandler = (_, _) => false;
+        Func<Engine, ulong, NativeFaultAccess, bool> priorExtendedFaultHandler = (_, _, _) => false;
+        engine.LogHandler = priorLogHandler;
+        engine.PageFaultResolver = priorPageFaultResolver;
+        engine.InterruptHandler = priorInterruptHandler;
+        engine.ExtendedFaultHandler = priorExtendedFaultHandler;
+
+        const int tid = 1710;
+        var originalLoggerFactory = scheduler.LoggerFactory;
+        var throwingFactory = new ThrowingLoggerFactory(() =>
+        {
+            var registered = scheduler.GetTask(tid);
+            Assert.NotNull(registered);
+            Assert.Equal(tid, registered.TID);
+            Assert.Same(process, registered.Process);
+            Assert.Contains(registered, process.Threads);
+            Assert.Equal(attachedIdentity, engine.CurrentMmuIdentityInternal);
+        });
+        scheduler.LoggerFactory = throwingFactory;
+
+        _ = Assert.Throws<LoggerFactoryProbeException>(() =>
+            new FiberTask(tid, process, engine, scheduler));
+
+        scheduler.LoggerFactory = originalLoggerFactory;
+        Assert.Null(scheduler.GetTask(tid));
+        Assert.Empty(process.Threads);
+        Assert.DoesNotContain(scheduler.RegisteredThreads, task => task.TID == tid);
+        DrainIngress(scheduler);
+        Assert.Null(scheduler.GetTask(tid));
+        Assert.Empty(process.Threads);
+        Assert.Same(process, scheduler.GetProcess(process.TGID));
+        Assert.Same(priorOwner, engine.Owner);
+        Assert.Equal(priorIdentity, engine.CurrentMmuIdentityInternal);
+        Assert.Equal(attachedIdentity, memory.AddressSpaceIdentity);
+        Assert.Same(priorLogHandler, engine.LogHandler);
+        Assert.Same(priorPageFaultResolver, engine.PageFaultResolver);
+        Assert.Same(priorInterruptHandler, engine.InterruptHandler);
+        Assert.Same(priorExtendedFaultHandler, engine.ExtendedFaultHandler);
+
+        var replacement = new FiberTask(tid, process, engine, scheduler);
+        Assert.Same(replacement, scheduler.GetTask(tid));
+        Assert.True(scheduler.ValidateTaskLifecycle(replacement));
+        Assert.Single(process.Threads);
+        Assert.Same(replacement, process.Threads[0]);
+        Assert.Same(replacement, engine.Owner);
     }
 
     [Theory]
@@ -331,6 +399,27 @@ public class SignalEpochRegressionTests
         scheduler.RegisterProcess(process);
         var task = new FiberTask(tid, process, engine, scheduler);
         return (scheduler, engine, process, task);
+    }
+
+    private sealed class LoggerFactoryProbeException : Exception
+    {
+    }
+
+    private sealed class ThrowingLoggerFactory(Action onCreate) : ILoggerFactory
+    {
+        public ILogger CreateLogger(string categoryName)
+        {
+            onCreate();
+            throw new LoggerFactoryProbeException();
+        }
+
+        public void AddProvider(ILoggerProvider provider)
+        {
+        }
+
+        public void Dispose()
+        {
+        }
     }
 
     // Flush already-queued ingress deterministically by placing a sentinel

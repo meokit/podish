@@ -151,36 +151,24 @@ public class PosixTimerTests
             valueSec * 1000 + valueNsec / 1_000_000);
     }
 
-    private static async Task RunSchedulerOnce(TestEnv env)
+    private static void RunSchedulerOnce(TestEnv env)
     {
-        var ownerField = typeof(KernelScheduler).GetField("_ownerThreadId",
-            BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reached = false;
+        var schedulerThread = Environment.CurrentManagedThreadId;
+        var continuationThread = 0;
         env.Task.Status = FiberTaskStatus.Waiting;
         env.Task.Continuation = () =>
         {
-            try
-            {
-                done.TrySetResult();
-            }
-            finally
-            {
-                env.Scheduler.Running = false;
-                env.Scheduler.WakeUp();
-            }
+            continuationThread = Environment.CurrentManagedThreadId;
+            reached = true;
+            env.Scheduler.Running = false;
+            env.Scheduler.WakeUp();
         };
         env.Scheduler.Running = true;
         env.Scheduler.Schedule(env.Task);
-        try
-        {
-            env.Scheduler.Run();
-        }
-        finally
-        {
-            ownerField.SetValue(env.Scheduler, 0);
-        }
-
-        await done.Task;
+        env.Scheduler.Run(env.Scheduler.CurrentTick + 100);
+        Assert.True(reached, "Scheduler roundtrip continuation did not execute.");
+        Assert.Equal(schedulerThread, continuationThread);
     }
 
     private ValueTask<int> CallSysTimerDelete(TestEnv env, uint timerId)
@@ -367,7 +355,7 @@ public class PosixTimerTests
         var timerId = (uint)BitConverter.ToInt32(idBuf);
 
         env.Scheduler.TimerSystem.Advance(env.Scheduler.CurrentTick + 1_000_000);
-        await RunSchedulerOnce(env);
+        RunSchedulerOnce(env);
 
         // 9223372036854775s + 807ms is exactly long.MaxValue milliseconds.
         WriteItimerSpec64(env, 0x11000, 0, 0, long.MaxValue / 1000, 807_000_000);
