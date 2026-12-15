@@ -15,6 +15,7 @@
 #include "jit/native_jit_pool.h"
 #include "runtime_options.h"
 #include "state.h"
+#include "tlb_bootstrap.h"
 
 using namespace fiberish;
 using namespace std::literals;
@@ -508,6 +509,7 @@ void CheckGuestCaches() {
 } // namespace
 
 int main() {
+    FkTlbBootstrap();
     CheckGuestCaches();
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_JIT_X64 && !FIBERCPU_AARCH64_WASM_JIT
     CheckSharedArmLinks(false);

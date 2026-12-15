@@ -8,6 +8,7 @@
 #include "jit/wasm_block_jit.h"
 #include "state.h"
 #include "test_page_backing.h"
+#include "tlb_bootstrap.h"
 
 using namespace fiberish;
 using namespace std::string_view_literals;
@@ -150,6 +151,7 @@ void CheckConditionalBranchParity() {
 } // namespace
 
 int main() {
+    FkTlbBootstrap();
     CheckOptionsAndPendingFlush();
     CheckConditionalBranchParity();
 }

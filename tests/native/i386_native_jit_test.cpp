@@ -2,6 +2,7 @@
 #include "jit/i386_native_jit.h"
 #include "state.h"
 #include "test_page_backing.h"
+#include "tlb_bootstrap.h"
 
 #include <array>
 #include <cstdio>
@@ -399,6 +400,7 @@ bool CheckContinuationAndCoherence(Differential& diff) {
 } // namespace
 
 int main() {
+    FkTlbBootstrap();
     Differential diff;
     if (!diff.interpreter.cpu || !diff.jit.cpu)
         return 1;

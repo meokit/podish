@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include "tlb_bootstrap.h"
 
 #undef NDEBUG
 #include <array>
@@ -125,6 +126,7 @@ void TestPublication(X86_RunContext* run, std::string_view name, const uint32_t*
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     using namespace std::string_view_literals;
     const auto mode = argc > 1 ? std::string_view(argv[1]) : "off"sv;
     const auto options = mode == "exact"    ? "JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv

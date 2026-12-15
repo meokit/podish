@@ -1,5 +1,6 @@
 #include "i386/decoder.h"
 #include "test_page_backing.h"
+#include "tlb_bootstrap.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -886,6 +887,7 @@ bool VerifySamePage(bool enabled) {
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     const bool enabled = argc == 2 && std::string_view(argv[1]) == "linked";
     const bool recording = argc == 3 && std::string_view(argv[1]) == "profile";
     if (argc != 1 && !enabled && !recording)

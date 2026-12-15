@@ -143,6 +143,9 @@ try {
     b32_tlb_marker = "[b32] tlb api v1 ok"
     require(sum(mark == b32_tlb_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust TLB API evidence: {b32_tlb_marker}; log={rust_thread_marks}")
+    b32_tlb_bootstrap_marker = "[b32] tlb installed before engines"
+    require(sum(mark == b32_tlb_bootstrap_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust TLB bootstrap evidence: {b32_tlb_bootstrap_marker}; log={rust_thread_marks}")
     b33_marker = "[b33] browser rust service ok lanes=2,4 workers=distinct pinned=all a=withheld secondary=reverse duplicates=rejected results=unique_once a=blocked_until_reply lane0=stable"
     require(sum(mark == b33_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust service probe evidence: {b33_marker}; log={rust_thread_marks}")

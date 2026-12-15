@@ -4,6 +4,7 @@
 #if FIBERCPU_AARCH64_JIT
 #include "state.h"
 #endif
+#include "tlb_bootstrap.h"
 
 #undef NDEBUG
 #include <array>
@@ -1428,6 +1429,7 @@ void TestJitLseContendedAtomics() {
 int RunArmMemoryTests(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
 #endif
     if (argc == 2) {
         TestSharedResidentFileFaultInstall(argv[1]);

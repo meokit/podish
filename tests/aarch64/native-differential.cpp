@@ -27,6 +27,8 @@
 #include "bindings.h"
 #include "state.h"
 
+#include "../native/tlb_bootstrap.h"
+
 #include <memory>
 #include <string_view>
 #endif
@@ -347,6 +349,9 @@ bool RelocatedBlockOperands() {
 } // namespace
 
 int main() {
+#ifdef FIBERCPU_TEST_ARM_JIT
+    FkTlbBootstrap();
+#endif
     if (!RelocatedBlockOperands()) {
         std::fprintf(stderr, "PC-relative operands or LR changed after relocating the block\n");
         return 1;

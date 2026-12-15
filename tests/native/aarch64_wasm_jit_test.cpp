@@ -19,6 +19,7 @@
 #include "jit/arm_direct_jit.h"
 #include "jit/arm_wasm_builder.h"
 #include "state.h"
+#include "tlb_bootstrap.h"
 
 namespace {
 using namespace fiberish::aarch64;
@@ -1501,6 +1502,7 @@ struct AsyncBatchTest {
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     if (argc == 2 && std::string_view(argv[1]) == "batch") {
         auto* test = new AsyncBatchTest;
         test->Schedule();

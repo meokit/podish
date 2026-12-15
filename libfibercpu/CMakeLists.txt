@@ -1327,3 +1327,29 @@ if(FIBERCPU_TEST_BROWSER_SMP)
     target_include_directories(smp_probe PRIVATE src)
     target_link_libraries(smp_probe PRIVATE fibercpu)
 endif()
+
+include(cmake/StandaloneKernel.cmake)
+# Final standalone engine executables link the Rust Fiberish.Netstack kernel.
+# Library-only builds, decode-only targets, and non-engine tools stay untouched.
+foreach(_standalone_target IN ITEMS
+        fibercpu_aarch64_block_cache_test
+        fibercpu_aarch64_host_atomics_test
+        fibercpu_aarch64_jit_test
+        fibercpu_aarch64_mmu_test
+        fibercpu_aarch64_smp_memory_test
+        fibercpu_aarch64_wasm_jit_test
+        fibercpu_aarch64_x64_jit_test
+        fibercpu_block_cache_test
+        fibercpu_cpu_slice_test
+        decode_storage_test
+        fibercpu_i386_native_jit_test
+        fibercpu_i386_smp_atomic_test
+        fibercpu_i386_smp_memory_test
+        fibercpu_i386_wasm_jit_test
+        fibercpu_native_jit_pool_test
+        fibercpu_aarch64_differential_test
+        decode_benchmark
+        fibercpu_wasm_bench
+        smp_probe)
+    fibercpu_link_standalone_kernel(${_standalone_target})
+endforeach()

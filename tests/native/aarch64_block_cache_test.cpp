@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "bindings.h"
+#include "tlb_bootstrap.h"
 
 #include <array>
 #include <cassert>
@@ -133,6 +134,7 @@ void WriteBlockCacheProfile(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     if (argc == 3 && argv[1] == "profile"sv)
         WriteBlockCacheProfile(argv[2]);
     else

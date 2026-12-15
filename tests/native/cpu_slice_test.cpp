@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include "tlb_bootstrap.h"
 
 #undef NDEBUG
 #include <array>
@@ -1204,6 +1205,7 @@ void TestMixedCohortUrgentStop() {
 } // namespace
 
 int main() {
+    FkTlbBootstrap();
     TestAbiHandshakeAndValidation();
 #if FIBERCPU_GUEST_AARCH64 && FIBERCPU_AARCH64_SMP
     TestAArch64CooperativeBudgetStepAndEcho();

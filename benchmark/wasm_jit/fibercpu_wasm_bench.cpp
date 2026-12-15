@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../tests/native/tlb_bootstrap.h"
+
 namespace {
 
 // ============================================================================
@@ -1642,6 +1644,7 @@ int RunStaticElf(const std::string& elf_path, const std::vector<std::string>& gu
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     bool selftest = false;
     bool hash_stderr = false;
     bool suppress_stderr = false;

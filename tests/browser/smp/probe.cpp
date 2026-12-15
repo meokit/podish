@@ -1,5 +1,6 @@
 // Same guest programs and fixed work on Native and Browser. Only the
 // dispatch wrapper differs. Both run real translations of AArch64 code.
+#include "../../native/tlb_bootstrap.h"
 #include "bindings.h"
 
 #undef NDEBUG
@@ -3724,6 +3725,8 @@ void Measure(bool memory) {
 int RunArmMemoryTests(int argc, char** argv);
 extern "C" int fiber_smp_probe_run();
 extern "C" int SmpProbe() {
+    FkTlbBootstrap();
+    std::printf("[b32] tlb installed before engines\n");
     TestBrowserRenewalPending();
     assert(RunArmMemoryTests(0, nullptr) == 0);
     TestWorkerSyscalls();
@@ -3733,6 +3736,7 @@ extern "C" int SmpProbe() {
     TestPairAliases();
 #else
 int main() {
+    FkTlbBootstrap();
 #endif
     Measure(false);
     Measure(true);

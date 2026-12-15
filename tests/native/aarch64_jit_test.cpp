@@ -15,6 +15,7 @@
 #include "aarch64/integer.h"
 #include "bindings.h"
 #include "state.h"
+#include "tlb_bootstrap.h"
 
 namespace {
 using namespace fiberish::aarch64;
@@ -1887,6 +1888,7 @@ void CheckNativeJitAtomicsAndBarriers(EmuState* state) {
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     using namespace std::string_view_literals;
     const bool region = argc > 1 && argv[1] == "region"sv;
     const bool jit = argc == 1 || argv[1] != "off"sv;

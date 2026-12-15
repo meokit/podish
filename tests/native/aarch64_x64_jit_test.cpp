@@ -8,6 +8,7 @@
 #include "aarch64/integer.h"
 #include "bindings.h"
 #include "state.h"
+#include "tlb_bootstrap.h"
 
 namespace {
 using namespace fiberish::aarch64;
@@ -209,6 +210,7 @@ void CheckMemory() {
 } // namespace
 
 int main() {
+    FkTlbBootstrap();
     CheckConditions();
     CheckShiftedArithmetic();
     CheckAddressAndLink();

@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "mem/mmu_impl.h"
+#include "tlb_bootstrap.h"
 
 #include <array>
 #include <barrier>
@@ -543,6 +544,7 @@ bool AtomicSuffixAndInactiveLaneInvalidation(X86_RunContext* run) {
 } // namespace
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     Run run{nullptr, X86_DestroyRun};
     const bool linked = argc == 2 && std::string_view(argv[1]) == "linked";
     const bool recording = argc == 3 && std::string_view(argv[1]) == "profile";

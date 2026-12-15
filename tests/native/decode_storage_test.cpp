@@ -2,6 +2,7 @@
 #include "i386/instruction_variants.h"
 #include "state.h"
 #include "test_page_backing.h"
+#include "tlb_bootstrap.h"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -672,6 +673,7 @@ static bool CheckClonedExtendedFaultCallback() {
 }
 
 int main() {
+    FkTlbBootstrap();
     constexpr uint32_t address = 0x1000;
     TestPageBacking pages;
     auto* state = X86_Create();

@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "block_limits.h"
+#include "tlb_bootstrap.h"
 
 #undef NDEBUG
 #include <array>
@@ -428,6 +429,7 @@ void concurrent_sibling_code_cache() {
 } // namespace
 
 int main() {
+    FkTlbBootstrap();
 #if !defined(__EMSCRIPTEN__)
     floating_environment_isolation();
 #endif

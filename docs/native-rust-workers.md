@@ -243,7 +243,7 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 - Native 动态库分别加载 `fibercpu` 和 `fiberish_netstack`。托管程序通过 [X86Native](../Fiberish.X86/Native/X86Native.Tlb.cs) 安装函数表，单核、i386 和 AArch64 共用同一入口。
 - [NativeAOT](../Podish.Cli/Podish.Cli.csproj)、[Browser](../Podish.Browser/Podish.Browser.csproj) 和 [Browser SMP 探针](../tests/browser/smp/Probe.csproj) 已链接两个归档。每个进程或 Wasm 实例只保留一份 Rust 内核。
-- [独立 CMake 测试](../libfibercpu/CMakeLists.txt) 也需要显式提供并安装同一份 Rust 实现。
+- [独立 CMake 程序](../libfibercpu/CMakeLists.txt) 在最终可执行文件链接同一份 Rust 实现，在创建引擎前安装函数表。
 
 **所有权和读取顺序。** 每个 `MmuCore` 持有一个日志，最后一个核心引用释放时销毁。共享核心的各引擎分别保存日志身份和已应用的序号。换核心时先清本地 TLB，再建立新游标。i386 记录对齐页地址，[AArch64](../libfibercpu/src/mem/arm_mmu.cpp) 记录页号。切换表示时发布全量刷新。
 
@@ -296,6 +296,20 @@ Fiberish.Netstack/target/release/tlb_bridge_test
 [创建入口](../Fiberish.X86/Native/X86Native.Tlb.cs)覆盖 `Create`、`CreateForRun`、`CreateWithOptions`、`Clone` 和 `MmuCreateEmpty`。首次调用其中任何一个方法时，CLR 先执行嵌套类型的静态构造函数。它按平台指针宽度计算表大小，向 Rust 获取函数表，要求安装和状态查询均返回 1。初始化失败会阻止创建，后续调用也无法绕过失败。仅创建运行上下文的 `CreateRun` 不会构造 MMU。
 
 [独立 X86 测试项目](../Fiberish.X86.Tests/Fiberish.X86.Tests.csproj)调用现有 `BuildNetstackNative` 目标，将返回的动态库复制到测试输出目录，无需引用托管 Core 程序集。[入口测试](../Fiberish.X86.Tests/TlbBootstrapTests.cs)分别覆盖直接创建空 MMU、创建独立 CPU 和共享内存克隆。单独运行某一项可验证该入口在新进程中的首次安装。可用 `python3 scripts/gen_kernel_abi.py --check` 核对 X86 的 Rust 导入。
+
+### B32k3、B32k4 独立测试和工具的启动顺序
+
+[独立入口](../tests/native/tlb_bootstrap.h)调用 `fk_tlb_api_v1`，检查安装结果和状态。表缺失或不兼容时程序输出诊断并终止，Release 构建也执行这些检查。启用 JIT 的 AArch64 差分测试在创建引擎前安装函数表，纯解释器脚本可继续独立运行。
+
+[CMake 配置](../libfibercpu/cmake/StandaloneKernel.cmake)只让创建引擎的独立可执行文件链接 Rust 库。在本机构建这些程序时，默认由共享的 Cargo 目标在构建目录下生成 Release 动态库。只构建 `fibercpu`、独立解码工具或无需创建引擎的测试时，不会触发该目标。可从仓库根目录验证默认路径。
+
+```sh
+cmake -S libfibercpu -B build/cpu-slice -G Ninja -DFIBERCPU_TEST_CPU_SLICE=ON
+cmake --build build/cpu-slice --target fibercpu_cpu_slice_test
+ctest --test-dir build/cpu-slice -R '^cpu_slice$' --output-on-failure
+```
+
+配置时可用 `-DFIBERCPU_NETSTACK_LIBRARY=/absolute/path/to/libfiberish_netstack.dylib` 指定已有的 macOS 动态库。交叉编译独立程序时须指定目标平台的库。独立 Emscripten 可执行文件需要具有匹配线程和共享内存配置的 `libfiberish_netstack.a`。Browser 的 `smp_probe` 是静态库，由 [Probe.csproj](../tests/browser/smp/Probe.csproj) 在最终链接时提供 Rust 归档。[探针入口](../tests/browser/smp/probe.cpp)在首个引擎测试前完成安装，每次运行 Chrome 应恰好出现一条 `[b32] tlb installed before engines`。
 
 ### B33a 宿主请求的启动与完成
 

@@ -1,3 +1,4 @@
+#include "../../tests/native/tlb_bootstrap.h"
 #include "state.h"
 #include "test_page_backing.h"
 #include <chrono>
@@ -9,6 +10,7 @@
 using namespace fiberish;
 
 int main(int argc, char** argv) {
+    FkTlbBootstrap();
     const int batches = argc > 1 ? std::atoi(argv[1]) : 100;
     if (batches <= 0) {
         std::fprintf(stderr, "Usage: decode_benchmark [positive batch count]\n");
