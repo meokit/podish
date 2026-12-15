@@ -1,33 +1,52 @@
 // Probe-only Browser dispatch-session checks; compiled only with browser-smp-probe.
 use fiberish_kernel::resident::{
     CompletionPhase, DispatchGroup, DispatchSession, DispatchTask, Disposition, InterruptReason,
-    InterruptReceipt, Pool, PoolFinish, ReadySpec, RunTicket, StepOutcome, WorkerStep,
+    InterruptReceipt, MemoryPause, Pool, PoolFinish, ReadySpec, RunTicket, StepOutcome, WorkerStep,
 };
 use std::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire, Release},
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const LANE_COUNTS: [usize; 2] = [2, 4];
 const BASE_NOW: i64 = 1000;
 const BASE_TID: i32 = 0x5300;
 const BASE_ENGINE: u64 = 0x10000;
+const SENTINEL_RANK: i32 = 200;
 
 type ThreadId = std::thread::ThreadId;
 type LaneResult = Result<(ThreadId, Vec<RunTicket>), String>;
 type Join = std::thread::JoinHandle<LaneResult>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    SingleGroup,
+    PausedMemory,
+}
 
 struct Shared {
     session: Arc<DispatchSession>,
     pool: Arc<Pool>,
     lanes: usize,
     holder: usize,
+    scenario: Scenario,
+    pause_group: Option<Arc<DispatchGroup>>,
     holder_entered: AtomicU32,
     holder_ticket: OnceLock<RunTicket>,
     interrupt_receipt: OnceLock<InterruptReceipt>,
+    pause: Mutex<Option<MemoryPause>>,
+    pause_generation: OnceLock<u64>,
+    sentinel: OnceLock<DispatchTask>,
     free_done: AtomicU32,
     abort: AtomicU32,
+}
+
+fn pause_guard(state: &Shared) -> MutexGuard<'_, Option<MemoryPause>> {
+    state
+        .pause
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn aborting<T>(state: &Shared, error: String) -> Result<T, String> {
@@ -42,6 +61,10 @@ fn task_identity(lane: usize, index: usize) -> (i32, u64) {
     )
 }
 
+fn sentinel_identity() -> (i32, u64) {
+    task_identity(0, 2)
+}
+
 fn close_tasks(tasks: &[Vec<DispatchTask>]) {
     tasks.iter().flatten().for_each(|task| {
         let _ = task.close();
@@ -49,12 +72,18 @@ fn close_tasks(tasks: &[Vec<DispatchTask>]) {
 }
 
 fn admit_tasks(
-    group: &DispatchGroup,
+    held_group: &DispatchGroup,
+    free_group: &DispatchGroup,
     lanes: usize,
     holder: usize,
 ) -> Result<Vec<Vec<DispatchTask>>, String> {
     let mut tasks: Vec<Vec<DispatchTask>> = (0..lanes).map(|_| Vec::new()).collect();
     for lane in 0..lanes {
+        let group = if lane == holder {
+            held_group
+        } else {
+            free_group
+        };
         let count = if lane == holder { 1 } else { 2 };
         for index in 0..count {
             let (tid, engine) = task_identity(lane, index);
@@ -115,6 +144,98 @@ fn send_held_interrupts(state: &Shared, slot: &mut Option<String>) {
     }
 }
 
+fn pause_and_admit_sentinel(state: &Shared, slot: &mut Option<String>) {
+    let Some(group) = state.pause_group.as_deref() else {
+        fail(state, slot, "missing pause group".to_string());
+        return;
+    };
+    let Some(pause) = group.pause_memory() else {
+        fail(state, slot, "pause A rejected".to_string());
+        return;
+    };
+    let holder_bit = 1u64 << state.holder;
+    let generation = pause.generation();
+    let target = pause.target_mask();
+    let remaining = pause.remaining_mask();
+    let drained = pause.is_drained();
+    if generation == 0 || target != holder_bit || remaining != holder_bit || drained {
+        fail(
+            state,
+            slot,
+            format!(
+                "pause A mismatch gen={generation} target={target} remaining={remaining} drained={drained}"
+            ),
+        );
+        return;
+    }
+    if group.pause_memory().is_some() {
+        fail(state, slot, "second pause accepted".to_string());
+        return;
+    }
+    if state.pause_generation.set(generation).is_err() {
+        fail(state, slot, "duplicate pause generation".to_string());
+        return;
+    }
+    {
+        let mut guard = pause_guard(state);
+        if guard.is_some() {
+            drop(guard);
+            fail(state, slot, "duplicate pause handle".to_string());
+            return;
+        }
+        *guard = Some(pause);
+    }
+    let (tid, engine) = sentinel_identity();
+    let spec = ReadySpec {
+        allowed: 1,
+        rank: SENTINEL_RANK,
+        since: BASE_NOW,
+        order: 0,
+    };
+    let Some(sentinel) = group.admit(tid, engine, spec) else {
+        fail(state, slot, format!("admit sentinel tid={tid} failed"));
+        return;
+    };
+    if let Err(sentinel) = state.sentinel.set(sentinel) {
+        let _ = sentinel.close();
+        fail(state, slot, "duplicate sentinel admission".to_string());
+    }
+}
+
+fn check_paused_peer(state: &Shared, ticket: RunTicket, slot: &mut Option<String>) {
+    let holder_bit = 1u64 << state.holder;
+    let (mismatch, missing) = {
+        let guard = pause_guard(state);
+        match guard.as_ref() {
+            Some(pause) => {
+                let generation = pause.generation();
+                (
+                    generation == 0
+                        || state.pause_generation.get().copied() != Some(generation)
+                        || pause.target_mask() != holder_bit
+                        || pause.remaining_mask() != holder_bit
+                        || pause.is_drained(),
+                    false,
+                )
+            }
+            None => (false, true),
+        }
+    };
+    if missing {
+        fail(state, slot, "pause missing during peer".to_string());
+    } else if mismatch {
+        fail(state, slot, "pause changed during peer".to_string());
+    }
+    let (tid, engine) = task_identity(0, 1);
+    if (ticket.lane(), ticket.tid(), ticket.engine()) != (0, tid, engine) {
+        fail(
+            state,
+            slot,
+            "lane 0 second callback was not B work".to_string(),
+        );
+    }
+}
+
 fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTicket>, String> {
     let holder = lane == state.holder;
     let aborted = || state.abort.load(Acquire) != 0;
@@ -148,6 +269,9 @@ fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTic
                     fail(state, &mut error, "own interrupts not empty".to_string());
                 }
                 if lane == 0 && tickets.len() == 1 {
+                    if state.scenario == Scenario::PausedMemory {
+                        pause_and_admit_sentinel(state, &mut error);
+                    }
                     send_held_interrupts(state, &mut error);
                 }
                 if lane == 0 && tickets.len() == 2 {
@@ -158,6 +282,9 @@ fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTic
                             &mut error,
                             "target retired during progress".to_string(),
                         );
+                    }
+                    if state.scenario == Scenario::PausedMemory {
+                        check_paused_peer(state, ticket, &mut error);
                     }
                 }
                 return match tickets.len() {
@@ -177,11 +304,23 @@ fn lane_work(state: &Shared, lane: usize, worker: ThreadId) -> Result<Vec<RunTic
                 .err()
                 .or_else(|| incomplete.then(|| "holder wait aborted".to_string()))
                 .or(error.take());
-            let exact = state.session.interrupts(ticket).is_some_and(|set| {
-                set.contains(InterruptReason::Debug)
-                    && set.contains(InterruptReason::Preempt)
-                    && !set.contains(InterruptReason::Exit)
-            });
+            let exact = state
+                .session
+                .interrupts(ticket)
+                .is_some_and(|set| match state.scenario {
+                    Scenario::SingleGroup => {
+                        set.contains(InterruptReason::Debug)
+                            && set.contains(InterruptReason::Preempt)
+                            && !set.contains(InterruptReason::Invalidate)
+                            && !set.contains(InterruptReason::Exit)
+                    }
+                    Scenario::PausedMemory => {
+                        set.contains(InterruptReason::Invalidate)
+                            && set.contains(InterruptReason::Debug)
+                            && set.contains(InterruptReason::Preempt)
+                            && !set.contains(InterruptReason::Exit)
+                    }
+                });
             if state.holder_ticket.get().copied() != Some(ticket) || !exact {
                 fail(state, &mut error, "held interrupts mismatch".to_string());
             }
@@ -302,21 +441,132 @@ fn validate_wakes(tasks: &[Vec<DispatchTask>], holder: usize) -> Result<(), Stri
     Ok(())
 }
 
+fn validate_memory_pause(state: &Shared, holder: usize) -> Result<(), String> {
+    let holder_bit = 1u64 << holder;
+    let pause = {
+        let mut guard = pause_guard(state);
+        guard
+            .take()
+            .ok_or_else(|| "b32 missing pause handle".to_string())?
+    };
+    let generation = pause.generation();
+    let target = pause.target_mask();
+    let remaining = pause.remaining_mask();
+    let drained = pause.is_drained();
+    if generation == 0
+        || state.pause_generation.get().copied() != Some(generation)
+        || target != holder_bit
+        || remaining != 0
+        || !drained
+    {
+        return Err(format!(
+            "b32 drained pause mismatch gen={generation} target={target} remaining={remaining} drained={drained}"
+        ));
+    }
+    let mut blocked_called = false;
+    let blocked = state.session.run_ready(
+        0,
+        1,
+        || BASE_NOW,
+        |_| {
+            blocked_called = true;
+            Disposition::Exit
+        },
+    );
+    if blocked != 0 || blocked_called {
+        return Err("b32 paused sentinel was admitted".to_string());
+    }
+    drop(pause);
+    let sentinel = state
+        .sentinel
+        .get()
+        .ok_or_else(|| "b32 missing sentinel".to_string())?;
+    let (tid, engine) = sentinel_identity();
+    let mut runs = 0u32;
+    let mut ran_ticket = None;
+    let mut clean = false;
+    let count = state.session.run_ready(
+        0,
+        2,
+        || BASE_NOW,
+        |ticket| {
+            runs += 1;
+            ran_ticket = Some(ticket);
+            clean = state
+                .session
+                .interrupts(ticket)
+                .is_some_and(|set| set.is_empty());
+            Disposition::Exit
+        },
+    );
+    let Some(ticket) = ran_ticket else {
+        return Err("b32 sentinel did not run".to_string());
+    };
+    if count != 1
+        || runs != 1
+        || (ticket.lane(), ticket.tid(), ticket.engine()) != (0, tid, engine)
+        || ticket.generation() == 0
+        || ticket.epoch() == 0
+        || !clean
+    {
+        return Err(format!(
+            "b32 sentinel mismatch count={count} runs={runs} tid={} engine={} clean={clean}",
+            ticket.tid(),
+            ticket.engine()
+        ));
+    }
+    let mut extra_called = false;
+    let extra = state.session.run_ready(
+        0,
+        1,
+        || BASE_NOW,
+        |_| {
+            extra_called = true;
+            Disposition::Exit
+        },
+    );
+    if extra != 0 || extra_called {
+        return Err("b32 sentinel ran more than once".to_string());
+    }
+    if sentinel.close() {
+        return Err("b32 sentinel close accepted after exit".to_string());
+    }
+    Ok(())
+}
+
 #[allow(clippy::redundant_closure_call)]
-fn test_lanes(lanes: usize) -> Result<(), String> {
+fn test_lanes(lanes: usize, scenario: Scenario) -> Result<(), String> {
     if !(2..=super::POOL_WORKERS).contains(&lanes) {
         return Err(format!("invalid lane count {lanes}"));
     }
     let holder = lanes - 1;
     let session = Arc::new(DispatchSession::default());
-    let group = session
-        .create_group(0x4b30_i32 + lanes as i32)
-        .ok_or_else(|| "create_group failed".to_string())?;
-    let tasks = admit_tasks(&group, lanes, holder).inspect_err(|_| {
-        let _ = group.close();
+    let Some(held_group) = session.create_group(0x4b30_i32 + lanes as i32) else {
+        return Err("create_group failed".to_string());
+    };
+    let held_group = Arc::new(held_group);
+    let free_group = if scenario == Scenario::PausedMemory {
+        let Some(group) = session.create_group(0x4b40_i32 + lanes as i32) else {
+            let _ = held_group.close();
+            return Err("create free group failed".to_string());
+        };
+        Some(Arc::new(group))
+    } else {
+        None
+    };
+    let free_group_ref: &DispatchGroup = match free_group.as_deref() {
+        Some(group) => group,
+        None => held_group.as_ref(),
+    };
+    let tasks = admit_tasks(&held_group, free_group_ref, lanes, holder).inspect_err(|_| {
+        let _ = held_group.close();
+        if let Some(group) = &free_group {
+            let _ = group.close();
+        }
     })?;
     let mut pool_opt: Option<Arc<Pool>> = None;
     let mut join_failed = false;
+    let mut shared_opt: Option<Arc<Shared>> = None;
     let outcome = (|| -> Result<(), String> {
         let pool = Pool::new(lanes, 0)
             .map(Arc::new)
@@ -337,12 +587,18 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
             pool: Arc::clone(&pool),
             lanes,
             holder,
+            scenario,
+            pause_group: (scenario == Scenario::PausedMemory).then(|| Arc::clone(&held_group)),
             holder_entered: AtomicU32::new(0),
             holder_ticket: OnceLock::new(),
             interrupt_receipt: OnceLock::new(),
+            pause: Mutex::new(None),
+            pause_generation: OnceLock::new(),
+            sentinel: OnceLock::new(),
             free_done: AtomicU32::new(0),
             abort: AtomicU32::new(0),
         });
+        shared_opt = Some(Arc::clone(&shared));
         let mut handles = Vec::with_capacity(lanes);
         for lane in 0..lanes {
             let state = Arc::clone(&shared);
@@ -380,6 +636,9 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
         {
             return Err("b31 retirement mismatch".to_string());
         }
+        if scenario == Scenario::PausedMemory {
+            validate_memory_pause(&shared, holder)?;
+        }
         for (lane, &ticket) in tickets.iter().enumerate() {
             if !matches!(pool.try_take(ticket), Some(c) if c.ticket() == ticket && c.payload() == lane && c.phase() == CompletionPhase::Completed)
             {
@@ -398,20 +657,35 @@ fn test_lanes(lanes: usize) -> Result<(), String> {
         pool.stop();
         let _ = (!join_failed).then(|| pool.wait_stopped());
     }
+    if let Some(shared) = shared_opt.take() {
+        let pending = pause_guard(&shared).take();
+        drop(pending);
+        if let Some(sentinel) = shared.sentinel.get() {
+            let _ = sentinel.close();
+        }
+    }
     close_tasks(&tasks);
-    let group_closed = group.close() && !group.close();
+    let held_closed = held_group.close() && !held_group.close();
+    let free_closed = free_group
+        .as_ref()
+        .is_none_or(|group| group.close() && !group.close());
     outcome?;
-    if !group_closed {
+    if !held_closed {
         return Err("main group close mismatch".to_string());
+    }
+    if !free_closed {
+        return Err("free group close mismatch".to_string());
     }
     Ok(())
 }
 
 pub(super) fn run() -> Result<(), String> {
     for lanes in LANE_COUNTS {
-        test_lanes(lanes)?;
+        test_lanes(lanes, Scenario::SingleGroup)?;
+        test_lanes(lanes, Scenario::PausedMemory)?;
     }
     println!("[b30] browser rust dispatch ok lanes=2,4 workers=distinct held_lane=highest free_callbacks=2 generations=unique pre_park_wake=rejected park_wake=once exit_wake=rejected pool_completions=exact");
     println!("[b31] browser directed interrupt ok lanes=2,4 target=held reasons=debug+preempt receipts=ascending retired=after_exit own_sets=empty");
+    println!("[b32] browser rust mm pause ok lanes=2,4 target=held second_pause=rejected sentinel=blocked_then_once held=invalidate+debug+preempt peer_clean=yes drained=after_exit single=no_invalidate");
     Ok(())
 }

@@ -209,13 +209,15 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 [空闲唤醒测试](../tests/browser/smp/idle_probe.rs)在同一条 Browser pthread 上经历三次事件循环回调。lane 1 先登记空闲并返回事件循环。任务入队后，第二次回调检查通知、释放登记、执行任务并将其挂起，再次登记空闲。第一次唤醒成功，紧随其后的重复唤醒被拒绝。第三次回调核对任务代次不变、执行票据已更新，随后让任务退出。整个过程中 lane 0 保持空闲且未收到通知。测试由 JS 消息触发回调，生产调度器自动投递唤醒消息仍待接入。
 
-### B32a 按地址空间暂停任务派发
+### B32a–c 按地址空间暂停任务派发
 
 在受控 Rust 会话中，`DispatchGroup::pause_memory()` 在会话锁内校验线程组代次，按 [MemoryLifetime](../Fiberish.Kernel/src/mm_lifetime.rs) 实例暂停新派发。它向使用该实例的所有在途执行票据追加 `Invalidate`，包括已取得执行权但尚未进入内存保护区的任务，以及正在关闭的任务。调用方立即获得 [MemoryPause](../Fiberish.Kernel/src/exit/dispatch/mm_pause.rs)，无需等待其他 worker。
 
 `target_mask()` 记录最初的目标 lane。`remaining_mask()` 逐一核对原始票据，回调退出、内存保护释放、执行权归还后，才从剩余集合移除对应的 lane。其他地址空间可立即复用该 lane。即使 `is_drained()` 已返回真，暂停仍然有效。同一地址空间的就绪任务可以排队，但无法被选中，也不会通知空闲 worker。释放暂停句柄后，调度器按就绪任务的亲和性通知已登记的空闲 lane。提前释放句柄会重新允许派发，已发出的中断仍保留到对应执行结束。
 
 [多线程回归](../Fiberish.Kernel/src/exit/dispatch/mm_acceptance.rs)让地址空间 A 的两个任务分别占用 lane 0 和 1。暂停 A 后，先让 lane 0 的任务退出，再让地址空间 B 的任务在 lane 0 上运行并退出。此时剩余目标仍只有 lane 1。测试还覆盖暂停期间复用 TID、提前取消暂停以及释放时按亲和性通知。
+
+[Browser 测试](../tests/browser/smp/dispatch_probe.rs)分别在 2 和 4 条 pthread 上运行。最高编号的 lane 持有地址空间 A 的执行权。lane 0 在执行 B 的第一个任务时暂停 A，并为 A 加入一个仅允许在 lane 0 上运行的高优先级任务。lane 0 随即执行 B 的第二个任务，此时 A 的原执行票据仍未归还。所有线程结束后，测试驱动确认高优先级任务仍无法派发，再释放暂停句柄，检查它只执行一次。原来的单地址空间用例同时检查目标没有收到 `Invalidate`。
 
 这一步仅约束受控会话内的任务派发。生产 guest 的映射修改还需覆盖共享 backing 的其他地址空间，并确认 TLB 和代码缓存失效。仅凭 `is_drained()` 无法安全地改写页表或回收页面。
 
