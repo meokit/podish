@@ -45,14 +45,19 @@
 //! device model's context handle 0: explicit manager/holder watches, deferred
 //! clear, single-delivery events and exact-generation acknowledgement.
 //!
-//! Remaining B36a object graph (not in this slice): nodes, ordinary handles,
-//! strong/weak references and non-context death watches. Later stages:
-//! transactions/queues/priority (B36b), arena/FD (B36c), managed switch and
-//! checkpoint restore/rollback (B36d), plus ioctl ABI/ISA gating and production
-//! syscall entry points.
+//! Non-context nodes, handles, strong/weak and buffer-transfer references,
+//! target-buffer pins, ordered owner notifications and acknowledgement tokens
+//! are implemented in `binder/device/object.rs` over `binder/device/reference.rs`.
+//! Death watches for ordinary handles remain pending in B36a. Later stages
+//! cover transactions, queues and priority (B36b), arena and FD transfer (B36c),
+//! the managed switch and checkpoint restore (B36d), and guest ioctl entry.
 
 mod device;
 
+pub use device::object::{
+    BufferPin, HandleInfo, NodeId, NodeInfo, NodeNotificationKind, NotificationId,
+    OwnerNotification, FLAT_BINDER_FLAG_SECURITY_CONTEXT, MAX_REFERENCES,
+};
 pub use device::{
     BinderDevice, BinderError, BinderResult, ConnectionHandle, ConnectionInfo, ContextManagerInfo,
     DeathEvent, DeathEventKind, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId,

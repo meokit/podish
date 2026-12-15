@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 mod death;
+pub(super) mod object;
+mod reference;
 
 pub use self::death::{DeathEvent, DeathEventKind, DeathWatchId};
 
@@ -243,6 +245,7 @@ struct State {
     manager_uid: Option<u32>,
     manager: Option<ContextManagerInfo>,
     death: death::DeathState,
+    objects: object::Objects,
 }
 
 impl State {
@@ -346,7 +349,9 @@ impl BinderDevice {
 
     /// `LinuxFile.Release` equivalent: invalidates the connection, member
     /// threads and, only if owned by this connection, the context manager.
-    /// Sticky manager UID and all other connections/devices remain untouched.
+    /// The manager UID stays reserved. Closing can queue reference and death
+    /// notifications for other connections on this device. Notification sequence
+    /// exhaustion returns `EOVERFLOW` before the connection is detached.
     /// Closing an already closed or foreign handle fails with `EPERM`.
     pub fn close_connection(&self, connection: ConnectionHandle) -> BinderResult<()> {
         if connection.device != self.id {
@@ -354,6 +359,10 @@ impl BinderDevice {
         }
         let _detached = {
             let mut state = self.state.lock().unwrap();
+            if !state.connections.contains_key(&connection.generation) {
+                return Err(BinderError::PermissionDenied);
+            }
+            state.objects.close_connection(connection)?;
             let record = state
                 .connections
                 .remove(&connection.generation)
