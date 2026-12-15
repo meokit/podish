@@ -144,6 +144,21 @@ impl DispatchSession {
         self.coordinator.submit_service(run, payload)
     }
 
+    /// Submit like `submit_service`, but when all 16 queued and active slots
+    /// are occupied enroll this task as a FIFO wait for credit and return its
+    /// unique ticket immediately. The request stays hidden from
+    /// `start_service` until a queued cancellation or active completion frees
+    /// a slot; promotion fills the queue tail first and never wakes a lane.
+    /// The task keeps the same ticket and async operation while waiting, so
+    /// repeated submission returns `-16` and external wake stays blocked.
+    pub fn submit_service_or_wait(
+        &self,
+        run: RunTicket,
+        payload: u64,
+    ) -> Result<ServiceTicket, i32> {
+        self.coordinator.submit_service_or_wait(run, payload)
+    }
+
     /// Start the oldest queued host-service request. Multiple active requests
     /// may coexist and complete out of order; total queued plus active is
     /// bounded by the shared queue capacity.

@@ -8,7 +8,6 @@ use super::{ExitCoordinator, TaskKey};
 pub(crate) mod idle;
 pub(crate) mod mm_pause;
 pub(crate) mod service;
-use crate::host_service::ServiceQueue;
 use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{
     InterruptReason, InterruptReceipt, InterruptSet, RunBook, RunTicket,
@@ -81,7 +80,7 @@ pub(super) struct DispatchState {
     runbook: RunBook,
     pauses: mm_pause::MemoryPauses,
     idle: idle::IdleRegistry,
-    service: ServiceQueue<service::ServiceRequest>,
+    service: service::ServiceState,
 }
 
 impl Drop for DispatchState {
@@ -1136,6 +1135,8 @@ mod interrupt_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod mm_acceptance;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod credit_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod service_acceptance;
 #[cfg(all(test, not(target_arch = "wasm32")))]

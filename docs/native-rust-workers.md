@@ -275,7 +275,7 @@ Fiberish.Netstack/target/release/tlb_api_test
 
 [Rust 服务队列](../Fiberish.Kernel/src/host_service.rs)的排队请求和已启动请求共享 16 个名额。调用方串行访问队列，按入队顺序调用 `start(max_active)` 领取请求，在锁外执行驱动操作。调用方允许多个请求同时在途时，后启动的请求可以先完成。每张票据只允许完成一次，过期票据和其他队列的票据无法释放当前名额。
 
-排队中的请求可直接取消。关闭队列会丢弃未启动的请求，已启动的请求继续占用名额，直到收到完成通知。队列满时提交返回 `-EAGAIN`。按任务等待空余名额和缓冲区字节额度仍待接入。
+排队中的请求可直接取消。关闭队列会丢弃未启动的请求，已启动的请求继续占用名额，直到收到完成通知。队列满时，非阻塞提交返回 `-EAGAIN`。受控 Rust 会话也可以按任务等待空余名额，详见 B33e、B33f。缓冲区字节额度仍待接入。
 
 现有 `fk_host_service_next` 调用 `start(1)`，[C# 服务泵](../Fiberish.Core/Core/KernelScheduler.HostService.cs)仍按单请求运行。多请求测试覆盖 Rust 队列本身，可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib host_service::tests` 复现。
 
@@ -307,6 +307,23 @@ Fiberish.Netstack/target/release/tlb_api_test
 测试驱动按启动顺序的逆序回复后续请求。每个任务只能领取自己的结果一次。等这些任务全部退出，测试驱动再次尝试派发 A，确认它仍在等待。交付第一份回复后，原来的 lane 0 线程恢复 A。所有线程结束后，测试检查各 lane 都没有遗留任务，已退出的任务无法再次唤醒或关闭。
 
 沿用 B30 的 [Chrome 运行命令](../tests/browser/smp/run.py)。每次启动须恰好收到一条完整的 `[b33]` 记录。该测试覆盖 Rust 标量队列与任务派发，生产 C# 服务泵暂停时的 guest 进度仍需单独验证。
+
+### B33e、B33f 队列满时只挂起申请名额的任务
+
+[受控会话](../Fiberish.Kernel/src/exit/controlled.rs)的 `submit_service_or_wait` 在 16 个名额用尽时，立即返回最终服务票据。Rust 用同一个票据分配器为请求编号，按票据顺序[登记等待任务](../Fiberish.Kernel/src/exit/dispatch/service.rs)。每个任务最多登记一次，等待期间只保留任务身份、操作号、票据和标量参数。宿主无法提前启动或完成这份请求。票据空间耗尽时返回 `-EOVERFLOW`。
+
+| 事件 | 名额与任务状态 |
+| --- | --- |
+| 取消等待、任务退出或回调异常退出 | 移除对应等待记录。它尚未占用名额，其他等待者保持原顺序 |
+| 取消排队中的请求 | 释放一个名额，最早仍在等待的请求以原票据进入队尾 |
+| 关闭已启动请求的任务 | 已启动的请求继续占用名额，直到收到首次有效回复 |
+| 完成已启动的请求 | 在同一把会话锁内递补一个等待者。迟到的回复可以结算原票据，不能唤醒复用了 TID 的任务 |
+
+递补时无需唤醒任务重试。收到回复后沿用 B33b 的交付规则，地址空间暂停期间保留结果。非阻塞提交与等待名额的请求共用容量，新提交的请求无法抢走刚递补的名额。
+
+[Native 独立测试](../Fiberish.Kernel/src/exit/dispatch/credit_acceptance.rs)先启动 16 个请求，等第 17 个任务让出执行权后，再让同一条线程执行另一个任务。提前回复用例在 lane 0 仍持有执行权时，解除 lane 1 的空闲登记并尝试派发。只有 lane 0 归还执行权后，lane 1 才能用新票据领取一次结果。[退出回归](../Fiberish.Kernel/src/exit/dispatch/service/credit.rs)释放三个名额，核对仅存的两名等待者按顺序入队，异常退出和正常退出的请求均不会出现。
+
+可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib credit` 复现。本阶段只覆盖 Rust 标量请求的名额，生产 C# 服务泵和文件 I/O 队列尚未接入。
 
 ### 用进度证明隔离
 

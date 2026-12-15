@@ -7,13 +7,14 @@
 
 use super::{DispatchState, Disposition, Entry, Phase, RunOutcome};
 use crate::exit::{ExitCoordinator, TaskKey};
-use crate::host_service::ServiceQueue;
+use crate::host_service::{Admission, ReservedTicket, ServiceQueue};
 use crate::resident::execution::RunTicket;
 use crate::task::{
     fk_task_async_cancel, fk_task_async_claim, fk_task_async_park, fk_task_async_phase,
     fk_task_async_publish, fk_task_async_take, fk_task_async_wake, Task, PHASE_PARKED,
     PHASE_PUBLISHED,
 };
+use std::collections::BTreeMap;
 
 const INVALID: i32 = -22;
 const BUSY: i32 = -16;
@@ -24,7 +25,7 @@ const BUSY: i32 = -16;
 pub struct ServiceTicket(i64);
 
 #[derive(Clone, Copy)]
-pub(super) struct ServiceRequest {
+struct ServiceRequest {
     key: TaskKey,
     operation: i64,
     payload: u64,
@@ -34,6 +35,71 @@ pub(super) struct ServiceRequest {
 pub(super) struct ServiceLink {
     ticket: ServiceTicket,
     operation: i64,
+}
+
+struct WaitingService {
+    ticket: ReservedTicket,
+    request: ServiceRequest,
+}
+
+// Bounded admission state shared by all controlled tasks under the session
+// mutex. Waiters live in ticket order, so promotion always selects the oldest
+// surviving enrollment. Waiting entries are not in the host-visible queue and
+// reserve no host resources.
+#[derive(Default)]
+pub(super) struct ServiceState {
+    queue: ServiceQueue<ServiceRequest>,
+    waits: BTreeMap<i64, WaitingService>,
+}
+
+impl ServiceState {
+    fn submit(&mut self, request: ServiceRequest) -> Result<ServiceTicket, i32> {
+        self.queue.submit(request).map(ServiceTicket)
+    }
+
+    fn submit_or_wait(&mut self, request: ServiceRequest) -> Result<ServiceTicket, i32> {
+        Ok(match self.queue.submit_or_reserve(request)? {
+            Admission::Queued(raw) => ServiceTicket(raw),
+            Admission::Reserved(ticket) => {
+                let raw = ticket.id();
+                let previous = self.waits.insert(raw, WaitingService { ticket, request });
+                debug_assert!(previous.is_none(), "ticket allocated twice");
+                ServiceTicket(raw)
+            }
+        })
+    }
+
+    fn promote_wait(&mut self) {
+        let Some((_, wait)) = self.waits.pop_first() else {
+            return;
+        };
+        if let Err((ticket, request)) = self.queue.enqueue_reserved(wait.ticket, wait.request) {
+            let raw = ticket.id();
+            let previous = self.waits.insert(raw, WaitingService { ticket, request });
+            debug_assert!(previous.is_none(), "promotion lost its wait");
+        }
+    }
+
+    fn start(&mut self) -> Option<(i64, ServiceRequest)> {
+        self.queue.start(usize::MAX)
+    }
+
+    fn complete(&mut self, raw_ticket: i64) -> Option<ServiceRequest> {
+        let request = self.queue.complete(raw_ticket)?;
+        self.promote_wait();
+        Some(request)
+    }
+
+    // Cancel one entry's owned ticket. A waiting ticket never held credit and
+    // a queued cancellation frees one slot, which promotes the oldest wait.
+    fn cleanup(&mut self, ticket: ServiceTicket) {
+        if self.waits.remove(&ticket.0).is_some() {
+            return;
+        }
+        if self.queue.cancel(ticket.0).is_some() {
+            self.promote_wait();
+        }
+    }
 }
 
 /// Resolve a callback retirement against any service link it still owns.
@@ -53,14 +119,14 @@ pub(super) fn resolve_outcome(entry: &Entry, outcome: RunOutcome) -> RunOutcome 
     }
 }
 
-/// Drop one entry's service link. A queued ticket is retired immediately; an
-/// active host ticket stays charged until `complete_service` retires it, while
-/// the task operation and any unread result are canceled.
-pub(super) fn cleanup_service(service: &mut ServiceQueue<ServiceRequest>, entry: &mut Entry) {
+/// Drop one entry's service link. A waiting or queued ticket is retired
+/// immediately; an active host ticket stays charged until `complete_service`
+/// retires it, while the task operation and any unread result are canceled.
+pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
     let Some(link) = entry.service.take() else {
         return;
     };
-    let _ = service.cancel(link.ticket.0);
+    service.cleanup(link.ticket);
     let _ = fk_task_async_cancel(&entry.task, link.operation);
 }
 
@@ -71,10 +137,11 @@ fn publish_result(task: &Task, operation: i64, result: i64) -> bool {
 }
 
 impl ExitCoordinator {
-    pub(crate) fn submit_service(
+    fn submit_service_mode(
         &self,
         run: RunTicket,
         payload: u64,
+        wait_on_full: bool,
     ) -> Result<ServiceTicket, i32> {
         let key = TaskKey {
             tid: run.tid(),
@@ -114,9 +181,13 @@ impl ExitCoordinator {
             operation,
             payload,
         };
-        match service.submit(request) {
-            Ok(raw) => {
-                let ticket = ServiceTicket(raw);
+        let admitted = if wait_on_full {
+            service.submit_or_wait(request)
+        } else {
+            service.submit(request)
+        };
+        match admitted {
+            Ok(ticket) => {
                 entry.service = Some(ServiceLink { ticket, operation });
                 Ok(ticket)
             }
@@ -127,11 +198,27 @@ impl ExitCoordinator {
         }
     }
 
+    pub(crate) fn submit_service(
+        &self,
+        run: RunTicket,
+        payload: u64,
+    ) -> Result<ServiceTicket, i32> {
+        self.submit_service_mode(run, payload, false)
+    }
+
+    pub(crate) fn submit_service_or_wait(
+        &self,
+        run: RunTicket,
+        payload: u64,
+    ) -> Result<ServiceTicket, i32> {
+        self.submit_service_mode(run, payload, true)
+    }
+
     pub(crate) fn start_service(&self) -> Option<(ServiceTicket, u64)> {
         let mut state = self.lock();
         let dispatch = state.dispatch.as_deref_mut()?;
         // ServiceQueue bounds active calls to the same total capacity.
-        let (raw, request) = dispatch.service.start(usize::MAX)?;
+        let (raw, request) = dispatch.service.start()?;
         Some((ServiceTicket(raw), request.payload))
     }
 
@@ -214,6 +301,9 @@ impl ExitCoordinator {
         true
     }
 }
+
+#[cfg(test)]
+mod credit;
 
 #[cfg(test)]
 mod tests {

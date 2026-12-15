@@ -43,6 +43,22 @@ struct Request {
     arg: u64,
 }
 
+// Detached ticket allocated by `ServiceQueue` for a request waiting on
+// bounded credit. Only this module constructs it, and enqueueing consumes it,
+// so queued ordering can only gain tickets issued by the shared allocator.
+pub(crate) struct ReservedTicket(i64);
+
+impl ReservedTicket {
+    pub(crate) fn id(&self) -> i64 {
+        self.0
+    }
+}
+
+pub(crate) enum Admission {
+    Queued(i64),
+    Reserved(ReservedTicket),
+}
+
 // Bounded queue core shared by the single-active managed adapter and Rust
 // clients. Every operation runs under an exclusive caller borrow; storage is
 // reserved once at construction so no operation allocates.
@@ -80,6 +96,35 @@ impl<T: Copy> ServiceQueue<T> {
         };
         self.queued.push_back((ticket, payload));
         Ok(ticket)
+    }
+
+    // Accept immediately while a slot is free, otherwise allocate a detached
+    // reservation from the same ticket allocator for a FIFO credit wait.
+    pub(crate) fn submit_or_reserve(&mut self, payload: T) -> Result<Admission, i32> {
+        match self.submit(payload) {
+            Ok(ticket) => Ok(Admission::Queued(ticket)),
+            Err(AGAIN) => {
+                let Some(ticket) = next_ticket() else {
+                    return Err(OVERFLOW);
+                };
+                Ok(Admission::Reserved(ReservedTicket(ticket)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    // Enqueue one detached reservation at the queued tail. The reservation and
+    // payload are returned unchanged when no slot is available.
+    pub(crate) fn enqueue_reserved(
+        &mut self,
+        ticket: ReservedTicket,
+        payload: T,
+    ) -> Result<(), (ReservedTicket, T)> {
+        if self.closed || self.occupied() >= DEPTH {
+            return Err((ticket, payload));
+        }
+        self.queued.push_back((ticket.0, payload));
+        Ok(())
     }
 
     // Start the oldest queued entry while fewer than max_active calls are
@@ -631,5 +676,55 @@ mod tests {
                 assert_eq!(service.lock().unwrap().start(1), None);
             }
         });
+    }
+
+    #[test]
+    fn detached_reservation_uses_shared_allocator_and_enqueues_on_free_credit() {
+        let mut queue = ServiceQueue::<u32>::default();
+        let mut tickets = Vec::new();
+        for payload in 0..DEPTH as u32 {
+            tickets.push((queue.submit(payload).unwrap(), payload));
+        }
+        assert_eq!(queue.submit(99), Err(AGAIN));
+        let reserved = match queue.submit_or_reserve(100).unwrap() {
+            Admission::Reserved(ticket) => ticket,
+            Admission::Queued(_) => panic!("full queue admitted a queued ticket"),
+        };
+        let id = reserved.id();
+        assert!(id > tickets.last().unwrap().0);
+        let (reserved, payload) = match queue.enqueue_reserved(reserved, 100) {
+            Ok(()) => panic!("full queue accepted a reserved ticket"),
+            Err(pair) => pair,
+        };
+        assert_eq!(payload, 100);
+        assert_eq!(reserved.id(), id);
+
+        let canceled = tickets[3];
+        assert_eq!(queue.cancel(canceled.0), Some(canceled.1));
+        assert!(queue.enqueue_reserved(reserved, 100).is_ok());
+        let mut started = Vec::new();
+        while let Some(entry) = queue.start(usize::MAX) {
+            started.push(entry);
+        }
+        let expected = tickets
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != 3)
+            .map(|(_, entry)| *entry)
+            .chain(std::iter::once((id, 100)))
+            .collect::<Vec<_>>();
+        assert_eq!(started, expected);
+        for (ticket, _) in started {
+            assert!(queue.complete(ticket).is_some());
+        }
+        assert!(queue.start(usize::MAX).is_none());
+
+        let immediate = match queue.submit_or_reserve(7).unwrap() {
+            Admission::Queued(ticket) => ticket,
+            Admission::Reserved(_) => panic!("free queue reserved a ticket"),
+        };
+        assert!(immediate > id);
+        assert_eq!(queue.start(1), Some((immediate, 7)));
+        assert_eq!(queue.complete(immediate), Some(7));
     }
 }
