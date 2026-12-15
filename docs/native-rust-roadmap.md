@@ -27,7 +27,7 @@ completion, VFS drivers and address-space changes.
 | 6 | Cross-round non-final close, same-round FD reuse and reads within the first four resident memfd pages | Only a live original description can authorize closing a published copy. Guest output must fit one pre-granted stack page |
 | 7 | [Per-syscall service profile](browser-rust-syscalls.md#按系统调用定位停轮) counts direct calls, classifies deferred calls and measures owner work | Joined round time includes reconciliation. Driver counts cover file read/write and ioctl dispatch |
 | 8 | Shared Rust file-read completion policy, Browser VMA generations, stale fault and memfd invalidation regressions | Worker grants still end at the join. Async I/O, mappings, invalidation and final close stay on the owner |
-| 9 | [Queued OPFS cold reads](browser-rust-syscalls.md#silkfs-外置文件异步读取) for external SilkFS payloads, including file-backed faults, with Rust tickets and scheduler wakeups | The scheduler owner submits reads and publishes pages. Batch 17 extends this path to payload mutations. Batch 19 queues metadata publication |
+| 9 | [Queued OPFS cold reads](browser-rust-syscalls.md#silkfs-外置文件异步读取) for external SilkFS payloads, including file-backed faults, with Rust tickets and scheduler wakeups | The scheduler owner publishes pages. Batch 21 lets AArch64 lanes submit eligible reads. Batch 17 extends this path to payload mutations. Batch 19 queues metadata publication |
 | 10 | [Shared VFS](browser-rust-syscalls.md#共享路径解析与挂载) on wasm32 covers raw path bytes, symlink traversal, namei policy, directory records, dentry cache, inode references, aliases, superblocks and mounts | The Browser scheduler owner runs the walk, invokes drivers, checks permissions and publishes managed objects. Worker lanes still join for pathname operations |
 | 11 | [Shared tmpfs and memfd](browser-rust-syscalls.md#tmpfs-与-memfd) use a Rust inode length, growth reservation, seal set, mount budget and sparse page transfers. Both targets share the Rust page index, shrink and writeback plans | The owner coordinates append, acquires pages and publishes dirty and mapping effects. Direct Worker access retains the existing bounded memfd read grants |
 | 12 | [Shared file offsets](browser-rust-syscalls.md#共享文件偏移和向量读写) and Rust I/O completion for scalar and vector transfers. AArch64 Workers also handle bounded resident memfd read through dup aliases | The owner handles vectors, writes, lseek, missing grants, busy offsets, faults and driver effects |
@@ -38,8 +38,9 @@ completion, VFS drivers and address-space changes.
 | 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Batch 18 supplies dedicated Native workers |
 | 17 | [Queued OPFS mutations](browser-rust-syscalls.md#silkfs-外置文件异步写回) cover guest opens, writes, truncation, flush, explicit close and unlink. Rust orders barriers and retries redirtied pages | The scheduler submits requests and publishes state. Synchronous metadata requests, volume recovery and teardown can still block it |
 | 18 | [Dedicated Native workers](native-rust-kernel.md#dedicated-native-io-workers) run SilkFS Software payload I/O and Hostfs cold vector reads and durability barriers | Native Auto and HostMapped retain mapped I/O. Hostfs opens and writes can still occupy the owner. Batch 20 queues eligible cold faults |
-| 19 | [Native connection threads](../Fiberish.Kernel/src/silk_db/executor.rs) and [Browser volume workers](../Podish.Browser/frontend/public/podish-silk-worker.mjs) own SQLite from open to close. Queued flush and orphan removal submit whole transactions | Synchronous reads, namespace edits, inline transitions and shutdown wait for the same FIFO. Direct vCPU submission is pending |
+| 19 | [Native connection threads](../Fiberish.Kernel/src/silk_db/executor.rs) and [Browser volume workers](../Podish.Browser/frontend/public/podish-silk-worker.mjs) own SQLite from open to close. Queued flush and orphan removal submit whole transactions | Synchronous reads, namespace edits, inline transitions and shutdown wait for the same FIFO. SQLite requests still originate on the owner |
 | 20 | [Shared file mapping policy](../Fiberish.Kernel/src/mapped_io.rs) covers restartable page reads, msync and writeback ranges. [SilkFS](browser-rust-syscalls.md#共享文件映射和-msync) tracks dirty generations and queues range barriers. Native Unix Hostfs workers prefetch eligible mapped pages | The scheduler snapshots dirty mappings and installs pages. Hostfs writable shared faults, synchronous unmap and teardown can still occupy it |
+| 21a | [Browser AArch64 Worker submissions](browser-rust-syscalls.md#worker-提交整页定位读) reserve real per-volume tickets for aligned 4 KiB pread64 on external SilkFS files | The owner validates and adopts cold reads, dispatches OPFS, parks the task and copies out. Shared offsets, vectors, writes and mapped faults still enter through the owner |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -71,7 +72,8 @@ Do not serialize path resolution or cache hits through that worker.
 | 18 | Add bounded Native I/O workers for SilkFS and Hostfs using the same requests | Verify descriptor reuse, partial transfers and parallel work on independent files with a stalled flush |
 | 19 | Move each SQLite connection and its VFS handles to a storage executor. Submit whole transactions | Check WAL recovery, exclusive volume ownership, commit ordering, cancellation before execution and completion after task exit |
 | 20 | Unify file-backed mmap faults, dirty tracking and writeback | Race faults with truncate, unmap, fork, msync and final close. Preserve writes that race an older flush |
-| 21 | Allow vCPU workers to submit protected I/O requests directly | Check page and descriptor lifetimes, signal restart, exit and checkpoint across lanes |
+| 21a | Submit protected, one-page positioned reads from AArch64 vCPUs | Check descriptor reuse, destination protection, signal restart, exit and checkpoint admission |
+| 21b | Extend submission to partial and multi-page reads. Give shared offsets a versioned lease before extending read | Measure the owner path, test short transfers and lseek races, and verify a live multi-vCPU checkpoint with pending I/O before widening grants |
 | 22 | Migrate remaining filesystem providers including procfs, devpts and FUSE | Validate guest boot, cancellation, checkpoint and restore across providers |
 
 Never retain guest pointers across suspension. Revalidate the destination and
@@ -112,7 +114,13 @@ holds an OPFS write while the parent updates the same page after fork.
 The guest closes the fd before faulting and checks the bytes on a new boot.
 The [Native tests](../Fiberish.Tests/Syscalls/AsyncMappingReadTests.cs)
 retire the caller between two mapped ranges and deliver a late completion.
-Batch 21 must preserve these lifetimes when a vCPU submits the request.
+
+Batch 21a uses four metadata-only slots within the existing ticket and byte
+limits. The [lane guest](../tests/browser/opfs_lane.py) holds the first OPFS
+read while a sibling replaces the fd, revokes write access, interrupts the
+reader or kills the child. The [queue test](../Fiberish.Tests/Core/HostIoQueueTests.cs)
+checks checkpoint eligibility separately for two outstanding reads. The live
+Browser checkpoint fixture currently uses one vCPU and a temporary overlay.
 Keep host page installation and guest copyout on the owner until a grant
 covers the exact mapping generation, page and file.
 

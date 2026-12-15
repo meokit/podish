@@ -21,6 +21,14 @@ Any other operation on that inode waits for its predecessors, including a
 dispatched write whose task has exited. Other inodes can pass that barrier.
 A busy backend keeps the original ticket queued until the next wakeup.
 
+Browser AArch64 lanes can [submit aligned reads](browser-rust-syscalls.md#worker-提交整页定位读)
+through a per-volume port. Its four slots share both budgets with owner
+requests. A lane allocates only an ID and a fixed record. The owner resolves
+the original description before publishing fd changes. Only validated misses
+enter dispatch order and acquire a buffer, using the same ID. A cache hit,
+fault or abandoned slice releases unused credits at join or slice cleanup.
+Native keeps admission counters inline with no lane port.
+
 The [scheduler adapter](../Fiberish.Core/Core/HostIoQueue.cs) borrows Rust
 buffers only during submission and polling. Each worker owns its bytes.
 On Native, four dedicated background threads serve all volumes in the process.

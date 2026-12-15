@@ -102,7 +102,7 @@ done
 
 ## SilkFS 外置文件异步读取
 
-第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。第 17 批把外置文件的打开、写回等操作也接入队列。第 19 批把 SQLite 移入单独的 Worker。内联数据和同步元数据请求仍可能占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
+第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。第 17 批把外置文件的打开、写回等操作也接入队列。第 19 批把 SQLite 移入单独的 Worker。内联数据和同步元数据请求仍可能占用调度线程。第 21a 批允许 Worker 提交外置文件的整页定位读，OPFS 派发和返回值仍由调度线程处理。
 
 1. [SilkInode](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs) 按文件页提交最多 4096 字节的请求。普通读在恢复时重查 inode 版本和驻留页，保留并发写入的数据。缺页由现有的 VMA 完成路径重验。
 2. 第 16b 批让 Browser 和 Native 共用每卷一个的 [Rust 请求队列](../Fiberish.Kernel/src/io_queue.rs)。每卷最多容纳 32 个请求，最多 16 个在执行。Rust 请求缓冲区共用 64 KiB 额度，包含尚未领取的结果。同一文件的读可以并行派发，修改操作要等该文件的前序请求完成。队列满时，[调度器桥接层](../Fiberish.Core/Core/HostIoQueue.cs)挂起申请者。后端暂时没有空位时，按原票据和位置等待重试。
@@ -283,6 +283,26 @@ python3 -B tests/browser/opfs_msync.py "$I386_OUT/wwwroot" --arch i386 --chromiu
 
 调度线程仍负责采集脏页、发起请求和安装页面。同步解除映射、关闭卷和内部同步写回仍可能阻塞它。延迟测试只验证执行顺序和其他任务的进展。
 
+## Worker 提交整页定位读
+
+第 21a 批覆盖 Browser AArch64 并行轮次。已授权的直接 SilkFS 外置文件可以用 `pread64` 请求文件范围内、偏移按 4096 字节对齐的一整页。首次未获得授权时，Worker 记录 fd，调度线程在下一轮重新查表。内联文件、共享偏移的普通文件读取、向量、写入和映射缺页继续由调度线程发起。
+
+1. Worker 在[描述符表](../Fiberish.Kernel/src/fd/browser.rs)的同一次加锁中解析原始文件或临时副本，并向[卷队列](../Fiberish.Kernel/src/io_queue.rs)提交请求。每卷最多暂存 4 条，每个任务每轮至多 1 条，与普通请求共享 32 个编号名额和 64 KiB 字节额度。Worker 只写入定长记录，不保存 guest 地址，也不调用 JS。
+2. 所有 Worker 返回后，调度线程在发布描述符变更前按 TID 取出原文件身份。系统调用照常获得文件引用并解析用户页。只有未命中缓存、文件和卷相同、inode 版本仍有效且请求范围匹配时，[调度线程](../Fiberish.Core/Core/HostIoQueue.Browser.cs)才采用原编号，把它按采用顺序加入派发队列。未认领的记录在汇合时释放。未采用的记录在本轮清理时释放。
+3. 已采用的请求沿用任务的异步登记、信号和退出清理。回复后重新检查文件页状态并解析用户目标页。调度线程只在任务没有活跃请求时允许其作为可运行任务进入检查点。真实浏览器的[快照恢复测试](browser-snapshots.md)目前只覆盖单 vCPU 临时 overlay。
+
+`rust_io_submitted` 统计汇合时交给调度线程的请求，`rust_io_adopted` 统计实际进入派发队列的请求。命中缓存时两者可能不同。这些 SVC 仍计入 `svc_deferred`，不会增加 memfd 的 `rust_preads`。
+
+[Chrome 测试](../tests/browser/opfs_lane.py)在 OPFS Worker 内暂停第一个冷读至少 500 ms。分别验证 fd 替换、撤销目标页权限后的 EFAULT 和原缓冲区、SA_RESTART、子进程退出后重读。单核运行相同用例，多核还检查 Worker 请求计数。
+
+```sh
+for n in 1 2 4; do
+  for mode in '' --protect --restart --kill; do
+    python3 -B tests/browser/opfs_lane.py "$WWWROOT" --vcpus "$n" --chromium "$CHROME" $mode || exit 1
+  done
+done
+```
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -312,7 +332,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 21 批，让 vCPU Worker 在已获得文件和页面访问权时直接提交 I/O。验证描述符复用、映射失效、信号重启、任务退出和检查点。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 21b 批，扩展到非整页和跨页定位读。共享偏移读需要验证 lseek 竞争和短传输。多核在途 I/O 还需要真实的检查点与恢复测试。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
