@@ -54,17 +54,22 @@ per-syscall profile to select further parallel operations for real workloads.
 
 ## Independent Browser scheduling
 
-Prioritize dispatch over expanding individual I/O grants. A busy vCPU should
-be able to park its current task and run another eligible task while unrelated
-vCPUs continue. The current owner also executes lane zero. Move host-only work
-to an asynchronous service and account for its CPU cost separately.
+Use [one Rust vCPU runtime](#shared-rust-vcpu-runtime) for Native and Browser.
+A vCPU should be able to park its current guest task and run another eligible
+task while unrelated vCPUs continue. Keep lane zero on the current owner
+during the pool migration. Separate host work from guest execution in batch
+25 and measure its CPU cost separately.
 
 | Batch | Deliverable | Evidence required |
 | --- | --- | --- |
 | 22 (landed) | Share Rust task and wait state, run queue membership, priority inheritance, aging and CPU placement across Browser and Native | Reject duplicate admission and stale generations. Exercise TID reuse, priority, affinity, repeated waits, exit and checkpoint queue order on both targets |
-| 23 | Let resident Browser workers claim additional runnable tasks from bounded per-CPU queues, starting with the Native ready lease protocol | No simultaneous owners or stale claims. Show task switches without an intervening owner dispatch, fair service and prompt urgent stops |
+| 23a | Prove Rust thread creation, wake, JS message delivery and shutdown on the shipping toolchains | Exercise startup failure, repeated pool creation, JIT traffic and stop during a pending JS callback in Chrome and the equivalent lifecycle on Native |
+| 23b | Extract one Rust worker state machine, completion protocol and pool lifetime | Race submit, wake, cancel, stop and restart. Join every started thread before releasing any borrowed state |
+| 23c | Replace per-slice managed execution callbacks with a Rust-to-CPU interface | Cover AArch64 on both platforms and Native i386 and mixed cohorts. Verify PC, service results, faults and urgent stops |
+| 23d | Move thread creation, dispatch and teardown into the shared Rust pool on both platforms | Delete the replaced C# thread and C++ pool owners. Preserve worker-local JIT state, cross-worker module reuse and existing single-core behavior |
+| 23e | Share ready leases and bounded per-CPU dispatch for additional eligible AArch64 tasks | No simultaneous owners or stale claims. Show task switches without an intervening owner dispatch, fair service and prompt urgent stops |
 | 24 | Park and resume Rust syscall operations by task identity and wait generation | Race completion with park, signals and exit. Deliver the result once and allow independent guest work while I/O waits |
-| 25 | Queue managed driver calls to a host service with owned arguments and asynchronous replies | Stall one driver and show unrelated lanes still retire instructions. Check cancellation, saturation and shutdown |
+| 25 | Queue managed driver calls to a host service with owned arguments and asynchronous replies. Separate lane zero from the host service for SMP | Stall one driver and show unrelated lanes still retire instructions. Check cancellation, saturation, CPU cost, pool capacity and shutdown |
 | 26 | Move timer expiry, signal delivery and exit coordination to Rust safe points | Exercise targeted and process signals, restart, timer ordering, thread group exit and TID reuse |
 | 27 | Protect concurrent MM changes with page pins, deferred reclamation and cross-vCPU translation invalidation | Race faults and native execution with unmap, fork, protection, JIT invalidation and page reuse |
 | 28 | Remove routine round barriers. Keep explicit rendezvous for checkpoint, process teardown and MM operations that need all lanes stopped | Verify independent dispatch, idle wakeups, work stealing, urgent stop and multi-vCPU checkpoint and restore under load |
@@ -73,6 +78,71 @@ Track task switches per owner visit, time spent waiting for peers and host
 service latency separately. Compare performance only against a separate
 build of `main`. Keep the existing join while resources still have round-scoped
 lifetimes. Resume filesystem expansion below as the scheduling protocols land.
+
+### Shared Rust vCPU runtime
+
+The unit of parallelism is a long-lived vCPU thread per active lane. Guest
+threads are schedulable tasks, free to migrate within their CPU masks. Each
+emulator session owns its own pool. Rust owns creation, work publication,
+parking, wakeup, task claims, completion, stop and join. Keep the platform
+boundary small enough to run the same scheduling code on both targets.
+
+| Component | Responsibility |
+| --- | --- |
+| Rust kernel | Extend [resident.rs](../Fiberish.Kernel/src/resident.rs) with pool ownership and a resumable worker loop. Reuse [leases.rs](../Fiberish.Kernel/src/leases.rs), [lanes.rs](../Fiberish.Kernel/src/lanes.rs) and the shared ready queue |
+| Native thread adapter | Start named Rust threads with owned join handles. Retire [managed thread creation](../Fiberish.Core/Core/KernelScheduler.Resident.cs) once the native CPU path can run without managed callbacks |
+| Browser thread adapter | Start and join Emscripten pthreads from Rust using the prewarmed Worker pool. Bind each lane to its pthread, TLS, Wasm instance and JIT channel for its lifetime |
+| C++ engine and JS | Execute a bounded slice, poll interrupts, manage MMU and JIT resources, and deliver browser module messages. Expose lane operations from [browser_smp.cpp](../libfibercpu/src/browser_smp.cpp) without a second scheduler |
+| C# host | Start and stop the session, root managed objects, prepare grants and handle structured requests. Keep driver and checkpoint coordination here while batches 24–28 move the remaining decisions |
+
+**Thread entry and browser progress.** Start batch 23a with a small probe
+linked into the actual shared-memory publish. Test Rust `std::thread::Builder`
+on both targets. A Browser entry must also support the existing
+`PumpModules` handoff to the JS event loop. A returned Rust thread closure
+cannot represent a live lane with an outstanding resume callback. Prove
+that messages progress while the thread is alive, or select a thin Rust
+pthread adapter with an explicit resume entry at build time. Ship one
+adapter per platform. Never unwind through the ABI or retain a Rust stack
+borrow across a JS yield. Bind resume callbacks to an owned pool generation
+and lane, cancel or drain them before join, and reject stale callbacks.
+Exercise both message arrival and timeout. Preserve peer JIT reuse.
+
+**Pool size.** For 23a–23e, run the same Rust dispatch step on the owner
+for lane zero and start N−1 peers. Keep [prewarming](../Podish.Browser/native/smp-worker.js)
+and [strict pool capacity](../Podish.Browser/native/browser-smp.targets)
+in sync. For batch 25 SMP, prewarm N peers before detaching lane zero,
+including the four-vCPU case. Report the extra thread, stack and idle cost.
+Preserve the single-vCPU inline path and Browser i386 single-core support.
+Keep OPFS handles, JS event processing and blocking host I/O on their own
+service paths. They must never occupy a parked vCPU waiting for a reply.
+
+**Execution boundary.** Implement one versioned slice request and result
+contract with target-specific CPU entry points. Include task identity,
+dispatch generation, physical lane, pinned CPU context, address-space
+generation, budget and stop signal. Return consumed work and a typed exit
+for yield, service, wait, fault, stop or failure. Preserve the advanced PC
+for a consumed SVC and the retry PC for a fault. Check ABI sizes on wasm32
+and Native. Use opaque handles and explicit lifetimes. Move the current
+[stack-allocated Browser slice](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs)
+to owned storage before allowing any dispatch to outlive its caller.
+
+**Ownership and stop.** Keep the global queue single-writer during batch
+23. Grant workers a bounded ordered subset. Validate task identity, lease
+generation and CPU eligibility at claim time. Reconcile each claim once
+and preserve the order of unused entries. Publish the result before waking
+the consumer. Do not hold queue locks across CPU execution, JS callbacks
+or host calls. Stop closes admission, cancels unclaimed work, interrupts
+running lanes, drains callbacks, joins started peers and then releases
+engine and managed roots. Use the same teardown after partial startup.
+Checkpoint only logical task and wait state. Issue fresh leases on restore.
+
+**Acceptance.** Keep the round join through the pool cutover. In 23e,
+require a trace showing two distinct guest tasks executed by the same
+worker under one owner submission. Run the [ready queue guest](../tests/browser/ready_queue.py),
+JIT channel tests, OPFS cancellation, snapshot restore and Native mixed
+SMP tests. Measure owner visits, worker switches, idle wake latency,
+stop latency and time blocked at joins. Retire each superseded execution
+path in the same cutover. Use a separate build of `main` for comparisons.
 
 ## Browser filesystem migration
 
