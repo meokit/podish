@@ -647,6 +647,64 @@ public partial class KernelScheduler
         }
 #endif
 
+        private bool VisitOwnerUrgentStop()
+        {
+            // Read-only managed owner visit between native completions. Do not
+            // drain events, execute guest callbacks, inspect ordinary ready/
+            // timer/channel state or alter leases here: only actual urgent
+            // ingress or a scheduler stop closes admission and drains jobs.
+            return _scheduler._urgentGuestStop || !_scheduler.Running;
+        }
+
+        private static int EmergencyDrainNativeRound(NativeCpuPool pool, ulong generation)
+        {
+            int result;
+            try
+            {
+                // One urgent request closes fresh admission and must prove the
+                // native round terminal in that single call.
+                result = pool.Advance(generation, NativeCpuPool.AdvanceUrgentDrain);
+            }
+            catch (Exception error)
+            {
+                Environment.FailFast(
+                    $"Native CPU pool generation {generation} emergency mode-2 drain threw. " +
+                    "This is a native advance ABI invariant failure: a live round cannot unwind without terminal proof.",
+                    error);
+                throw;
+            }
+            if (result is not (NativeCpuPool.AdvanceDrainedSuccess or NativeCpuPool.AdvanceDrainedFailed))
+            {
+                Environment.FailFast(
+                    $"Native CPU pool generation {generation} emergency mode-2 drain returned {result}; " +
+                    "expected terminal 0 or 1. This is a native advance ABI invariant failure: " +
+                    "a live round cannot unwind without terminal proof.");
+                throw new InvalidOperationException("Environment.FailFast returned.");
+            }
+            return result;
+        }
+
+        private int AdvanceWorkers(ulong generation)
+        {
+            var urgent = VisitOwnerUrgentStop();
+            while (true)
+            {
+                var mode = urgent ? NativeCpuPool.AdvanceUrgentDrain : NativeCpuPool.AdvanceWaitOne;
+                var result = _pool.Advance(generation, mode);
+                if (result is NativeCpuPool.AdvanceDrainedSuccess or NativeCpuPool.AdvanceDrainedFailed)
+                    return result;
+                if (urgent)
+                    throw new InvalidOperationException(
+                        "Native urgent mode-2 advance did not drain the active round in one call.");
+                if (result != NativeCpuPool.AdvancePending &&
+                    result != NativeCpuPool.AdvancePendingProgress)
+                    throw new InvalidOperationException("Native Rust CPU pool rejected the active round generation.");
+                // One completion (or a pending step) retired; visit the managed
+                // owner read-only before requesting the next native advance.
+                urgent |= VisitOwnerUrgentStop();
+            }
+        }
+
         private void RunWorkers(int count, ulong continuationLimit)
         {
             var capacity = Slices.Length;
@@ -655,7 +713,7 @@ public partial class KernelScheduler
             var buffers = _pool.AcquireRound(plan);
             var ownerThreadId = Environment.CurrentManagedThreadId;
             var generationOpen = false;
-            var finished = false;
+            ulong generation = 0;
             try
             {
                 for (var index = 0; index < count; ++index)
@@ -665,29 +723,57 @@ public partial class KernelScheduler
                         followup: false);
                 }
                 buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
-                var generation = _pool.Begin(buffers, continuationLimit);
+                generation = _pool.Begin(buffers, continuationLimit);
                 if (generation == 0)
                     throw new InvalidOperationException("Native Rust CPU pool rejected the round.");
                 generationOpen = true;
                 var inlineResult = 1;
-                if (_pool.InlineLaneZero && buffers.Requests[0].Cpu != 0)
-                    inlineResult = _pool.Inline(generation);
-                var endResult = _pool.End(generation);
+                int endResult;
+                if (_pool.InlineLaneZero)
+                {
+                    if (buffers.Requests[0].Cpu != 0)
+                        inlineResult = _pool.Inline(generation);
+                    endResult = _pool.End(generation);
+                    if (endResult is not (NativeCpuPool.AdvanceDrainedSuccess or NativeCpuPool.AdvanceDrainedFailed))
+                        throw new InvalidOperationException("Native Rust CPU pool rejected the inline round generation.");
+                }
+                else
+                {
+                    endResult = AdvanceWorkers(generation);
+                }
                 generationOpen = false;
                 CompleteRequests(buffers, capacity, inlineResult, endResult);
                 HarvestFollowups(plan, buffers, capacity, submission);
-                finished = true;
             }
-            finally
+            catch (Exception)
             {
                 if (generationOpen)
                 {
-                    try { _pool.End(_pool.CurrentGeneration); }
-                    catch { /* preserve the original exception */ }
+                    // Exceptional path after successful Begin with a live
+                    // generation: one emergency mode 2 must prove terminal
+                    // before guest MM guards, roots or callbacks are released.
+                    EmergencyDrainNativeRound(_pool, generation);
+                    generationOpen = false;
                 }
-                if (!finished) ResetRequestEnvironments(buffers, capacity);
-                _pool.ReleaseRound();
+                try
+                {
+                    try
+                    {
+                        ResetRequestEnvironments(buffers, capacity);
+                    }
+                    finally
+                    {
+                        _pool.ReleaseRound();
+                    }
+                }
+                catch
+                {
+                    // Preserve the original exception after a proven drain;
+                    // unproven drains fail fast inside EmergencyDrainNativeRound.
+                }
+                throw;
             }
+            _pool.ReleaseRound();
 #if FIBER_AARCH64_SMP
             for (var index = 0; index < capacity; ++index)
                 if (Slices[index].Task is { } task && task.CPU.IsAArch64) task.CPU.CommitStagedFaultPages();
@@ -1171,45 +1257,71 @@ public partial class KernelScheduler
             });
             try
             {
-                // The special mixed i386 owner window executes on the owner thread
-                // and quiesces these ARM workers before any managed callback. Pool
-                // lane zero stays parked; only worker lanes enter the Rust pool.
-                for (var index = 1; index < workerLimit; ++index)
+                try
                 {
-                    if (Slices[index].Task is not { } worker) continue;
-                    Slices[index].MixedOwner = true;
-                    PrepareRequest(buffers, index, count, submission, worker, Slices[index], localResume: false,
-                        followup: false);
+                    // The special mixed i386 owner window executes on the owner thread
+                    // and quiesces these ARM workers before any managed callback. Pool
+                    // lane zero stays parked; only worker lanes enter the Rust pool.
+                    for (var index = 1; index < workerLimit; ++index)
+                    {
+                        if (Slices[index].Task is not { } worker) continue;
+                        Slices[index].MixedOwner = true;
+                        PrepareRequest(buffers, index, count, submission, worker, Slices[index], localResume: false,
+                            followup: false);
+                    }
+                    _mixedBuffers = buffers;
+                    _mixedCount = count;
+                    buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
+                    _mixedGeneration = _pool.Begin(buffers);
+                    if (_mixedGeneration == 0)
+                    {
+                        _mixedBuffers = null;
+                        throw new InvalidOperationException("Native Rust CPU pool rejected the mixed round.");
+                    }
+                    _mixedWorkerLimit = workerLimit;
+                    started = true;
+                    owner.RunPreparedGuestSlice(instructionLimit, stepping, () => QuiesceMixedWorkers());
                 }
-                _mixedBuffers = buffers;
-                _mixedCount = count;
-                buffers.Timings[0].HostThreadId = (uint)ownerThreadId;
-                _mixedGeneration = _pool.Begin(buffers);
-                if (_mixedGeneration == 0)
+                catch (Exception)
                 {
-                    _mixedBuffers = null;
-                    ResetMixedEnvironments(buffers, count);
-                    throw new InvalidOperationException("Native Rust CPU pool rejected the mixed round.");
+                    if (started)
+                    {
+                        try
+                        {
+                            QuiesceMixedWorkers(emergency: true);
+                        }
+                        catch
+                        {
+                            // Preserve the original exception after a proven
+                            // drain; unproven drains fail fast inside Quiesce.
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var generation = _mixedGeneration;
+                            if (generation != 0)
+                            {
+                                EmergencyDrainNativeRound(_pool, generation);
+                                _mixedGeneration = 0;
+                            }
+                            ResetMixedEnvironments(buffers, count);
+                            _mixedBuffers = null;
+                            _pool.ReleaseRound();
+                        }
+                        catch
+                        {
+                            // Preserve the original exception after a proven
+                            // drain; unproven drains fail fast inside EmergencyDrainNativeRound.
+                        }
+                    }
+                    throw;
                 }
-                _mixedWorkerLimit = workerLimit;
-                started = true;
-                owner.RunPreparedGuestSlice(instructionLimit, stepping, QuiesceMixedWorkers);
+                if (started) QuiesceMixedWorkers();
             }
             finally
             {
-                if (started) QuiesceMixedWorkers();
-                else
-                {
-                    if (_mixedGeneration != 0)
-                    {
-                        try { _pool.End(_mixedGeneration); }
-                        catch { /* preserve the original exception */ }
-                        _mixedGeneration = 0;
-                    }
-                    ResetMixedEnvironments(buffers, count);
-                    _mixedBuffers = null;
-                    _pool.ReleaseRound();
-                }
                 engine.SetMixedGuestQuiescence(null);
             }
         }
@@ -1223,20 +1335,53 @@ public partial class KernelScheduler
             }
         }
 
-        private void QuiesceMixedWorkers()
+        private void QuiesceMixedWorkers(bool emergency = false)
         {
             if (_mixedGeneration == 0) return;
-            AArch64Native.SetRoundStop(RoundStop, 1);
             _mixedWorkerLimit = 0;
             var buffers = _mixedBuffers;
             var generation = _mixedGeneration;
             _mixedGeneration = 0;
             _mixedBuffers = null;
-            if (buffers == null) return;
+            if (buffers == null)
+            {
+                // A live generation without buffers is inconsistent; prove the
+                // native round terminal before releasing anything, then surface
+                // the managed invariant failure.
+                EmergencyDrainNativeRound(_pool, generation);
+                _pool.ReleaseRound();
+                throw new InvalidOperationException(
+                    $"Native mixed CPU pool generation {generation} lost its round buffers.");
+            }
             var count = _mixedCount;
+            ExceptionDispatchInfo? failure = null;
+            int endResult;
+            if (emergency)
+            {
+                // Exceptional unwind: one mode 2 must prove terminal before
+                // any guest MM guard, slice root or callback is released.
+                endResult = EmergencyDrainNativeRound(_pool, generation);
+            }
+            else
+            {
+                try
+                {
+                    // SetRoundStop is part of the protected normal path: if the
+                    // entry point throws, the catch below still initiates the
+                    // single emergency mode-2 drain before unwinding.
+                    AArch64Native.SetRoundStop(RoundStop, 1);
+                    endResult = _pool.End(generation);
+                    if (endResult is not (NativeCpuPool.AdvanceDrainedSuccess or NativeCpuPool.AdvanceDrainedFailed))
+                        throw new InvalidOperationException("Native mixed CPU pool round did not drain.");
+                }
+                catch (Exception error)
+                {
+                    endResult = EmergencyDrainNativeRound(_pool, generation);
+                    failure = ExceptionDispatchInfo.Capture(error);
+                }
+            }
             try
             {
-                var endResult = _pool.End(generation);
                 for (var index = 1; index < count; ++index)
                 {
                     var slice = Slices[index];
@@ -1250,7 +1395,6 @@ public partial class KernelScheduler
                         : Math.Max(1, (long)(timing.ElapsedNs * (double)Stopwatch.Frequency / 1_000_000_000.0));
                     if (request.KernelEnter != 0)
                         worker.CPU.ApplyKernelRound(worker, ref buffers.KernelRound(index));
-                    worker.CPU.EndStructuredAArch64Slice();
                     var result = buffers.Results[index];
                     if (result.Size != NativeCpuAbi.ResultSize ||
                         result.Version != NativeCpuAbi.Version ||
@@ -1262,11 +1406,16 @@ public partial class KernelScheduler
                     worker.AddCpuTime(FiberTask.ConvertStopwatchTicksToNanoseconds(slice.ElapsedTicks));
                 }
             }
+            catch (Exception error)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(error);
+            }
             finally
             {
                 ResetMixedEnvironments(buffers, count);
                 _pool.ReleaseRound();
             }
+            failure?.Throw();
         }
 #endif
 
@@ -1275,10 +1424,17 @@ public partial class KernelScheduler
 #if FIBER_AARCH64_SMP && FIBER_GUEST_I386
             if (_mixedGeneration != 0)
             {
-                try { _pool.End(_mixedGeneration); }
-                finally { _mixedGeneration = 0; }
+                try
+                {
+                    QuiesceMixedWorkers();
+                }
+                catch
+                {
+                    // Cleanup already completed after a proven drain; unproven
+                    // drains fail fast inside QuiesceMixedWorkers.
+                }
             }
-            _mixedBuffers = null;
+            if (_pool.CurrentGeneration == 0) _mixedBuffers = null;
 #endif
             _pool.ReleaseRound();
             _pool.Dispose();

@@ -189,15 +189,26 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_inline_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int fk_cpu_pool_inline_v1(nint pool, ulong generation);
 
-    [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_end_v1", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int fk_cpu_pool_end_v1(nint pool, ulong generation);
+    [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_advance_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int fk_cpu_pool_advance_v1(nint pool, ulong generation, uint mode);
+
+    internal const uint AdvanceTry = 0;
+    internal const uint AdvanceWaitOne = 1;
+    internal const uint AdvanceUrgentDrain = 2;
+    internal const int AdvanceRejected = -1;
+    internal const int AdvanceDrainedFailed = 0;
+    internal const int AdvanceDrainedSuccess = 1;
+    internal const int AdvancePending = 2;
+    internal const int AdvancePendingProgress = 3;
 
     private readonly Handle _handle;
     private readonly NativeRoundBuffers _round;
     private readonly object _gate = new();
+    private int _ownerCallActive;
     private NativeFollowupPlan? _plan;
     private long _submission;
     private ulong _currentGeneration;
+    private bool _roundProven;
     private bool _roundActive;
     private bool _leaseHeld;
     private bool _disposePending;
@@ -241,113 +252,133 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     internal NativeFollowupPlan AcquireFollowupPlan(uint mode, int laneCount, int candidateCount, int maxRuns,
         ulong stop)
     {
-        if (_plan == null)
-            _plan = new NativeFollowupPlan(mode, laneCount, candidateCount, maxRuns, stop);
-        else
-            _plan.ResetFor(mode, laneCount, candidateCount, maxRuns, stop);
-        return _plan;
+        lock (_gate)
+        {
+            if (_roundActive || _leaseHeld || _currentGeneration != 0 ||
+                _disposePending || _handleDisposed || _handle.IsClosed || _handle.IsInvalid)
+                throw new InvalidOperationException(
+                    "A Native CPU pool follow-up plan cannot be acquired while a round is active or the pool is disposed.");
+            if (_plan == null)
+                _plan = new NativeFollowupPlan(mode, laneCount, candidateCount, maxRuns, stop);
+            else
+                _plan.ResetFor(mode, laneCount, candidateCount, maxRuns, stop);
+            return _plan;
+        }
     }
 
     internal NativeRoundBuffers AcquireRound(NativeFollowupPlan? plan)
     {
         lock (_gate)
         {
-            if (_roundActive || _disposePending)
+            if (_roundActive || _leaseHeld || _currentGeneration != 0 ||
+                _disposePending || _handleDisposed || _handle.IsClosed || _handle.IsInvalid)
                 throw new InvalidOperationException("A Native CPU pool round is already active or disposed.");
             _round.Reset(plan);
             _roundActive = true;
+            _roundProven = true; // no native round has started yet
             return _round;
         }
     }
 
+    private bool TryEnterOwnerCall() => Interlocked.CompareExchange(ref _ownerCallActive, 1, 0) == 0;
+    private void ExitOwnerCall() => Volatile.Write(ref _ownerCallActive, 0);
+
     internal void ReleaseRound()
     {
-        ulong generation;
-        lock (_gate)
+        if (!TryEnterOwnerCall()) return;
+        try
         {
-            if (!_roundActive) return;
-            generation = _currentGeneration;
-        }
-        if (generation != 0)
-        {
-            try
+            var releaseHandle = false;
+            var disposeHandle = false;
+            lock (_gate)
             {
-                End(generation);
-            }
-            catch
-            {
-                // End could not prove the Rust round was released; keep the
-                // buffers, roots and SafeHandle lease intact rather than freeing
-                // state while peer threads may still execute.
-                return;
-            }
-        }
-        var releaseHandle = false;
-        var disposeHandle = false;
-        lock (_gate)
-        {
-            if (!_roundActive) return;
-            _roundActive = false;
-            _currentGeneration = 0;
-            _round.Reset(null);
-            if (_leaseHeld)
-            {
-                _leaseHeld = false;
-                releaseHandle = true;
-            }
-            if (_disposePending)
-            {
-                _disposePending = false;
-                if (!_handleDisposed)
+                if (!_roundActive) return;
+                // Release is permitted only after a terminal 0/1 proof (or when
+                // no native round was ever started). A live or wrong-generation
+                // round keeps its buffers, roots and SafeHandle lease intact.
+                if (!_roundProven || _currentGeneration != 0) return;
+                _roundActive = false;
+                _currentGeneration = 0;
+                _roundProven = false;
+                _round.Reset(null);
+                if (_leaseHeld)
                 {
-                    _handleDisposed = true;
-                    disposeHandle = true;
+                    _leaseHeld = false;
+                    releaseHandle = true;
                 }
-                if (_plan != null)
+                if (_disposePending)
                 {
-                    _plan.Dispose();
-                    _plan = null;
+                    _disposePending = false;
+                    if (!_handleDisposed)
+                    {
+                        _handleDisposed = true;
+                        disposeHandle = true;
+                    }
+                    if (_plan != null)
+                    {
+                        _plan.Dispose();
+                        _plan = null;
+                    }
                 }
             }
+            if (releaseHandle) _handle.DangerousRelease();
+            if (disposeHandle) _handle.Dispose();
         }
-        if (releaseHandle) _handle.DangerousRelease();
-        if (disposeHandle) _handle.Dispose();
+        finally
+        {
+            ExitOwnerCall();
+        }
     }
 
     internal ulong Begin(NativeRoundBuffers buffers) => Begin(buffers, 0);
 
     internal ulong Begin(NativeRoundBuffers buffers, ulong continuationLimit)
     {
-        lock (_gate)
-        {
-            if (buffers != _round || buffers.Count != Lanes || !_roundActive ||
-                _currentGeneration != 0 || _disposePending)
-                return 0;
-            if (_handle.IsClosed || _handle.IsInvalid || _leaseHeld) return 0;
-            var added = false;
-            _handle.DangerousAddRef(ref added);
-            if (!added) return 0;
-            _leaseHeld = true;
-        }
-        ulong generation;
+        if (!TryEnterOwnerCall())
+            throw new InvalidOperationException("Concurrent Native CPU pool owner call.");
         try
         {
-            generation = fk_cpu_pool_begin_v2(_handle.DangerousGetHandle(), buffers.RequestsPtr,
-                buffers.ResultsPtr, buffers.TimingsPtr, (uint)buffers.Count, buffers.PlanPtr,
-                continuationLimit);
+            nint handle;
+            lock (_gate)
+            {
+                if (buffers != _round || buffers.Count != Lanes || !_roundActive ||
+                    _currentGeneration != 0 || _disposePending)
+                    return 0;
+                if (_handle.IsClosed || _handle.IsInvalid || _leaseHeld) return 0;
+                var added = false;
+                _handle.DangerousAddRef(ref added);
+                if (!added) return 0;
+                _leaseHeld = true;
+                handle = _handle.DangerousGetHandle();
+            }
+            ulong generation;
+            try
+            {
+                generation = fk_cpu_pool_begin_v2(handle, buffers.RequestsPtr,
+                    buffers.ResultsPtr, buffers.TimingsPtr, (uint)buffers.Count, buffers.PlanPtr,
+                    continuationLimit);
+            }
+            catch
+            {
+                ReleaseFailedBegin();
+                throw;
+            }
+            if (generation == 0)
+            {
+                ReleaseFailedBegin();
+                return 0;
+            }
+            lock (_gate)
+            {
+                _currentGeneration = generation;
+                _roundProven = false;
+            }
+            return generation;
         }
-        catch
+        finally
         {
-            ReleaseFailedBegin();
-            throw;
+            ExitOwnerCall();
         }
-        if (generation == 0)
-        {
-            ReleaseFailedBegin();
-            return 0;
-        }
-        lock (_gate) _currentGeneration = generation;
-        return generation;
     }
 
     private void ReleaseFailedBegin()
@@ -357,6 +388,8 @@ internal sealed unsafe class NativeCpuPool : IDisposable
         var disposePlan = false;
         lock (_gate)
         {
+            _currentGeneration = 0;
+            _roundProven = true;
             if (_leaseHeld)
             {
                 _leaseHeld = false;
@@ -385,26 +418,94 @@ internal sealed unsafe class NativeCpuPool : IDisposable
 
     internal int Inline(ulong generation)
     {
-        if (!InlineLaneZero) return 0;
+        if (!InlineLaneZero || generation == 0) return 0;
+        if (!TryEnterOwnerCall()) return 0;
+        try
+        {
+            nint handle;
+            lock (_gate)
+            {
+                if (!_roundActive || !_leaseHeld || _currentGeneration != generation ||
+                    _handle.IsClosed || _handle.IsInvalid)
+                    return 0;
+                handle = _handle.DangerousGetHandle();
+            }
+            return fk_cpu_pool_inline_v1(handle, generation);
+        }
+        finally
+        {
+            ExitOwnerCall();
+        }
+    }
+
+    internal int Advance(ulong generation, uint mode)
+    {
+        if (mode > AdvanceUrgentDrain) return AdvanceRejected;
+        if (!TryEnterOwnerCall()) return AdvanceRejected;
+        try
+        {
+            return AdvanceCore(generation, mode);
+        }
+        finally
+        {
+            ExitOwnerCall();
+        }
+    }
+
+    private int AdvanceCore(ulong generation, uint mode)
+    {
+        if (mode > AdvanceUrgentDrain) return AdvanceRejected;
+        nint handle;
         lock (_gate)
         {
-            if (!_roundActive || !_leaseHeld || _currentGeneration != generation) return 0;
+            // A stale caller must not touch the live round. Preserve the active
+            // generation, lent buffers, roots and handle lease on rejection.
+            if (!_roundActive || !_leaseHeld || generation == 0 || _currentGeneration != generation ||
+                _handle.IsClosed || _handle.IsInvalid)
+                return AdvanceRejected;
+            handle = _handle.DangerousGetHandle();
         }
-        return fk_cpu_pool_inline_v1(_handle.DangerousGetHandle(), generation);
+        // Native may wait for worker lanes executing the CPU/native entry; never
+        // hold _gate or an OS lock across this call.
+        var result = fk_cpu_pool_advance_v1(handle, generation, mode);
+        if (result is AdvanceDrainedSuccess or AdvanceDrainedFailed)
+        {
+            lock (_gate)
+            {
+                if (_currentGeneration == generation)
+                {
+                    _currentGeneration = 0;
+                    _roundProven = true;
+                }
+            }
+            return result;
+        }
+        if (result is AdvancePending or AdvancePendingProgress or AdvanceRejected)
+            return result;
+        // Unknown native result codes are rejected without disturbing the live
+        // generation or borrowed buffers.
+        return AdvanceRejected;
     }
 
     internal int End(ulong generation)
     {
-        lock (_gate)
+        if (!TryEnterOwnerCall()) return AdvanceRejected;
+        try
         {
-            if (!_roundActive || !_leaseHeld || generation == 0 || _currentGeneration != generation) return 0;
+            while (true)
+            {
+                var result = AdvanceCore(generation, AdvanceWaitOne);
+                if (result is AdvanceDrainedSuccess or AdvanceDrainedFailed or AdvanceRejected)
+                    return result;
+                if (result is not (AdvancePending or AdvancePendingProgress))
+                    return AdvanceRejected;
+                // 2/3: pending or one completion processed; keep waiting.
+            }
         }
-        var result = fk_cpu_pool_end_v1(_handle.DangerousGetHandle(), generation);
-        lock (_gate)
+        finally
         {
-            if (_currentGeneration == generation) _currentGeneration = 0;
+            ExitOwnerCall();
         }
-        return result;
     }
 
     public void Dispose()

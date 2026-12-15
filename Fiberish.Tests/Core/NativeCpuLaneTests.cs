@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using Fiberish.Core;
+using Fiberish.Cpu.Native;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
@@ -15,6 +16,10 @@ public sealed class NativeCpuLaneTests
 {
     private const ulong Code = 0x100000;
     private const uint PageSize = LinuxConstants.PageSize;
+    private const uint AdvanceTry = 0;
+    private const uint AdvanceWait = 1;
+    private const uint AdvanceDrain = 2;
+    private const ulong AdvanceSentinel = 0x5a5a5a5a5a5a5a5aUL;
 
     [Theory]
     [InlineData(1, true)]
@@ -30,7 +35,316 @@ public sealed class NativeCpuLaneTests
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void NativeCpuPoolZeroActiveRoundAdvancesToTerminal(int lanes)
+    {
+        var pool = new NativeCpuPool(lanes, 0);
+        ulong generation = 0;
+        NativeRoundBuffers? buffers = null;
+        try
+        {
+            foreach (var mode in new[] { AdvanceTry, AdvanceWait, AdvanceDrain })
+            {
+                var round = pool.AcquireRound(null);
+                buffers ??= round;
+                Assert.Same(buffers, round);
+                generation = pool.Begin(round);
+                Assert.NotEqual(0UL, generation);
+                Assert.Equal(generation, pool.CurrentGeneration);
+                var result = pool.Advance(generation, mode);
+                Assert.True(result == 1, $"mode {mode} returned {result}");
+                Assert.Equal(0UL, pool.CurrentGeneration);
+                pool.ReleaseRound();
+                generation = 0;
+            }
+        }
+        finally
+        {
+            CleanupNativeCpuPool(pool, generation);
+        }
+    }
+
+    [Fact]
+    public void NativeCpuPoolAdvanceRejectionsPreserveActiveRoundAndAllowReuse()
+    {
+        var pool = new NativeCpuPool(2, 0);
+        ulong generation = 0;
+        NativeRoundBuffers? buffers = null;
+        try
+        {
+            buffers = pool.AcquireRound(null);
+            generation = pool.Begin(buffers);
+            Assert.NotEqual(0UL, generation);
+            Assert.Equal(generation, pool.CurrentGeneration);
+            Assert.Same(buffers, pool.CurrentBuffers);
+            buffers.Results[0].Pc = AdvanceSentinel;
+
+            var original = generation;
+            Assert.Throws<InvalidOperationException>(() =>
+                pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, 2, 1, 1, 0));
+            Assert.Equal(original, pool.CurrentGeneration);
+            Assert.Same(buffers, pool.CurrentBuffers);
+            Assert.Equal(AdvanceSentinel, buffers.Results[0].Pc);
+            Assert.Equal(-1, pool.Advance(0UL, AdvanceWait));
+            Assert.Equal(-1, pool.Advance(original + 1, AdvanceWait));
+            Assert.Equal(-1, pool.Advance(original, 3));
+            Assert.Equal(-1, pool.Advance(original, uint.MaxValue));
+            Assert.Equal(original, pool.CurrentGeneration);
+            Assert.Same(buffers, pool.CurrentBuffers);
+            Assert.Equal(AdvanceSentinel, buffers.Results[0].Pc);
+
+            Assert.Throws<InvalidOperationException>(() => pool.AcquireRound(null));
+            Assert.Equal(0UL, pool.Begin(buffers));
+            Assert.Equal(original, pool.CurrentGeneration);
+            Assert.Same(buffers, pool.CurrentBuffers);
+            Assert.Equal(AdvanceSentinel, buffers.Results[0].Pc);
+
+            Assert.Equal(1, pool.Advance(original, AdvanceWait));
+            Assert.Equal(0UL, pool.CurrentGeneration);
+            Assert.Equal(-1, pool.Advance(original, AdvanceWait));
+            Assert.Equal(0UL, pool.CurrentGeneration);
+            Assert.Same(buffers, pool.CurrentBuffers);
+
+            pool.ReleaseRound();
+            pool.ReleaseRound();
+            generation = 0;
+            var reused = pool.AcquireRound(null);
+            Assert.Same(buffers, reused);
+            generation = pool.Begin(reused);
+            Assert.NotEqual(0UL, generation);
+            Assert.NotEqual(original, generation);
+            Assert.Equal(generation, pool.CurrentGeneration);
+            reused.Results[0].Pc = AdvanceSentinel;
+            Assert.Equal(-1, pool.Advance(original, AdvanceWait));
+            Assert.Equal(generation, pool.CurrentGeneration);
+            Assert.Same(reused, pool.CurrentBuffers);
+            Assert.Equal(AdvanceSentinel, reused.Results[0].Pc);
+            Assert.Equal(1, pool.Advance(generation, AdvanceDrain));
+            pool.ReleaseRound();
+            generation = 0;
+        }
+        finally
+        {
+            CleanupNativeCpuPool(pool, generation);
+        }
+    }
+
+    [Fact]
+    public void NativeCpuPoolFollowupPlanRejectsAcquisitionWhileRoundBorrowed()
+    {
+        var pool = new NativeCpuPool(2, 0);
+        try
+        {
+            var plan = pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, 2, 1, 1, 0);
+            var sentinel = new object();
+            plan.Roots[0] = sentinel;
+            var requests = plan.Requests;
+            var results = plan.Results;
+            var tickets = plan.Tickets;
+            var runCounts = plan.RunCounts;
+            var runs = plan.Runs;
+            var roots = plan.Roots;
+
+            var buffers = pool.AcquireRound(plan);
+            Assert.Same(plan, buffers.Followup);
+            Assert.Same(sentinel, plan.Roots[0]);
+            Assert.Throws<InvalidOperationException>(() =>
+                pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, 2, 1, 1, 0));
+            Assert.Same(plan, buffers.Followup);
+            Assert.Same(sentinel, plan.Roots[0]);
+            Assert.Same(requests, plan.Requests);
+            Assert.Same(results, plan.Results);
+            Assert.Same(tickets, plan.Tickets);
+            Assert.Same(runCounts, plan.RunCounts);
+            Assert.Same(runs, plan.Runs);
+            Assert.Same(roots, plan.Roots);
+            Assert.Equal(NativeCpuAbi.FollowupReadyLease, plan.Mode);
+            Assert.Equal(2, plan.LaneCount);
+            Assert.Equal(1, plan.CandidateCount);
+            Assert.Equal(1, plan.MaxRuns);
+            Assert.Equal(0UL, plan.Stop);
+
+            pool.ReleaseRound();
+            Assert.Null(plan.Roots[0]);
+            var reused = pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, 2, 1, 1, 0);
+            Assert.Same(plan, reused);
+            Assert.Equal(1, plan.CandidateCount);
+            var secondSentinel = new object();
+            plan.Roots[0] = secondSentinel;
+            var secondRound = pool.AcquireRound(plan);
+            Assert.Same(plan, secondRound.Followup);
+            Assert.Same(secondSentinel, plan.Roots[0]);
+            pool.ReleaseRound();
+
+            pool.Dispose();
+            Assert.Throws<InvalidOperationException>(() =>
+                pool.AcquireFollowupPlan(NativeCpuAbi.FollowupReadyLease, 2, 1, 1, 0));
+        }
+        finally
+        {
+            CleanupNativeCpuPool(pool, 0);
+        }
+    }
+
 #if FIBER_AARCH64_SMP
+    [Fact]
+    public void NativeCpuPoolPendingDisposeKeepsInlineJobUntilTerminalAndRejectsReuse()
+    {
+        using var memory = new MemoryRuntimeContext();
+        using var scheduler = new KernelScheduler(1);
+        using var lifetime = memory.Lifetime.EnterGuestExecution();
+        var task = CreateTask(memory, scheduler, 242, Words(0xd2800540, 0x14000000));
+        var pool = new NativeCpuPool(1, 0);
+        ulong generation = 0;
+        var inlineAttempted = false;
+        try
+        {
+            var buffers = pool.AcquireRound(null);
+            var submission = pool.NextSubmission();
+            buffers.Requests[0] = new NativeSliceRequest
+            {
+                Size = NativeCpuAbi.RequestSize,
+                Version = NativeCpuAbi.Version,
+                Kind = NativeCpuAbi.KindAArch64Plain,
+                Flags = NativeCpuAbi.FlagNativeServices,
+                Cpu = (ulong)task.CPU.State,
+                Task = (ulong)task.NativeState.DangerousGetHandle(),
+                DispatchGeneration = submission,
+                AddressSpaceGeneration = task.Process.Mem.AddressSpaceIdentity,
+                Budget = 64,
+                Lane = 0,
+                LaneCount = 1,
+                CacheLane = 0,
+                PinnedCpu = 0
+            };
+            generation = pool.Begin(buffers);
+            Assert.NotEqual(0UL, generation);
+            pool.Dispose();
+            Assert.Equal(generation, pool.CurrentGeneration);
+
+            inlineAttempted = true;
+            Assert.Equal(1, pool.Inline(generation));
+            Assert.Equal(generation, pool.CurrentGeneration);
+            Assert.Equal(1, pool.Advance(generation, AdvanceWait));
+            Assert.Equal(0UL, pool.CurrentGeneration);
+            var result = buffers.Results[0];
+            Assert.Equal(NativeCpuAbi.ResultSize, result.Size);
+            Assert.Equal(NativeCpuAbi.Version, result.Version);
+            Assert.Equal(NativeCpuAbi.ExitBudget, result.Exit);
+            Assert.Equal(0u, result.Lane);
+            Assert.Equal((ulong)task.NativeState.DangerousGetHandle(), result.Task);
+            Assert.Equal(submission, result.DispatchGeneration);
+            Assert.Equal(task.Process.Mem.AddressSpaceIdentity, result.AddressSpaceGeneration);
+
+            pool.ReleaseRound();
+            generation = 0;
+            Assert.Throws<InvalidOperationException>(() => pool.AcquireRound(null));
+        }
+        finally
+        {
+            CleanupNativeCpuPool(pool, generation, inlineAttempted);
+        }
+    }
+
+    [Fact]
+    public void NativeCpuPoolAdvanceRetiresOneCooperativeTicketPerCall()
+    {
+        using var memory0 = new MemoryRuntimeContext();
+        using var memory1 = new MemoryRuntimeContext();
+        using var scheduler = new KernelScheduler(2);
+        using var lifetime0 = memory0.Lifetime.EnterGuestExecution();
+        using var lifetime1 = memory1.Lifetime.EnterGuestExecution();
+        var code = Words(0xd2800540, 0x14000000);
+        var task0 = CreateTask(memory0, scheduler, 240, code);
+        var task1 = CreateTask(memory1, scheduler, 241, code);
+        var previous0 = task0.Status;
+        var previous1 = task1.Status;
+        var pool = new NativeCpuPool(2, 0);
+        nint stop = 0;
+        ulong generation = 0;
+        var prepared = new bool[2];
+        try
+        {
+            task0.Status = FiberTaskStatus.Running;
+            task1.Status = FiberTaskStatus.Running;
+            stop = GuestSmpNative.CreateRoundStop();
+            Assert.NotEqual(0, stop);
+            GuestSmpNative.BeginRound(stop, 0, 0);
+            var buffers = pool.AcquireRound(null);
+            var submission = pool.NextSubmission();
+            prepared[0] = true;
+            var kernel0 = PrepareCooperativeRequest(buffers, 0, 2, submission, stop, task0);
+            prepared[1] = true;
+            var kernel1 = PrepareCooperativeRequest(buffers, 1, 2, submission, stop, task1);
+            Assert.True(kernel0);
+            Assert.True(kernel1);
+
+            generation = pool.Begin(buffers);
+            Assert.NotEqual(0UL, generation);
+            Assert.Equal(3, pool.Advance(generation, AdvanceWait));
+            Assert.Equal(generation, pool.CurrentGeneration);
+            Assert.Equal(1, pool.Advance(generation, AdvanceWait));
+            Assert.Equal(0UL, pool.CurrentGeneration);
+
+            for (var lane = 0; lane < 2; ++lane)
+            {
+                var task = lane == 0 ? task0 : task1;
+                var result = buffers.Results[lane];
+                Assert.Equal(NativeCpuAbi.ResultSize, result.Size);
+                Assert.Equal(NativeCpuAbi.Version, result.Version);
+                Assert.Equal(NativeCpuAbi.ExitBudget, result.Exit);
+                Assert.Equal((uint)lane, result.Lane);
+                Assert.Equal((uint)lane, result.PinnedCpu);
+                Assert.Equal((ulong)task.NativeState.DangerousGetHandle(), result.Task);
+                Assert.Equal(submission, result.DispatchGeneration);
+                Assert.Equal(task.Process.Mem.AddressSpaceIdentity, result.AddressSpaceGeneration);
+                Assert.Equal(0u, result.StopRequested);
+                Assert.True(result.Pc > Code);
+                Assert.Equal(42UL, task.CPU.ReadArmRegister(0));
+            }
+
+            pool.ReleaseRound();
+            generation = 0;
+            GuestSmpNative.DestroyRoundStop(stop);
+            stop = 0;
+        }
+        finally
+        {
+            try
+            {
+                if (generation != 0 && pool.CurrentGeneration != 0)
+                {
+                    if (stop != 0) GuestSmpNative.RequestUrgentStop(stop);
+                    _ = pool.Advance(generation, AdvanceDrain);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    pool.ReleaseRound();
+                }
+                finally
+                {
+                    try
+                    {
+                        pool.Dispose();
+                    }
+                    finally
+                    {
+                        if (prepared[0]) task0.CPU.EndStructuredAArch64Slice();
+                        if (prepared[1]) task1.CPU.EndStructuredAArch64Slice();
+                        task0.Status = previous0;
+                        task1.Status = previous1;
+                        if (stop != 0) GuestSmpNative.DestroyRoundStop(stop);
+                    }
+                }
+            }
+        }
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(4)]
@@ -74,6 +388,59 @@ public sealed class NativeCpuLaneTests
         var threads = tasks.Select(task => callbackThreads[task.TID]).ToArray();
         Assert.Equal(vcpus, threads.Distinct().Count());
         Assert.DoesNotContain(ownerThread, threads);
+    }
+#endif
+
+    private static void CleanupNativeCpuPool(NativeCpuPool pool, ulong generation, bool inlineAttempted = false)
+    {
+        try
+        {
+            if (generation != 0 && pool.CurrentGeneration != 0)
+            {
+                if (pool.InlineLaneZero && !inlineAttempted) _ = pool.Inline(generation);
+                _ = pool.Advance(generation, AdvanceDrain);
+            }
+        }
+        finally
+        {
+            try
+            {
+                pool.ReleaseRound();
+            }
+            finally
+            {
+                pool.Dispose();
+            }
+        }
+    }
+
+#if FIBER_AARCH64_SMP
+    private static bool PrepareCooperativeRequest(NativeRoundBuffers buffers, int lane, int lanes, ulong submission,
+        nint stop, FiberTask task)
+    {
+        var request = new NativeSliceRequest
+        {
+            Size = NativeCpuAbi.RequestSize,
+            Version = NativeCpuAbi.Version,
+            Kind = NativeCpuAbi.KindAArch64Cooperative,
+            Flags = NativeCpuAbi.FlagNativeServices,
+            Cpu = (ulong)task.CPU.State,
+            Stop = (ulong)stop,
+            Task = (ulong)task.NativeState.DangerousGetHandle(),
+            DispatchGeneration = submission,
+            AddressSpaceGeneration = task.Process.Mem.AddressSpaceIdentity,
+            Budget = 64,
+            Lane = (uint)lane,
+            LaneCount = (uint)lanes,
+            CacheLane = 0,
+            PinnedCpu = (uint)lane
+        };
+        var canonical = AArch64Native.PrepareParallelCodeCache(task.CPU.State, lanes, 1) != 0;
+        request.CacheLane = canonical ? 0u : (uint)lane;
+        buffers.Requests[lane] = request;
+        return task.CPU.BeginStructuredAArch64Slice(task, stepping: false, mixedOwner: false,
+            Engine.ParallelFaultMode.Exclusive, localResume: false, ref buffers.Requests[lane],
+            ref buffers.KernelRound(lane), buffers.KernelRoundPointer(lane));
     }
 #endif
 
