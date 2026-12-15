@@ -280,6 +280,51 @@ public class WaitSyscallTests
         env.Write(ptr, ts);
     }
 
+    private static void WriteTimerFdSpec(TestEnv env, uint ptr, bool time64,
+        long intervalSec, long intervalNsec, long valueSec, long valueNsec)
+    {
+        if (time64)
+        {
+            var spec = new byte[32];
+            BinaryPrimitives.WriteInt64LittleEndian(spec.AsSpan(0, 8), intervalSec);
+            BinaryPrimitives.WriteInt64LittleEndian(spec.AsSpan(8, 8), intervalNsec);
+            BinaryPrimitives.WriteInt64LittleEndian(spec.AsSpan(16, 8), valueSec);
+            BinaryPrimitives.WriteInt64LittleEndian(spec.AsSpan(24, 8), valueNsec);
+            env.Write(ptr, spec);
+            return;
+        }
+
+        var spec32 = new byte[16];
+        BinaryPrimitives.WriteInt32LittleEndian(spec32.AsSpan(0, 4), checked((int)intervalSec));
+        BinaryPrimitives.WriteInt32LittleEndian(spec32.AsSpan(4, 4), checked((int)intervalNsec));
+        BinaryPrimitives.WriteInt32LittleEndian(spec32.AsSpan(8, 4), checked((int)valueSec));
+        BinaryPrimitives.WriteInt32LittleEndian(spec32.AsSpan(12, 4), checked((int)valueNsec));
+        env.Write(ptr, spec32);
+    }
+
+    private static (long IntervalMs, long ValueMs) ReadTimerFdSpec(TestEnv env, uint ptr, bool time64)
+    {
+        var buf = env.Read(ptr, time64 ? 32 : 16);
+        long intervalSec, intervalNsec, valueSec, valueNsec;
+        if (time64)
+        {
+            intervalSec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(0, 8));
+            intervalNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(8, 8));
+            valueSec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(16, 8));
+            valueNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(24, 8));
+        }
+        else
+        {
+            intervalSec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
+            intervalNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(4, 4));
+            valueSec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(8, 4));
+            valueNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(12, 4));
+        }
+
+        return (intervalSec * 1000 + intervalNsec / 1_000_000,
+            valueSec * 1000 + valueNsec / 1_000_000);
+    }
+
     [Fact]
     public async Task GuestClocks_MonotonicBootRelativeAndRealtimeEpoch()
     {
@@ -374,6 +419,116 @@ public class WaitSyscallTests
         Assert.True(finished >= deadline,
             $"timerfd read returned at guest time {finished} before deadline {deadline}.");
         Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TimerFd_SubMillisecondSpec_RoundsUpAndDisarms(bool time64)
+    {
+        using var env = new TestEnv();
+        const uint specPtr = 0x45000, outPtr = 0x45500;
+        env.MapUserPage(specPtr);
+        var fd = await env.Invoke("SysTimerFdCreate", LinuxConstants.CLOCK_MONOTONIC, 0, 0, 0, 0, 0);
+        Assert.True(fd >= 0);
+        var setMethod = time64 ? "SysTimerFdSetTime64" : "SysTimerFdSetTime";
+        var getMethod = time64 ? "SysTimerFdGetTime64" : "SysTimerFdGetTime";
+
+        WriteTimerFdSpec(env, specPtr, time64, 0, 1_000_001, 0, 1);
+        Assert.Equal(0, await env.Invoke(setMethod, (uint)fd, 0, specPtr, 0, 0, 0));
+
+        var file = env.SyscallManager.FDs[fd];
+        var inode = Assert.IsType<TimerFdInode>(file.OpenedInode);
+        var armed = inode.InspectCheckpointInventory(file);
+        Assert.True(armed.Armed, "A positive nanosecond first delay must arm the timerfd.");
+        Assert.False(armed.Absolute);
+        Assert.Equal(2L, armed.IntervalMs);
+        Assert.NotNull(env.Scheduler.TimerSystem.GetNextExpiration());
+
+        Assert.Equal(0, await env.Invoke(getMethod, (uint)fd, outPtr, 0, 0, 0, 0));
+        var armedReadback = ReadTimerFdSpec(env, outPtr, time64);
+        Assert.Equal(2L, armedReadback.IntervalMs);
+
+        WriteTimerFdSpec(env, specPtr, time64, 0, 1_000_001, 0, 0);
+        Assert.Equal(0, await env.Invoke(setMethod, (uint)fd, 0, specPtr, 0, 0, 0));
+        var disarmed = inode.InspectCheckpointInventory(file);
+        Assert.False(disarmed.Armed);
+        Assert.Equal(2L, disarmed.IntervalMs);
+        Assert.Null(env.Scheduler.TimerSystem.GetNextExpiration());
+        Assert.Equal(0, await env.Invoke(getMethod, (uint)fd, outPtr, 0, 0, 0, 0));
+        var disarmedReadback = ReadTimerFdSpec(env, outPtr, time64);
+        Assert.Equal(2L, disarmedReadback.IntervalMs);
+        Assert.Equal(0L, disarmedReadback.ValueMs);
+
+        WriteTimerFdSpec(env, specPtr, time64, 0, 0, 0, 0);
+        Assert.Equal(0, await env.Invoke(setMethod, (uint)fd, 0, specPtr, 0, 0, 0));
+        Assert.Equal(0L, inode.InspectCheckpointInventory(file).IntervalMs);
+    }
+
+    [Fact]
+    public async Task TimerFd_SetTime64_RejectsOverflowingTimespecWithoutClobberingState()
+    {
+        using var env = new TestEnv();
+        const uint specPtr = 0x46000, oldPtr = 0x46300;
+        env.MapUserPage(specPtr);
+        var fd = await env.Invoke("SysTimerFdCreate", LinuxConstants.CLOCK_MONOTONIC, 0, 0, 0, 0, 0);
+        Assert.True(fd >= 0);
+
+        WriteTimerFdSpec(env, specPtr, true, 60, 0, 120, 0);
+        Assert.Equal(0, await env.Invoke("SysTimerFdSetTime64", (uint)fd, 0, specPtr, 0, 0, 0));
+        var file = env.SyscallManager.FDs[fd];
+        var inode = Assert.IsType<TimerFdInode>(file.OpenedInode);
+        var before = inode.InspectCheckpointInventory(file);
+        var beforeNext = env.Scheduler.TimerSystem.GetNextExpiration();
+        Assert.True(before.Armed);
+        Assert.Equal(60_000L, before.IntervalMs);
+        Assert.NotNull(beforeNext);
+
+        var sentinel = Enumerable.Repeat((byte)0xA5, 32).ToArray();
+        var overflowingSeconds = long.MaxValue / 1000;
+        var invalidSpecs = new (long IntervalSec, long IntervalNsec, long ValueSec, long ValueNsec)[]
+        {
+            (0, 0, overflowingSeconds, 999_999_999),
+            (overflowingSeconds, 999_999_999, 0, 1)
+        };
+        foreach (var invalid in invalidSpecs)
+        {
+            env.Write(oldPtr, sentinel);
+            WriteTimerFdSpec(env, specPtr, true, invalid.IntervalSec, invalid.IntervalNsec, invalid.ValueSec,
+                invalid.ValueNsec);
+            Assert.Equal(-(int)Errno.EINVAL,
+                await env.Invoke("SysTimerFdSetTime64", (uint)fd, 0, specPtr, oldPtr, 0, 0));
+            Assert.True(sentinel.SequenceEqual(env.Read(oldPtr, 32)));
+
+            var after = inode.InspectCheckpointInventory(file);
+            Assert.True(after.Armed);
+            Assert.Equal(before.IntervalMs, after.IntervalMs);
+            Assert.Equal(before.SchedulerDeadlineTick, after.SchedulerDeadlineTick);
+            Assert.Equal(beforeNext, env.Scheduler.TimerSystem.GetNextExpiration());
+        }
+    }
+
+    [Fact]
+    public async Task TimerFd_LongMaxMillisecondsDoesNotWrapToImmediateWake()
+    {
+        using var env = new TestEnv();
+        const uint specPtr = 0x47000;
+        env.MapUserPage(specPtr);
+        env.Scheduler.TimerSystem.Advance(env.Scheduler.CurrentTick + 1_000_000);
+        var fd = await env.Invoke("SysTimerFdCreate", LinuxConstants.CLOCK_MONOTONIC, 0, 0, 0, 0, 0);
+        Assert.True(fd >= 0);
+
+        // 9223372036854775s + 807ms is exactly long.MaxValue milliseconds.
+        WriteTimerFdSpec(env, specPtr, true, 0, 0, long.MaxValue / 1000, 807_000_000);
+        Assert.Equal(0, await env.Invoke("SysTimerFdSetTime64", (uint)fd, 0, specPtr, 0, 0, 0));
+
+        var file = env.SyscallManager.FDs[fd];
+        var inode = Assert.IsType<TimerFdInode>(file.OpenedInode);
+        var inventory = inode.InspectCheckpointInventory(file);
+        Assert.True(inventory.Armed);
+        Assert.Equal(long.MaxValue, inventory.SchedulerDeadlineTick);
+        Assert.Equal(long.MaxValue, env.Scheduler.TimerSystem.GetNextExpiration());
+        Assert.False(env.Scheduler.TimerSystem.HasLiveTimerDueWithinTwoTicks());
     }
 
     [Fact]

@@ -477,11 +477,11 @@ public partial class SyscallManager
         // Fetch old after validation; a rejected value must not clobber old_value.
         if (oldPtr != 0) await SysTimerGetTime32(engine, timerId, oldPtr, 0, 0, 0, 0);
 
-        // Apply new
+        // Apply new. Linux posix-timers clears it_interval when it_value is zero.
         timer.ActiveTimer?.Cancel();
         timer.ActiveTimer = null;
         timer.OverrunCount = 0;
-        timer.IntervalMs = (ulong)intervalMs;
+        timer.IntervalMs = valueMs > 0 ? (ulong)intervalMs : 0UL;
         timer.ValueMs = (ulong)valueMs;
 
         if (valueMs > 0)
@@ -536,11 +536,11 @@ public partial class SyscallManager
         // Fetch old after validation; a rejected value must not clobber old_value.
         if (oldPtr != 0) await SysTimerGetTime64(engine, timerId, oldPtr, 0, 0, 0, 0);
 
-        // Apply new
+        // Apply new. Linux posix-timers clears it_interval when it_value is zero.
         timer.ActiveTimer?.Cancel();
         timer.ActiveTimer = null;
         timer.OverrunCount = 0;
-        timer.IntervalMs = (ulong)intervalMs;
+        timer.IntervalMs = valueMs > 0 ? (ulong)intervalMs : 0UL;
         timer.ValueMs = (ulong)valueMs;
 
         if (valueMs > 0)

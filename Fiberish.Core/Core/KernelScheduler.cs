@@ -1237,15 +1237,19 @@ public partial class KernelScheduler : IDisposable
         // Map the request onto the scheduler tick axis. Advance() fires the timers of tick T
         // when it moves the clock past T, so the tick that wakes at ceil(deadline) is one less.
         // This never fires before the requested delay and does not lose a whole millisecond.
+        // Saturating tick arithmetic keeps far-future requests at the end of the axis
+        // instead of wrapping into the current tick (which would fire immediately).
         var elapsedMs = _sw.Elapsed.TotalMilliseconds;
-        var targetTick = _timerTickOffset + (long)Math.Ceiling(elapsedMs + delayMs) - 1;
+        var elapsedCeil = (long)Math.Ceiling(elapsedMs);
+        var targetTick = TickMath.SaturatingAddTick(_timerTickOffset, TickMath.SaturatingAddTick(elapsedCeil, delayMs));
+        if (targetTick > long.MinValue) targetTick -= 1;
         // Keep the wheel's own tick axis authoritative too: a test or a caller may advance
         // the timer wheel ahead of wall time, and the delay must still be honoured there.
-        var wheelTick = _timerSystem.CurrentTick + delayMs;
+        var wheelTick = TickMath.SaturatingAddTick(_timerSystem.CurrentTick, delayMs);
         if (targetTick < wheelTick) targetTick = wheelTick;
         // A timer placed in the tick that Advance() is currently firing would sit in an
         // already-drained slot and only fire on the next wheel wrap (256 ticks later).
-        var earliestTick = _timerSystem.CurrentTick + 1;
+        var earliestTick = TickMath.SaturatingAddTick(_timerSystem.CurrentTick, 1);
         if (targetTick < earliestTick) targetTick = earliestTick;
 
         Logger.LogTraceDeferred(
@@ -1323,9 +1327,10 @@ public partial class KernelScheduler : IDisposable
 #endif
         if (!resuming)
         {
-            var mappedNow = _timerTickOffset + _sw.ElapsedMilliseconds;
+            var elapsedNow = _sw.ElapsedMilliseconds;
+            var mappedNow = TickMath.SaturatingAddTick(_timerTickOffset, elapsedNow);
             if (_timerSystem.CurrentTick > mappedNow)
-                _timerTickOffset = _timerSystem.CurrentTick - _sw.ElapsedMilliseconds;
+                _timerTickOffset = _timerSystem.CurrentTick - elapsedNow;
             Logger.LogInformation("KernelScheduler started.");
         }
         var startTick = _timerTickOffset;
@@ -1381,7 +1386,8 @@ public partial class KernelScheduler : IDisposable
 #endif
                 if (!OwnsBrowserHostOperations || Running)
                 {
-                    var nowMs = startTick + (sliced ? (long)elapsed : _sw.ElapsedMilliseconds);
+                    var nowMs = TickMath.SaturatingAddTick(startTick,
+                        sliced ? (long)elapsed : _sw.ElapsedMilliseconds);
                     _timerSystem.Advance(nowMs);
                     // Browser SAB ingress must also make progress while guest tasks remain runnable.
                     if (pollBrowserHost && (!OwnsBrowserHostOperations || Running))

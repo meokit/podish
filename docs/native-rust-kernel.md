@@ -532,6 +532,20 @@ permits one take. A late callback can reclaim a retired source without
 writing guest registers or requeueing a replacement task. C# retains the
 source, exception and other managed roots while the operation is live.
 
+## Timer deadlines and disarming
+
+Both time32 and time64 inputs round positive fractions of a millisecond
+up to the next wheel tick. Conversion rejects an unrepresentable delay
+before touching the active timer or the guest's old-value buffer. When
+a representable delay would overflow the scheduler's tick counter, the
+deadline saturates at the last tick.
+
+A zero initial value disarms both timer types. The
+[POSIX timer tests](../Fiberish.Tests/Syscalls/PosixTimerTests.cs) check
+that the previous interval is returned in the old value and the stored
+interval is cleared. The [timerfd tests](../Fiberish.Tests/Syscalls/WaitSyscallTests.cs)
+check that a disarmed descriptor retains the supplied interval.
+
 ## Signal delivery and ID reuse
 
 The scheduler queues signals from host threads until it binds an owner.

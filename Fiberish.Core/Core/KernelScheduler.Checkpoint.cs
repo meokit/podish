@@ -123,7 +123,8 @@ public partial class KernelScheduler
         return timers.Where(t => known.Contains(t)).ToList();
     }
 
-    internal long CheckpointTimerNow => Math.Max(_timerSystem.CurrentTick, _timerTickOffset + (long)_sw.Elapsed.TotalMilliseconds);
+    internal long CheckpointTimerNow => Math.Max(_timerSystem.CurrentTick,
+        TickMath.SaturatingAddTick(_timerTickOffset, (long)_sw.Elapsed.TotalMilliseconds));
 
     internal Timer RestoreCheckpointTimer(long deadline, Action callback) =>
         _timerSystem.ScheduleAbsolute(deadline, callback);

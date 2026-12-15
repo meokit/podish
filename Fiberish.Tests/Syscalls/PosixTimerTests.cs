@@ -82,6 +82,107 @@ public class PosixTimerTests
         }
     }
 
+    private static void WriteItimerSpec32(TestEnv env, uint ptr, int intervalSec, int intervalNsec, int valueSec,
+        int valueNsec)
+    {
+        var buf = new byte[16];
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(0, 4), intervalSec);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(4, 4), intervalNsec);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(8, 4), valueSec);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), valueNsec);
+        env.Engine.CopyToUser(ptr, buf);
+    }
+
+    private ValueTask<int> CallSysTimerSetTime32(TestEnv env, uint timerId, uint flags, uint newPtr, uint oldPtr)
+    {
+        var method =
+            typeof(SyscallManager).GetMethod("SysTimerSetTime32", BindingFlags.NonPublic | BindingFlags.Instance);
+        var previous = env.Engine.CurrentSyscallManager;
+        env.Engine.CurrentSyscallManager = env.SyscallManager;
+        try
+        {
+            return (ValueTask<int>)method!.Invoke(env.SyscallManager,
+                [env.Engine, timerId, flags, newPtr, oldPtr, 0u, 0u])!;
+        }
+        finally
+        {
+            env.Engine.CurrentSyscallManager = previous;
+        }
+    }
+
+    private ValueTask<int> CallSysTimerGetTime32(TestEnv env, uint timerId, uint currPtr)
+    {
+        var method =
+            typeof(SyscallManager).GetMethod("SysTimerGetTime32", BindingFlags.NonPublic | BindingFlags.Instance);
+        var previous = env.Engine.CurrentSyscallManager;
+        env.Engine.CurrentSyscallManager = env.SyscallManager;
+        try
+        {
+            return (ValueTask<int>)method!.Invoke(env.SyscallManager,
+                [env.Engine, timerId, currPtr, 0u, 0u, 0u, 0u])!;
+        }
+        finally
+        {
+            env.Engine.CurrentSyscallManager = previous;
+        }
+    }
+
+    private static (long IntervalMs, long ValueMs) ReadItimerSpec(TestEnv env, uint ptr, bool time64)
+    {
+        var buf = new byte[time64 ? 32 : 16];
+        Assert.True(env.Engine.CopyFromUser(ptr, buf));
+        long intervalSec, intervalNsec, valueSec, valueNsec;
+        if (time64)
+        {
+            intervalSec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(0, 8));
+            intervalNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(8, 8));
+            valueSec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(16, 8));
+            valueNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(24, 8));
+        }
+        else
+        {
+            intervalSec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
+            intervalNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(4, 4));
+            valueSec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(8, 4));
+            valueNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(12, 4));
+        }
+
+        return (intervalSec * 1000 + intervalNsec / 1_000_000,
+            valueSec * 1000 + valueNsec / 1_000_000);
+    }
+
+    private static async Task RunSchedulerOnce(TestEnv env)
+    {
+        var ownerField = typeof(KernelScheduler).GetField("_ownerThreadId",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        env.Task.Status = FiberTaskStatus.Waiting;
+        env.Task.Continuation = () =>
+        {
+            try
+            {
+                done.TrySetResult();
+            }
+            finally
+            {
+                env.Scheduler.Running = false;
+                env.Scheduler.WakeUp();
+            }
+        };
+        env.Scheduler.Running = true;
+        env.Scheduler.Schedule(env.Task);
+        try
+        {
+            env.Scheduler.Run();
+        }
+        finally
+        {
+            ownerField.SetValue(env.Scheduler, 0);
+        }
+
+        await done.Task;
+    }
+
     private ValueTask<int> CallSysTimerDelete(TestEnv env, uint timerId)
     {
         var method = typeof(SyscallManager).GetMethod("SysTimerDelete", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -139,6 +240,149 @@ public class PosixTimerTests
         var earliestRemainingMs = Math.Max(0L, targetMs - afterReadNs / 1_000_000L - 2);
         var latestRemainingMs = Math.Max(0L, targetMs - beforeReadNs / 1_000_000L + 2);
         Assert.InRange(remainingMs, earliestRemainingMs, latestRemainingMs);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TimerSetTime_SubMillisecondSpec_RoundsUpAndDisarms(bool time64)
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x10000);
+        env.MapUserPage(0x11000);
+        env.MapUserPage(0x12000);
+        env.MapUserPage(0x13000);
+        await CallSysTimerCreate(env, LinuxConstants.CLOCK_MONOTONIC, 0, 0x10000);
+        var idBuf = new byte[4];
+        Assert.True(env.Engine.CopyFromUser(0x10000, idBuf));
+        var timerId = (uint)BitConverter.ToInt32(idBuf);
+
+        async Task<int> Set(long intervalNsec, long valueNsec, uint oldPtr = 0)
+        {
+            if (time64)
+            {
+                WriteItimerSpec64(env, 0x11000, 0, intervalNsec, 0, valueNsec);
+                return await CallSysTimerSetTime64(env, timerId, 0, 0x11000, oldPtr);
+            }
+
+            WriteItimerSpec32(env, 0x11000, 0, (int)intervalNsec, 0, (int)valueNsec);
+            return await CallSysTimerSetTime32(env, timerId, 0, 0x11000, oldPtr);
+        }
+
+        async Task<int> Get()
+        {
+            return time64
+                ? await CallSysTimerGetTime64(env, timerId, 0x12000)
+                : await CallSysTimerGetTime32(env, timerId, 0x12000);
+        }
+
+        Assert.Equal(0, await Set(1_000_001, 1));
+        var timer = env.Process.PosixTimers[(int)timerId];
+        Assert.Equal(2UL, timer.IntervalMs);
+        Assert.Equal(1UL, timer.ValueMs);
+        Assert.NotNull(timer.ActiveTimer);
+        Assert.NotNull(env.Scheduler.TimerSystem.GetNextExpiration());
+
+        Assert.Equal(0, await Get());
+        var armedReadback = ReadItimerSpec(env, 0x12000, time64);
+        Assert.Equal(2L, armedReadback.IntervalMs);
+
+        // POSIX timer_settime clears it_interval when it_value is zero, while
+        // old_value still reports the timer state from before the disarm.
+        Assert.Equal(0, await Set(1_000_001, 0, 0x13000));
+        var oldReadback = ReadItimerSpec(env, 0x13000, time64);
+        Assert.Equal(2L, oldReadback.IntervalMs);
+        Assert.Null(timer.ActiveTimer);
+        Assert.Equal(0UL, timer.IntervalMs);
+        Assert.Equal(0UL, timer.ValueMs);
+        Assert.Null(env.Scheduler.TimerSystem.GetNextExpiration());
+        Assert.Equal(0, await Get());
+        var disarmedReadback = ReadItimerSpec(env, 0x12000, time64);
+        Assert.Equal(0L, disarmedReadback.IntervalMs);
+        Assert.Equal(0L, disarmedReadback.ValueMs);
+
+        Assert.Equal(0, await Set(0, 0));
+        Assert.Equal(0UL, timer.IntervalMs);
+        Assert.Equal(0, await Get());
+        Assert.Equal(0L, ReadItimerSpec(env, 0x12000, time64).IntervalMs);
+    }
+
+    [Fact]
+    public async Task TimerSetTime64_RejectsOverflowingTimespecWithoutClobberingState()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x10000);
+        env.MapUserPage(0x11000);
+        env.MapUserPage(0x12000);
+        env.MapUserPage(0x13000);
+        await CallSysTimerCreate(env, LinuxConstants.CLOCK_MONOTONIC, 0, 0x10000);
+        var idBuf = new byte[4];
+        Assert.True(env.Engine.CopyFromUser(0x10000, idBuf));
+        var timerId = (uint)BitConverter.ToInt32(idBuf);
+
+        WriteItimerSpec64(env, 0x11000, 60, 0, 120, 0);
+        Assert.Equal(0, await CallSysTimerSetTime64(env, timerId, 0, 0x11000, 0));
+        var timer = env.Process.PosixTimers[(int)timerId];
+        var originalTimer = timer.ActiveTimer;
+        Assert.NotNull(originalTimer);
+        var originalDeadline = originalTimer!.ExpirationTick;
+        var originalNext = env.Scheduler.TimerSystem.GetNextExpiration();
+        Assert.NotNull(originalNext);
+
+        var sentinel = Enumerable.Repeat((byte)0xA5, 32).ToArray();
+        var overflowingSeconds = long.MaxValue / 1000;
+        var invalidSpecs = new (long IntervalSec, long IntervalNsec, long ValueSec, long ValueNsec)[]
+        {
+            (0, 0, overflowingSeconds, 999_999_999),
+            (overflowingSeconds, 999_999_999, 0, 1)
+        };
+        foreach (var invalid in invalidSpecs)
+        {
+            Assert.True(env.Engine.CopyToUser(0x13000, sentinel));
+            WriteItimerSpec64(env, 0x11000, invalid.IntervalSec, invalid.IntervalNsec, invalid.ValueSec,
+                invalid.ValueNsec);
+            Assert.Equal(-(int)Errno.EINVAL,
+                await CallSysTimerSetTime64(env, timerId, 0, 0x11000, 0x13000));
+            var oldRead = new byte[32];
+            Assert.True(env.Engine.CopyFromUser(0x13000, oldRead));
+            Assert.True(sentinel.SequenceEqual(oldRead));
+            Assert.Same(originalTimer, timer.ActiveTimer);
+            Assert.Equal(60_000UL, timer.IntervalMs);
+            Assert.Equal(120_000UL, timer.ValueMs);
+            Assert.Equal(originalDeadline, originalTimer.ExpirationTick);
+            Assert.Equal(originalNext, env.Scheduler.TimerSystem.GetNextExpiration());
+        }
+    }
+
+    [Fact]
+    public async Task TimerSetTime64_LongMaxMillisecondsDoesNotWrapToImmediateWake()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x10000);
+        env.MapUserPage(0x11000);
+        env.MapUserPage(0x12000);
+        await CallSysTimerCreate(env, LinuxConstants.CLOCK_MONOTONIC, 0, 0x10000);
+        var idBuf = new byte[4];
+        Assert.True(env.Engine.CopyFromUser(0x10000, idBuf));
+        var timerId = (uint)BitConverter.ToInt32(idBuf);
+
+        env.Scheduler.TimerSystem.Advance(env.Scheduler.CurrentTick + 1_000_000);
+        await RunSchedulerOnce(env);
+
+        // 9223372036854775s + 807ms is exactly long.MaxValue milliseconds.
+        WriteItimerSpec64(env, 0x11000, 0, 0, long.MaxValue / 1000, 807_000_000);
+        Assert.Equal(0, await CallSysTimerSetTime64(env, timerId, 0, 0x11000, 0));
+        var timer = env.Process.PosixTimers[(int)timerId];
+        Assert.NotNull(timer.ActiveTimer);
+        Assert.Equal(long.MaxValue, timer.ActiveTimer!.ExpirationTick);
+        Assert.Equal(long.MaxValue, env.Scheduler.TimerSystem.GetNextExpiration());
+        Assert.False(env.Scheduler.TimerSystem.HasLiveTimerDueWithinTwoTicks());
+
+        Assert.Equal(0, await CallSysTimerGetTime64(env, timerId, 0x12000));
+        var readback = ReadItimerSpec(env, 0x12000, time64: true);
+        Assert.Equal(0L, readback.IntervalMs);
+        Assert.True(readback.ValueMs > long.MaxValue / 2000,
+            $"Expected a far-future remaining time, got {readback.ValueMs} ms.");
     }
 
     [Fact]

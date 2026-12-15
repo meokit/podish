@@ -97,7 +97,8 @@ public class TimeWheel
     public long CurrentTick { get; private set; }
     public bool HasTimers => _callbacks.Count != 0;
 
-    public Timer Schedule(long delayTicks, Action callback) => ScheduleAbsolute(CurrentTick + delayTicks, callback);
+    public Timer Schedule(long delayTicks, Action callback) =>
+        ScheduleAbsolute(TickMath.SaturatingAddTick(CurrentTick, delayTicks), callback);
 
     public Timer ScheduleAbsolute(long targetTick, Action callback)
     {
@@ -160,5 +161,15 @@ public class TimeWheel
             timer.Wheel = null;
             timer.Cancel();
         }
+    }
+}
+
+internal static class TickMath
+{
+    internal static long SaturatingAddTick(long left, long right)
+    {
+        if (right > 0 && left > long.MaxValue - right) return long.MaxValue;
+        if (right < 0 && left < long.MinValue - right) return long.MinValue;
+        return left + right;
     }
 }
