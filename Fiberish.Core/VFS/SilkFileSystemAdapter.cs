@@ -370,6 +370,10 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
     private ISilkAsyncPayloadReader? AsyncPayloadReader =>
         Type == InodeType.File && _inlineData == null ? SilkSb.AsyncReader : null;
 
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
+    internal HostIoQueue? BrowserReadQueue => (AsyncPayloadReader as ISilkQueuedPayloadReader)?.ReadQueue;
+#endif
+
     public override bool SupportsAsyncRead => AsyncPayloadReader != null;
     public override bool SupportsAsyncMappingRead => SupportsAsyncRead;
 
@@ -1523,7 +1527,7 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
                 scratch ??= new byte[pageSize];
                 var version = MappingReadVersion;
                 var page = scratch.AsMemory(0, length);
-                var rc = await ReadPayloadPageAsync(reader, task, start, page);
+                var rc = await ReadPayloadPageAsync(reader, task, start, page, file);
                 if (rc == -(int)Errno.ERESTARTSYS || task.IsRetiring || task.Exited)
                     return PartialIoResult(total, -(int)Errno.ERESTARTSYS);
                 if (file is { IsClosed: true } || IsFinalized || IsCacheEvicted)
@@ -1556,9 +1560,17 @@ public sealed partial class SilkInode : MappingBackedInode, IHostMappedCacheDrop
     }
 
     private async ValueTask<int> ReadPayloadPageAsync(ISilkAsyncPayloadReader reader, FiberTask task,
-        long offset, Memory<byte> page)
+        long offset, Memory<byte> page, LinuxFile? file = null)
     {
         if (task.IsRetiring || task.Exited) return -(int)Errno.ERESTARTSYS;
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
+        if (file != null && task.BrowserRead.Id != 0 && reader is ISilkQueuedPayloadReader queued)
+        {
+            var result = await queued.ReadQueue.ExecuteAsync(task, HostIoOperation.Read, (long)Ino,
+                offset, default, page, laneFile: file);
+            return FinishPayloadRead(offset / LinuxConstants.PageSize, page.Span, result);
+        }
+#endif
         var count = await reader.ReadAsync(task, (long)Ino, offset, page);
         return FinishPayloadRead(offset / LinuxConstants.PageSize, page.Span, count);
     }

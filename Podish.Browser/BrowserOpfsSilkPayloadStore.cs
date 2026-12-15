@@ -43,9 +43,11 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
 
 /// <summary>Inode-addressed external payloads. Physical handles are pooled by the OPFS I/O worker.</summary>
 [SupportedOSPlatform("browser")]
-internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore, ISilkAsyncPayloadStore, IDisposable
+internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore, ISilkAsyncPayloadStore, ISilkQueuedPayloadReader, IDisposable
 {
     private readonly HostIoQueue _io = new(new Transport(token));
+
+    HostIoQueue ISilkQueuedPayloadReader.ReadQueue => _io;
 
     public ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination) =>
         _io.ReadAsync(task, ino, offset, destination);

@@ -137,8 +137,24 @@ public partial class SyscallManager
                 // _roots[root].File retains the SafeHandle until all lanes have joined.
                 // Temporary duplicates inherit the same grant and shared position.
                 if (bytes != 0) fk_fd_browser_description(_table, root, file.DescriptionState);
+                else if (!file.IsPathOnly && (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY &&
+                         file.IoInode is SilkInode { BrowserReadQueue: { } queue } inode &&
+                         ReferenceEquals(file.OpenedInode, inode))
+                    queue.GrantRead(_table, root, inode);
                 granted[count++] = fd;
             }
+        }
+
+        // Resolve the original root before finish can recycle it for a dup.
+        internal void TakeBrowserRead(FiberTask task)
+        {
+            if (!_browserGranted) return;
+            var id = fk_fd_browser_take_io(_table, task.TID, out var root);
+            if (id <= 0) return;
+            var file = _roots[root].File!;
+            var inode = (SilkInode)file.IoInode!;
+            task.BrowserRead = new(inode.BrowserReadQueue!, id, file, inode, inode.MappingReadVersion);
+            ++task.CommonKernel.BrowserIoSubmitted;
         }
 
         private unsafe void FinishBrowserDescriptors()

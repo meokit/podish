@@ -16,7 +16,7 @@ internal interface IHostIoTransport
 
 // One scheduler owns a volume. Only this bridge borrows Rust buffers. Workers
 // publish private replies and wake the owner without accessing queue memory.
-internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
+internal sealed partial class HostIoQueue(IHostIoTransport transport) : IDisposable
 {
     private const int IoError = -(int)Errno.EIO;
     private const int Pending = -(int)Errno.EAGAIN;
@@ -157,6 +157,8 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
 #if FIBER_NATIVE_KERNEL
         int timeoutMs = 30_000, Func<NativeIoQueue.Submission, byte[], int>? nativeOperation = null,
         IDisposable? nativeLease = null)
+#elif FIBER_AARCH64_SMP
+        int timeoutMs = 30_000, Fiberish.VFS.LinuxFile? laneFile = null)
 #else
         int timeoutMs = 30_000)
 #endif
@@ -207,7 +209,11 @@ internal sealed class HostIoQueue(IHostIoTransport transport) : IDisposable
                     return -(int)Errno.ERESTARTSYS;
                 if (id <= 0)
                 {
-                    id = Submit(op, ino, offset, source.Span, source.Length + destination.Length);
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
+                    if (laneFile != null && op == HostIoOperation.Read)
+                        id = AdoptRead(task, laneFile, ino, offset, destination.Length);
+#endif
+                    if (id <= 0) id = Submit(op, ino, offset, source.Span, source.Length + destination.Length);
                     if (id > 0)
                     {
                         _timestamps.Add(id, submitted);

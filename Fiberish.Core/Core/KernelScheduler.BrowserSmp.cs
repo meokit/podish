@@ -106,8 +106,12 @@ public partial class KernelScheduler
                             profile.Joined(joined, i, Slices[i].Task!, work[i].Kernel);
                 }
                 for (var i = 0; i < count; ++i)
+                {
                     if (work[i].Kernel.FdHint >= 0)
                         _borrowedFds[i]?.RememberBrowserFd(work[i].Kernel.FdHint);
+                    if (work[i].Kernel.DeferredNr == 67) // AArch64 pread64
+                        _borrowedFds[i]?.TakeBrowserRead(Slices[i].Task!);
+                }
             }
             finally
             {
@@ -175,6 +179,7 @@ public partial class KernelScheduler
                                   $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks} " +
                                   $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes} rust_fd={_fdCalls} " +
                                   $"rust_dups={_dups} rust_closes={_closes} rust_preads={_preads} rust_reads={_reads} " +
+                                  $"rust_io_submitted={_scheduler.BrowserIoSubmitted} rust_io_adopted={_scheduler.BrowserIoAdopted} " +
                                   $"rust_cross_closes={_crossCloses} rust_page_reads={_pageReads}");
             }
         }

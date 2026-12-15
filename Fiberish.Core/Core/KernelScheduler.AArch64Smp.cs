@@ -814,6 +814,9 @@ public partial class KernelScheduler
         public void Clear()
         {
 #if FIBER_AARCH64_SMP
+#if PODISH_BROWSER_SYNC
+            Task?.DiscardBrowserRead();
+#endif
             Task?.CPU.DiscardPreparedDemandZeroPage();
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
             foreach (var run in Runs) run.Task.CPU.DiscardPreparedDemandZeroPage();
