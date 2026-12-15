@@ -331,6 +331,23 @@ Fiberish.Netstack/target/release/tlb_api_test
 
 可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib credit` 复现。本阶段只覆盖 Rust 标量请求的名额，生产 C# 服务泵和文件 I/O 队列尚未接入。
 
+### B33h 文件读取的队列与交付边界
+
+[Native 读取入口](../Fiberish.Core/VFS/NativeSilkPayloadReader.cs)直接向 [HostIoQueue](../Fiberish.Core/Core/HostIoQueue.cs) 提交。[Browser 的整页 pread](../Fiberish.Kernel/src/browser/pread.rs) 可经[文件表](../Fiberish.Kernel/src/fd/browser.rs)预留一个 ID 和 4096 字节。预留时没有可派发的请求。工作线程返回后，[卷的所有者](../Fiberish.Core/Core/HostIoQueue.Browser.cs)核对队列、打开的文件、inode 和映射版本，Rust 再核对 inode、偏移和长度。采用成功的请求沿用原有额度。两端目前都通过[托管等待登记](../Fiberish.Core/Core/BrowserSchedulerHostBridge.cs)恢复任务。
+
+[每卷 IoQueue](../Fiberish.Kernel/src/io_queue.rs) 同时限制 16 个在途请求、32 个占用名额和 64 KiB 缓冲区。一个 4096 字节的读取完成后，在途数减一，名额和字节仍由未领取的回复占用。此时即使宿主空闲，16 份这样的回复也足以阻止下一页进入队列。读取与写入必须使用同一个卷队列，同一请求不得再占用标量服务队列的名额。
+
+| 事件 | 队列必须保持的行为 |
+| --- | --- |
+| 同一 inode 上有较早的写入、截断或关闭 | 即使修改仍在排队，后续读取也要等它完成。其他 inode 可继续，同一 inode 的多个读取也可并发 |
+| 等待已发出修改的任务退出 | 放弃等待，保留修改及其顺序约束，直到宿主确认完成 |
+| 等待读取的任务退出 | 取消排队或在途读取，释放额度。宿主只操作私有缓冲区，迟到回复不能交给复用 TID 的任务 |
+| 读取完成但未领取 | 保留数据和额度，直到领取或取消。只有释放足够额度才允许递补 |
+
+**下一步验证。** 先在受控会话的单个卷上实现 4 KiB 对齐读取，沿用任务的异步操作号、执行票据和卷内 ID。会话锁只保护队列与任务状态转换及有界数据复制。宿主在锁外执行文件操作，跨异步边界不得保留 `fk_io_buffer` 的地址。用真实文件验证短读、EOF、逆序完成、任务迁移、退出和跨会话旧回复。生产切换时还需让同一卷上的所有操作共用同一队列实例。
+
+[页面发布](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs)仍须在等待后重新检查文件存活、`MappingReadVersion` 和驻留页。等待期间发生截断或页面变脏时应重新规划读取。B32、B35 需覆盖映射和文件身份，B34 需衔接等待与取消。[调度器检查点](../Fiberish.Core/Core/KernelScheduler.Checkpoint.cs)检查执行状态和待处理事件，单凭运行队列无法证明卷内没有预留、未领取回复或未完成修改。B38 还需验证这些资源的结算或拒绝捕获路径。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
