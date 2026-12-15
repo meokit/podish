@@ -59,7 +59,8 @@ const ACCEPTED_EXITS: [u32; 6] = [
 ];
 
 /// Opaque handles and borrowed kernel objects are pointer values encoded as
-/// `u64`. All handles are valid only for the synchronous slice call.
+/// `u64`. Except for a live nonzero `kernel_task` as specified below, handles
+/// are valid only for the synchronous slice call.
 ///
 /// In a round, active slots (`cpu != 0`) must have distinct nonzero `cpu`
 /// state pointers, distinct `task` identities, `lane_count` equal to the pool
@@ -68,12 +69,22 @@ const ACCEPTED_EXITS: [u32; 6] = [
 /// other lane's mutable handle or another field of the same request. A slot
 /// with `cpu == 0` is an inactive hole.
 ///
-/// A nonzero candidate `kernel_task` is a live Rust `Task*` held by the caller
-/// until end. Rust claims its lane status immediately before candidate entry:
-/// `Ready -> Running` for READY_LEASE or `Waiting -> Running` for
-/// LOCAL_FUTEX, rejecting stale/terminal states without execution. A zero
-/// candidate `kernel_task` is opaque and never dereferenced. Primary
-/// `kernel_task` is already Running and is left unchanged.
+/// Every active request with nonzero `kernel_task` must carry a live Rust
+/// `Task*` borrowed by the caller for the whole round through the terminal
+/// `0`/`1` return from Advance, not merely for the synchronous CPU entry
+/// callback. This applies to primary requests, including those with
+/// `kernel_enter != 0`, and to candidate requests. The borrowed `Task` must
+/// remain valid while custom lane callbacks run and after a callback returns,
+/// because owner completion processing, stop-trace/TID accounting and later
+/// Advance calls may dereference `kernel_task` after the slice call has
+/// returned. A zero `kernel_task` is opaque and never dereferenced; a zero
+/// candidate `kernel_task` performs no lane status claim. Rust claims a nonzero
+/// candidate lane status immediately before candidate entry: `Ready -> Running`
+/// for READY_LEASE or `Waiting -> Running` for LOCAL_FUTEX, rejecting
+/// stale/terminal states without execution. Primary `kernel_task` is already
+/// Running and is left unchanged; primary entry validation and failure paths do
+/// not dereference it, but accepted primary completions with `kernel_enter != 0`
+/// may read its immutable logical TID for trace accounting.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SliceRequest {
@@ -301,6 +312,10 @@ const _: () = {
 mod native {
     use super::*;
     use crate::resident::pool::{CompletionPhase, TrackedTicket};
+    use crate::resident::stop_trace::{
+        StopTraceCause, StopTraceObservation, StopTraceRecorder, StopTraceV1, STOP_TID_NONE,
+        STOP_TRACE_SIZE,
+    };
     use crate::resident::threads::{InlineOutcome, NativePool, StepHandler};
     use std::cell::UnsafeCell;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -311,6 +326,11 @@ mod native {
     const MAX_CANDIDATES: u32 = 65536;
     const SERVICE_STOP: u32 = 1;
     const URGENT_INGRESS: u32 = 2;
+    const RESULT_OWNER_RETRY: u32 = 1 << 0;
+    const RESULT_OWNER_REPLAY: u32 = 1 << 1;
+    // Mirrors `EmuStatus` in libfibercpu/src/common.h.
+    const EMU_STATUS_YIELD: u32 = 3;
+    const EMU_STATUS_CACHE_PRESSURE: u32 = 4;
     const THREAD_NAME: &str = "Podish vCPU";
 
     fn stop_requested_bits(handle: u64) -> u32 {
@@ -329,6 +349,190 @@ mod native {
                 (&*(handle as usize as *const AtomicU32)).fetch_or(bits, Ordering::AcqRel);
             }
         }
+    }
+
+    fn with_stop_trace<R>(owner: &OwnerCall<'_>, f: impl FnOnce(&mut StopTraceRecorder) -> R) -> R {
+        // SAFETY: OwnerCall is the pool's nonblocking single-owner guard; all
+        // workers and the public ABI only touch the recorder through it.
+        unsafe { f(&mut *owner.pool.stop_trace.get()) }
+    }
+
+    /// Resolve the logical TID from a live kernel task pointer.
+    ///
+    /// # Safety
+    /// Call only with a validated active `SliceRequest` from a completed,
+    /// accepted slice whose `kernel_enter != 0` and nonzero `kernel_task` is
+    /// the live Rust `Task` borrowed for the whole synchronous round per the
+    /// CPU slice ABI. Never call on a failed, stale or untrusted request:
+    /// the pointer is dereferenced only after validating the request envelope
+    /// and kernel entry contract.
+    unsafe fn logical_tid_for_request(request: &SliceRequest) -> i32 {
+        if request.size != CPU_SLICE_REQUEST_SIZE as u32
+            || request.version != CPU_SLICE_ABI_VERSION
+            || request.kernel_enter == 0
+            || request.kernel_task == 0
+        {
+            return STOP_TID_NONE;
+        }
+        // SAFETY: caller contract above guarantees a live Rust Task; tid is
+        // immutable after task creation and the borrow covers this round.
+        let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
+        let tid = crate::task::fk_task_identity(task, 14);
+        if tid > 0 {
+            tid
+        } else {
+            STOP_TID_NONE
+        }
+    }
+
+    struct DetectedStopCause {
+        cause: StopTraceCause,
+        lane_attributed: bool,
+        stop_bits: u32,
+    }
+
+    fn detect_stop_cause(run_kind: u8, result: &SliceResult) -> Option<DetectedStopCause> {
+        let stop_bits = result.stop_requested;
+        let urgent_bit = stop_bits & URGENT_INGRESS != 0;
+        let service_bit = stop_bits & SERVICE_STOP != 0;
+        if result.exit == CPU_SLICE_EXIT_FAILURE {
+            return Some(DetectedStopCause {
+                cause: StopTraceCause::Failed,
+                lane_attributed: true,
+                stop_bits,
+            });
+        }
+        let local_repark = run_kind as u32 == FK_CPU_FOLLOWUP_LOCAL_FUTEX
+            && matches!(
+                result.exit,
+                CPU_SLICE_EXIT_BUDGET | CPU_SLICE_EXIT_YIELD | CPU_SLICE_EXIT_WAIT
+            )
+            && !urgent_bit
+            && result.deferred_interrupts == 0
+            && result.deferred_faults == 0
+            && result.flags & (RESULT_OWNER_RETRY | RESULT_OWNER_REPLAY) == 0;
+        if local_repark {
+            return None;
+        }
+        if urgent_bit || result.exit == CPU_SLICE_EXIT_STOP {
+            return Some(DetectedStopCause {
+                cause: StopTraceCause::Urgent,
+                lane_attributed: !urgent_bit && result.exit == CPU_SLICE_EXIT_STOP,
+                stop_bits,
+            });
+        }
+        let owner_replay = result.flags & (RESULT_OWNER_RETRY | RESULT_OWNER_REPLAY) != 0;
+        if result.exit == CPU_SLICE_EXIT_FAULT || result.deferred_faults != 0 || owner_replay {
+            return Some(DetectedStopCause {
+                cause: StopTraceCause::FaultReplay,
+                lane_attributed: true,
+                stop_bits,
+            });
+        }
+        if result.exit == CPU_SLICE_EXIT_WAIT {
+            return Some(DetectedStopCause {
+                cause: StopTraceCause::Wait,
+                lane_attributed: true,
+                stop_bits,
+            });
+        }
+        // Mirror FillOutcome in libfibercpu/src/cpu_slice.cpp and managed
+        // EmuYield deferrals:
+        // - deferred interrupts and owner-retry exits name the lane;
+        // - Yield status with a SERVICE exit is kernel-wake/browser-service;
+        // - CachePressure status with a SERVICE exit is lane-triggered;
+        // - an unflagged plain YIELD is not itself a stop;
+        // - a real shared SERVICE bit on an ordinary primary (including YIELD
+        //   produced by managed TryDeferGuestService -> EmuYield) is ambient
+        //   service evidence and must not invent a lane;
+        // - SERVICE with Stopped/other status and only the shared bit is an
+        //   ambient stop flag and must not invent a lane.
+        let deferred_service = result.deferred_interrupts != 0 || result.interrupt_vector >= 0;
+        let yield_service_exit =
+            result.exit == CPU_SLICE_EXIT_SERVICE && result.status == EMU_STATUS_YIELD;
+        let cache_pressure_service =
+            result.exit == CPU_SLICE_EXIT_SERVICE && result.status == EMU_STATUS_CACHE_PRESSURE;
+        let direct_service_exit = result.exit == CPU_SLICE_EXIT_SERVICE && !service_bit;
+        let direct_service =
+            deferred_service || yield_service_exit || cache_pressure_service || direct_service_exit;
+        if direct_service {
+            return Some(DetectedStopCause {
+                cause: StopTraceCause::Service,
+                lane_attributed: true,
+                stop_bits,
+            });
+        }
+        if service_bit {
+            return Some(DetectedStopCause {
+                cause: StopTraceCause::Service,
+                lane_attributed: false,
+                stop_bits,
+            });
+        }
+        None
+    }
+
+    fn active_peer_mask(pool: &CpuPool, lane: Option<u32>) -> u64 {
+        // SAFETY: owner reads its own round state.
+        let active = unsafe { (*pool.round.get()).active_mask };
+        match lane {
+            Some(lane) if lane < MAX_LANES => active & !(1u64 << lane),
+            _ => active,
+        }
+    }
+
+    fn record_result_cause(
+        owner: &OwnerCall<'_>,
+        lane: u32,
+        run_kind: u8,
+        request: &SliceRequest,
+        result: &SliceResult,
+    ) {
+        if !with_stop_trace(owner, |recorder| recorder.is_enabled()) {
+            return;
+        }
+        let Some(detected) = detect_stop_cause(run_kind, result) else {
+            return;
+        };
+        let observed_lane = detected.lane_attributed.then_some(lane);
+        let logical_tid = if detected.lane_attributed {
+            // SAFETY: accepted completion from a validated active request.
+            unsafe { logical_tid_for_request(request) }
+        } else {
+            STOP_TID_NONE
+        };
+        let remaining = owner.trace_remaining();
+        let observation = StopTraceObservation {
+            cause: detected.cause,
+            lane: observed_lane,
+            logical_tid,
+            peer_mask: active_peer_mask(owner.pool, observed_lane),
+            remaining_ticket_mask: remaining,
+            stop_bits: detected.stop_bits,
+        };
+        with_stop_trace(owner, |recorder| {
+            recorder.observe(observation, Instant::now());
+        });
+    }
+
+    fn record_completion_failure(owner: &OwnerCall<'_>, lane: Option<u32>, stop_bits: u32) {
+        if !with_stop_trace(owner, |recorder| recorder.is_enabled()) {
+            return;
+        }
+        let remaining = owner.trace_remaining();
+        let peer_mask = active_peer_mask(owner.pool, lane);
+        with_stop_trace(owner, |recorder| {
+            // Failure paths never dereference a task pointer from an invalid
+            // or rejected request; logical TID is intentionally unavailable.
+            recorder.observe_failure(
+                lane,
+                STOP_TID_NONE,
+                peer_mask,
+                remaining,
+                stop_bits,
+                Instant::now(),
+            );
+        });
     }
 
     static NEXT_LANE_TOKEN: AtomicU32 = AtomicU32::new(0x1000_0000);
@@ -533,6 +737,8 @@ mod native {
         owner: UnsafeCell<[LaneOwnerState; MAX_LANES as usize]>,
         lanes_job: UnsafeCell<[LaneJob; MAX_LANES as usize]>,
         validation: UnsafeCell<ValidationScratch>,
+        stop_trace: UnsafeCell<StopTraceRecorder>,
+        trace_outstanding: UnsafeCell<u64>,
     }
 
     struct OwnerCall<'a> {
@@ -549,6 +755,45 @@ mod native {
                 Some(Self { pool })
             } else {
                 None
+            }
+        }
+
+        fn trace_remaining(&self) -> u64 {
+            // SAFETY: owner-only mirror disjoint from lane owner records and
+            // only accessed through this single-owner guard.
+            unsafe { *self.pool.trace_outstanding.get() }
+        }
+
+        fn trace_clear_mirror(&self) {
+            // SAFETY: owner-only mirror accessed through the single-owner
+            // guard while idle or during owner round cleanup.
+            unsafe {
+                *self.pool.trace_outstanding.get() = 0;
+            }
+        }
+
+        fn trace_reset(&self) {
+            if !with_stop_trace(self, |recorder| recorder.is_enabled()) {
+                return;
+            }
+            self.trace_clear_mirror();
+        }
+
+        fn trace_ticket_set(&self, lane: u32, active: bool) {
+            if lane >= MAX_LANES || !with_stop_trace(self, |recorder| recorder.is_enabled()) {
+                return;
+            }
+            // SAFETY: owner-only mirror disjoint from lane owner records and
+            // only accessed through this single-owner guard; enabled state is
+            // owner-serialized and cannot change during an active generation.
+            unsafe {
+                let mask = &mut *self.pool.trace_outstanding.get();
+                let bit = 1u64 << lane;
+                if active {
+                    *mask |= bit;
+                } else {
+                    *mask &= !bit;
+                }
             }
         }
     }
@@ -1226,10 +1471,24 @@ mod native {
         post_stop_bits(round.live_stop, SERVICE_STOP);
     }
 
-    fn mark_round_failed(pool: &CpuPool) {
+    fn mark_round_failed(pool: &CpuPool, owner: &OwnerCall<'_>) {
         // SAFETY: owner and workers share round state; `failed` is atomic.
         unsafe {
             (*pool.round.get()).failed.store(true, Ordering::Release);
+        }
+        if with_stop_trace(owner, |recorder| recorder.is_enabled()) {
+            let peer_mask = active_peer_mask(pool, None);
+            let remaining = owner.trace_remaining();
+            with_stop_trace(owner, |recorder| {
+                recorder.observe_failure(
+                    None,
+                    STOP_TID_NONE,
+                    peer_mask,
+                    remaining,
+                    0,
+                    Instant::now(),
+                );
+            });
         }
     }
 
@@ -1262,7 +1521,7 @@ mod native {
             .ok()
     }
 
-    fn drain_started_jobs(pool: &CpuPool, count: u32) {
+    fn drain_started_jobs(pool: &CpuPool, owner: &OwnerCall<'_>, count: u32) {
         let mut active = 0u64;
         // SAFETY: owner reads lane state after stop request.
         unsafe {
@@ -1280,6 +1539,7 @@ mod native {
                         let state = lane_owner(pool, lane);
                         (*state).ticket = None;
                         (*state).job = None;
+                        owner.trace_ticket_set(lane, false);
                     }
                     continue;
                 }
@@ -1291,6 +1551,7 @@ mod native {
                             let state = lane_owner(pool, lane);
                             (*state).ticket = None;
                             (*state).job = None;
+                            owner.trace_ticket_set(lane, false);
                         }
                     }
                     None => break,
@@ -1299,7 +1560,7 @@ mod native {
         }
     }
 
-    fn clear_round(pool: &CpuPool) {
+    fn clear_round(pool: &CpuPool, owner: &OwnerCall<'_>) {
         // SAFETY: owner clears round state only after all tracked jobs ended.
         unsafe {
             let round = &mut *pool.round.get();
@@ -1320,6 +1581,7 @@ mod native {
                 (*state).clear();
             }
         }
+        owner.trace_reset();
     }
 
     fn continuation_allowed(
@@ -1391,6 +1653,7 @@ mod native {
 
     unsafe fn retire_candidate(
         pool: &CpuPool,
+        owner: &OwnerCall<'_>,
         lane: u32,
         state: &mut LaneOwnerState,
         run: &LaneRun,
@@ -1399,11 +1662,11 @@ mod native {
         // SAFETY: owner reads round plan and writes caller-owned run storage.
         let round = unsafe { &*pool.round.get() };
         let Some(plan) = round.plan else {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return false;
         };
         if state.runs_done >= plan.max_runs {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return false;
         }
         let run_index = lane as usize * plan.max_runs as usize + state.runs_done as usize;
@@ -1499,6 +1762,7 @@ mod native {
 
     unsafe fn start_candidate_job(
         pool: &CpuPool,
+        owner: &OwnerCall<'_>,
         lane: u32,
         state: &mut LaneOwnerState,
         slot: u32,
@@ -1508,7 +1772,7 @@ mod native {
         // SAFETY: owner reads round plan and writes candidate result slot.
         let round = unsafe { &*pool.round.get() };
         let Some(plan) = round.plan else {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return false;
         };
         // SAFETY: validated slot indexes candidate arrays.
@@ -1517,7 +1781,7 @@ mod native {
             || candidate.version != CPU_SLICE_ABI_VERSION
             || candidate.cpu == 0
         {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return false;
         }
         let mut request = *candidate;
@@ -1558,8 +1822,8 @@ mod native {
                     continuation_work: 0,
                     deadline: None,
                 };
-                let _ = unsafe { retire_candidate(pool, lane, state, &run, false) };
-                mark_round_failed(pool);
+                let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, false) };
+                mark_round_failed(pool, owner);
                 return false;
             }
         }
@@ -1581,10 +1845,11 @@ mod native {
             Some(ticket) => {
                 state.ticket = Some(ticket);
                 state.job = Some(run);
+                owner.trace_ticket_set(lane, true);
                 true
             }
             None => {
-                mark_round_failed(pool);
+                mark_round_failed(pool, owner);
                 false
             }
         }
@@ -1599,12 +1864,13 @@ mod native {
 
     unsafe fn process_completion(
         pool: &CpuPool,
+        owner: &OwnerCall<'_>,
         completion: crate::resident::pool::TrackedCompletion,
         renewal_opt_in: bool,
     ) {
         let lane = completion.lane();
         if lane >= pool.lanes || lane >= MAX_LANES {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return;
         }
         let state_ptr = unsafe { lane_owner(pool, lane) };
@@ -1614,7 +1880,7 @@ mod native {
         // the current owner ticket may retire that owner state.
         // SAFETY: owner reads this lane ticket before mutating owner state.
         if unsafe { (*state_ptr).ticket } != Some(completion.ticket()) {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return;
         }
         // Capture the full-cohort condition just before retiring this ticket.
@@ -1624,10 +1890,12 @@ mod native {
         let state = unsafe { &mut *state_ptr };
         state.ticket = None;
         state.job = None;
+        owner.trace_ticket_set(lane, false);
         if completion.phase() != CompletionPhase::Completed
             || completion.payload() as *const LaneJob != job_ptr
         {
-            mark_round_failed(pool);
+            record_completion_failure(owner, Some(lane), 0);
+            mark_round_failed(pool, owner);
             return;
         }
         // SAFETY: only owner writes this lane descriptor, after completion.
@@ -1647,16 +1915,18 @@ mod native {
         // SAFETY: result pointer belongs to the completed job's lent slot.
         let result = unsafe { &mut *run.result };
         if !accepted_slice {
-            mark_round_failed(pool);
+            record_completion_failure(owner, Some(lane), result.stop_requested);
+            mark_round_failed(pool, owner);
             if run.kind == 0 {
                 unsafe {
                     finalize_primary(pool, lane, state, &run, false);
                 }
             } else {
-                let _ = unsafe { retire_candidate(pool, lane, state, &run, false) };
+                let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, false) };
             }
             return;
         }
+        record_result_cause(owner, lane, run.kind, &run.request, result);
         if run.kind == 0 {
             state.lane_consumed_work =
                 saturating_add_u64(state.lane_consumed_work, result.consumed_work as u64);
@@ -1714,6 +1984,7 @@ mod native {
                                         if !unsafe {
                                             start_candidate_job(
                                                 pool,
+                                                owner,
                                                 lane,
                                                 state,
                                                 slot,
@@ -1721,13 +1992,13 @@ mod native {
                                                 0,
                                             )
                                         } {
-                                            mark_round_failed(pool);
+                                            mark_round_failed(pool, owner);
                                         }
                                         candidate_started = true;
                                     }
                                     Ok(None) => {}
                                     Err(()) => {
-                                        mark_round_failed(pool);
+                                        mark_round_failed(pool, owner);
                                         candidate_started = true;
                                     }
                                 }
@@ -1742,6 +2013,7 @@ mod native {
                                     if !unsafe {
                                         start_candidate_job(
                                             pool,
+                                            owner,
                                             lane,
                                             state,
                                             slot,
@@ -1749,13 +2021,13 @@ mod native {
                                             ticket,
                                         )
                                     } {
-                                        mark_round_failed(pool);
+                                        mark_round_failed(pool, owner);
                                     }
                                     candidate_started = true;
                                 }
                                 Ok(None) => {}
                                 Err(()) => {
-                                    mark_round_failed(pool);
+                                    mark_round_failed(pool, owner);
                                     candidate_started = true;
                                 }
                             }
@@ -1779,10 +2051,11 @@ mod native {
                     Some(ticket) => {
                         state.ticket = Some(ticket);
                         state.job = Some(run);
+                        owner.trace_ticket_set(lane, true);
                         let _ = run_inline_if_inline(pool, lane);
                         return;
                     }
-                    None => mark_round_failed(pool),
+                    None => mark_round_failed(pool, owner),
                 }
                 unsafe {
                     finalize_primary(pool, lane, state, &run, true);
@@ -1795,10 +2068,11 @@ mod native {
                     Some(ticket) => {
                         state.ticket = Some(ticket);
                         state.job = Some(run);
+                        owner.trace_ticket_set(lane, true);
                         let _ = run_inline_if_inline(pool, lane);
                         return;
                     }
-                    None => mark_round_failed(pool),
+                    None => mark_round_failed(pool, owner),
                 }
             }
             unsafe {
@@ -1809,11 +2083,11 @@ mod native {
 
         // Candidate completion.
         let Some(plan) = plan else {
-            mark_round_failed(pool);
+            mark_round_failed(pool, owner);
             return;
         };
         if draining {
-            let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+            let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, true) };
             return;
         }
         let candidate_kind = run.kind as u32;
@@ -1826,19 +2100,20 @@ mod native {
             && !draining;
         if candidate_kind == FK_CPU_FOLLOWUP_READY_LEASE {
             if !chain_budget || blocks_ready {
-                let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+                let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, true) };
                 return;
             }
             if state.runs_done + 2 <= plan.max_runs {
                 match claim_ready_candidate(pool, state.pinned_cpu) {
                     Ok(Some(slot)) => {
-                        if !unsafe { retire_candidate(pool, lane, state, &run, true) } {
-                            mark_round_failed(pool);
+                        if !unsafe { retire_candidate(pool, owner, lane, state, &run, true) } {
+                            mark_round_failed(pool, owner);
                             return;
                         }
                         if !unsafe {
                             start_candidate_job(
                                 pool,
+                                owner,
                                 lane,
                                 state,
                                 slot,
@@ -1846,15 +2121,15 @@ mod native {
                                 0,
                             )
                         } {
-                            mark_round_failed(pool);
+                            mark_round_failed(pool, owner);
                         }
                         let _ = run_inline_if_inline(pool, lane);
                         return;
                     }
                     Ok(None) => {}
                     Err(()) => {
-                        mark_round_failed(pool);
-                        let _ = unsafe { retire_candidate(pool, lane, state, &run, false) };
+                        mark_round_failed(pool, owner);
+                        let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, false) };
                         return;
                     }
                 }
@@ -1865,13 +2140,14 @@ mod native {
                     Some(ticket) => {
                         state.ticket = Some(ticket);
                         state.job = Some(run);
+                        owner.trace_ticket_set(lane, true);
                         let _ = run_inline_if_inline(pool, lane);
                         return;
                     }
-                    None => mark_round_failed(pool),
+                    None => mark_round_failed(pool, owner),
                 }
             }
-            let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+            let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, true) };
             return;
         }
 
@@ -1896,13 +2172,14 @@ mod native {
             if local_chain && state.local_runs_done + 2 <= plan.max_runs {
                 match take_local_candidate(pool, state.pinned_cpu) {
                     Ok(Some((slot, ticket))) => {
-                        if !unsafe { retire_candidate(pool, lane, state, &run, true) } {
-                            mark_round_failed(pool);
+                        if !unsafe { retire_candidate(pool, owner, lane, state, &run, true) } {
+                            mark_round_failed(pool, owner);
                             return;
                         }
                         if !unsafe {
                             start_candidate_job(
                                 pool,
+                                owner,
                                 lane,
                                 state,
                                 slot,
@@ -1910,15 +2187,15 @@ mod native {
                                 ticket,
                             )
                         } {
-                            mark_round_failed(pool);
+                            mark_round_failed(pool, owner);
                         }
                         let _ = run_inline_if_inline(pool, lane);
                         return;
                     }
                     Ok(None) => {}
                     Err(()) => {
-                        mark_round_failed(pool);
-                        let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+                        mark_round_failed(pool, owner);
+                        let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, true) };
                         return;
                     }
                 }
@@ -1929,13 +2206,14 @@ mod native {
                     Some(ticket) => {
                         state.ticket = Some(ticket);
                         state.job = Some(run);
+                        owner.trace_ticket_set(lane, true);
                         let _ = run_inline_if_inline(pool, lane);
                         return;
                     }
-                    None => mark_round_failed(pool),
+                    None => mark_round_failed(pool, owner),
                 }
             }
-            let _ = unsafe { retire_candidate(pool, lane, state, &run, true) };
+            let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, true) };
         }
     }
 
@@ -1952,7 +2230,7 @@ mod native {
         mask
     }
 
-    fn clear_lane_tickets(pool: &CpuPool) {
+    fn clear_lane_tickets(pool: &CpuPool, owner: &OwnerCall<'_>) {
         // SAFETY: called only after the pool has no active tracked job that can
         // still reference a lane job descriptor.
         unsafe {
@@ -1962,9 +2240,10 @@ mod native {
                 (*state).job = None;
             }
         }
+        owner.trace_reset();
     }
 
-    unsafe fn fail_missing_inline(pool: &CpuPool) {
+    unsafe fn fail_missing_inline(pool: &CpuPool, owner: &OwnerCall<'_>) {
         let round = unsafe { &*pool.round.get() };
         if !pool.inline_lane_zero
             || round.active_mask & 1 == 0
@@ -1976,7 +2255,7 @@ mod native {
         if unsafe { (*state).ticket.is_some() } {
             return;
         }
-        mark_round_failed(pool);
+        mark_round_failed(pool, owner);
         // SAFETY: active primary slot zero owns the fixed request/result slots.
         unsafe {
             if !round.requests.is_null() && !round.results.is_null() {
@@ -1985,9 +2264,10 @@ mod native {
             (*state).ticket = None;
             (*state).job = None;
         }
+        owner.trace_ticket_set(0, false);
     }
 
-    unsafe fn fail_stuck_inline_lane(pool: &CpuPool) {
+    unsafe fn fail_stuck_inline_lane(pool: &CpuPool, owner: &OwnerCall<'_>) {
         let state = unsafe { lane_owner(pool, 0) };
         // SAFETY: run_inline returned without a running step and no completion
         // was available. Write a terminal failure result and retire owner state
@@ -2001,34 +2281,67 @@ mod native {
             (*state).ticket = None;
             (*state).job = None;
         }
-        mark_round_failed(pool);
+        owner.trace_ticket_set(0, false);
+        mark_round_failed(pool, owner);
     }
 
     unsafe fn inline_step_completion(
         pool: &CpuPool,
+        owner: &OwnerCall<'_>,
     ) -> Option<crate::resident::pool::TrackedCompletion> {
         match pool.pool.run_inline() {
             Ok(InlineOutcome::Completed) => match pool.pool.pool().take_any() {
                 Some(completion) => Some(completion),
                 None => {
-                    mark_round_failed(pool);
-                    unsafe { fail_stuck_inline_lane(pool) };
+                    mark_round_failed(pool, owner);
+                    unsafe { fail_stuck_inline_lane(pool, owner) };
                     None
                 }
             },
             _ => {
-                mark_round_failed(pool);
+                mark_round_failed(pool, owner);
                 if let Some(completion) = pool.pool.pool().take_any() {
                     Some(completion)
                 } else {
-                    unsafe { fail_stuck_inline_lane(pool) };
+                    unsafe { fail_stuck_inline_lane(pool, owner) };
                     None
                 }
             }
         }
     }
 
-    fn request_urgent_stop(pool: &CpuPool) {
+    fn request_urgent_stop(pool: &CpuPool, owner: &OwnerCall<'_>) {
+        if with_stop_trace(owner, |recorder| recorder.is_enabled()) {
+            // SAFETY: owner reads its own round state and owner-only ticket
+            // mirror; workers never access the recorder.
+            unsafe {
+                let round = &*pool.round.get();
+                let remaining_ticket_mask = owner.trace_remaining();
+                if round.active_mask != 0 && remaining_ticket_mask != 0 {
+                    let observed_stop_bits = (if round.service_stop.load(Ordering::Acquire) {
+                        SERVICE_STOP
+                    } else {
+                        0
+                    }) | (if round.urgent_stop.load(Ordering::Acquire) {
+                        URGENT_INGRESS
+                    } else {
+                        0
+                    }) | (stop_requested_bits(round.live_stop)
+                        & (SERVICE_STOP | URGENT_INGRESS));
+                    let observation = StopTraceObservation {
+                        cause: StopTraceCause::Mode2,
+                        lane: None,
+                        logical_tid: STOP_TID_NONE,
+                        peer_mask: round.active_mask,
+                        remaining_ticket_mask,
+                        stop_bits: observed_stop_bits,
+                    };
+                    with_stop_trace(owner, |recorder| {
+                        recorder.observe(observation, Instant::now());
+                    });
+                }
+            }
+        }
         // SAFETY: owner mutates round state and posts urgent bits to the
         // caller-lent stop handles for this active generation.
         unsafe {
@@ -2049,7 +2362,7 @@ mod native {
         }
     }
 
-    unsafe fn finish_round(pool: &CpuPool, generation: u64) -> i32 {
+    unsafe fn finish_round(pool: &CpuPool, owner: &OwnerCall<'_>, generation: u64) -> i32 {
         let failed = unsafe { (*pool.round.get()).failed.load(Ordering::Acquire) };
         if pool
             .active_generation
@@ -2058,7 +2371,12 @@ mod native {
         {
             return -1;
         }
-        clear_round(pool);
+        if with_stop_trace(owner, |recorder| recorder.is_enabled()) {
+            with_stop_trace(owner, |recorder| {
+                recorder.finish(generation, failed, Instant::now());
+            });
+        }
+        clear_round(pool, owner);
         pool.inline_started.store(false, Ordering::Release);
         if failed {
             0
@@ -2069,19 +2387,20 @@ mod native {
 
     unsafe fn advance_once(
         pool: &CpuPool,
+        owner: &OwnerCall<'_>,
         generation: u64,
         wait: bool,
         renewal_opt_in: bool,
     ) -> i32 {
-        unsafe { fail_missing_inline(pool) };
+        unsafe { fail_missing_inline(pool, owner) };
         if started_lane_mask(pool) == 0 {
-            return unsafe { finish_round(pool, generation) };
+            return unsafe { finish_round(pool, owner, generation) };
         }
         let mut completion = pool.pool.pool().take_any();
         if completion.is_none() && pool.inline_lane_zero {
             let pending = unsafe { (*lane_owner(pool, 0)).ticket.is_some() };
             if pending {
-                completion = unsafe { inline_step_completion(pool) };
+                completion = unsafe { inline_step_completion(pool, owner) };
             }
         }
         if completion.is_none() && wait && !pool.inline_lane_zero && started_lane_mask(pool) != 0 {
@@ -2092,23 +2411,23 @@ mod native {
             // report terminal failure.
             completion = pool.pool.pool().wait_any();
             if completion.is_none() {
-                mark_round_failed(pool);
-                clear_lane_tickets(pool);
-                return unsafe { finish_round(pool, generation) };
+                mark_round_failed(pool, owner);
+                clear_lane_tickets(pool, owner);
+                return unsafe { finish_round(pool, owner, generation) };
             }
         }
         match completion {
             Some(completion) => {
-                unsafe { process_completion(pool, completion, renewal_opt_in) };
+                unsafe { process_completion(pool, owner, completion, renewal_opt_in) };
                 if started_lane_mask(pool) == 0 {
-                    unsafe { finish_round(pool, generation) }
+                    unsafe { finish_round(pool, owner, generation) }
                 } else {
                     3
                 }
             }
             None => {
                 if started_lane_mask(pool) == 0 {
-                    unsafe { finish_round(pool, generation) }
+                    unsafe { finish_round(pool, owner, generation) }
                 } else {
                     2
                 }
@@ -2116,17 +2435,17 @@ mod native {
         }
     }
 
-    unsafe fn advance_drain(pool: &CpuPool, generation: u64) -> i32 {
+    unsafe fn advance_drain(pool: &CpuPool, owner: &OwnerCall<'_>, generation: u64) -> i32 {
         let round = unsafe { &*pool.round.get() };
         round.draining.store(true, Ordering::Release);
-        unsafe { fail_missing_inline(pool) };
+        unsafe { fail_missing_inline(pool, owner) };
         if started_lane_mask(pool) == 0 {
-            return unsafe { finish_round(pool, generation) };
+            return unsafe { finish_round(pool, owner, generation) };
         }
-        request_urgent_stop(pool);
+        request_urgent_stop(pool, owner);
         loop {
             while let Some(completion) = pool.pool.pool().take_any() {
-                unsafe { process_completion(pool, completion, false) };
+                unsafe { process_completion(pool, owner, completion, false) };
             }
             if pool.inline_lane_zero {
                 let pending = unsafe { (*lane_owner(pool, 0)).ticket.is_some() };
@@ -2134,11 +2453,11 @@ mod native {
                     match pool.pool.run_inline() {
                         Ok(InlineOutcome::Completed) => continue,
                         _ => {
-                            mark_round_failed(pool);
+                            mark_round_failed(pool, owner);
                             if let Some(completion) = pool.pool.pool().take_any() {
-                                unsafe { process_completion(pool, completion, false) };
+                                unsafe { process_completion(pool, owner, completion, false) };
                             } else {
-                                unsafe { fail_stuck_inline_lane(pool) };
+                                unsafe { fail_stuck_inline_lane(pool, owner) };
                             }
                             continue;
                         }
@@ -2146,17 +2465,17 @@ mod native {
                 }
             }
             if started_lane_mask(pool) == 0 {
-                return unsafe { finish_round(pool, generation) };
+                return unsafe { finish_round(pool, owner, generation) };
             }
             match pool.pool.pool().wait_any() {
-                Some(completion) => unsafe { process_completion(pool, completion, false) },
+                Some(completion) => unsafe { process_completion(pool, owner, completion, false) },
                 None => {
                     // wait_any returned None only after the pool left active
                     // states and reported no active tracked job, so no worker
                     // retains the round buffers. Terminal failure is safe.
-                    mark_round_failed(pool);
-                    clear_lane_tickets(pool);
-                    return unsafe { finish_round(pool, generation) };
+                    mark_round_failed(pool, owner);
+                    clear_lane_tickets(pool, owner);
+                    return unsafe { finish_round(pool, owner, generation) };
                 }
             }
         }
@@ -2179,13 +2498,24 @@ mod native {
     }
 
     #[cfg(test)]
+    pub(super) fn test_trace_outstanding(pool: &CpuPool) -> u64 {
+        let Some(owner) = OwnerCall::enter(pool) else {
+            panic!("trace mirror inspection requires the idle single-owner gate");
+        };
+        owner.trace_remaining()
+    }
+
+    #[cfg(test)]
     pub(super) fn test_process_completion(
         pool: &CpuPool,
         completion: crate::resident::pool::TrackedCompletion,
     ) {
+        let Some(owner) = OwnerCall::enter(pool) else {
+            panic!("test completion requires the idle single-owner gate");
+        };
         // SAFETY: test drives one consumed tracked completion on the owner.
         unsafe {
-            process_completion(pool, completion, false);
+            process_completion(pool, &owner, completion, false);
         }
     }
 
@@ -2194,10 +2524,13 @@ mod native {
         pool: &CpuPool,
         completion: crate::resident::pool::TrackedCompletion,
     ) {
+        let Some(owner) = OwnerCall::enter(pool) else {
+            panic!("test completion requires the idle single-owner gate");
+        };
         // SAFETY: test drives one consumed tracked completion on the owner
         // with mode-3 renewal opted in.
         unsafe {
-            process_completion(pool, completion, true);
+            process_completion(pool, &owner, completion, true);
         }
     }
 
@@ -2340,6 +2673,8 @@ mod native {
             owner: UnsafeCell::new(owners),
             lanes_job: UnsafeCell::new(jobs),
             validation: UnsafeCell::new(ValidationScratch::default()),
+            stop_trace: UnsafeCell::new(StopTraceRecorder::new()),
+            trace_outstanding: UnsafeCell::new(0),
         }))
     }
 
@@ -2363,7 +2698,7 @@ mod native {
         if pool.active_generation.load(Ordering::Acquire) != 0 {
             return 0;
         }
-        let Some(_owner) = OwnerCall::enter(pool) else {
+        let Some(owner) = OwnerCall::enter(pool) else {
             return 0;
         };
         if pool.active_generation.load(Ordering::Acquire) != 0 {
@@ -2444,7 +2779,7 @@ mod native {
                 }
             }
         }
-        clear_round(pool);
+        clear_round(pool, &owner);
         // SAFETY: no peer is running yet; owner writes the stable round state.
         unsafe {
             std::ptr::write(
@@ -2511,16 +2846,22 @@ mod native {
                         (*state).ticket = Some(ticket);
                         (*state).job = Some(run);
                     }
+                    owner.trace_ticket_set(lane as u32, true);
                 }
                 None => failed = true,
             }
         }
         if failed {
             pool.pool.request_stop();
-            drain_started_jobs(pool, count);
-            clear_round(pool);
+            drain_started_jobs(pool, &owner, count);
+            clear_round(pool, &owner);
             pool.active_generation.store(0, Ordering::Release);
             return 0;
+        }
+        if with_stop_trace(&owner, |recorder| recorder.is_enabled()) {
+            with_stop_trace(&owner, |recorder| {
+                recorder.begin(generation, active_mask);
+            });
         }
         generation
     }
@@ -2538,6 +2879,17 @@ mod native {
     /// subsequent `fk_cpu_pool_advance_v1` returns terminal 0 or 1; the same
     /// lifetime applies to every plan request/result/ticket/run/run-count
     /// array lent through `plan`, and to the linked lease/futex source table.
+    /// For every active request (primary or candidate) with nonzero
+    /// `kernel_task`, the caller must provide a live Rust `Task*` borrowed for
+    /// that same full lifetime through terminal Advance (0/1), including a
+    /// primary request with `kernel_enter != 0` and nonzero `kernel_task`. The
+    /// borrowed `Task` must stay valid while custom lane callbacks run and
+    /// after callbacks return, because owner completion, trace/TID access and
+    /// later Advance calls may dereference it after the synchronous CPU entry
+    /// call returns. Validation/rejection paths and failed-completion
+    /// accounting never dereference an untrusted `kernel_task`; a zero
+    /// `kernel_task` is opaque and never dereferenced, and primary
+    /// `kernel_task` is already Running and left unchanged.
     /// Any nonzero `stop` value in primary requests, candidate requests or the
     /// plan must be a real live atomic-u32 round-stop handle for that same
     /// lifetime, because lane handlers and advance mode 2 post stop bits to it;
@@ -2590,7 +2942,7 @@ mod native {
         if !pool.inline_lane_zero {
             return 0;
         }
-        let Some(_owner) = OwnerCall::enter(pool) else {
+        let Some(owner) = OwnerCall::enter(pool) else {
             return 0;
         };
         if pool.active_generation.load(Ordering::Acquire) != generation {
@@ -2625,7 +2977,7 @@ mod native {
             deadline: None,
         };
         let Some(ticket) = (unsafe { submit_lane_job(pool, 0, run) }) else {
-            mark_round_failed(pool);
+            mark_round_failed(pool, &owner);
             return 0;
         };
         let state = unsafe { lane_owner(pool, 0) };
@@ -2633,6 +2985,7 @@ mod native {
             (*state).ticket = Some(ticket);
             (*state).job = Some(run);
         }
+        owner.trace_ticket_set(0, true);
         match pool.pool.run_inline() {
             Ok(InlineOutcome::Completed) => {
                 // SAFETY: job descriptor is owned by lane zero and finished.
@@ -2644,7 +2997,7 @@ mod native {
                 }
             }
             _ => {
-                mark_round_failed(pool);
+                mark_round_failed(pool, &owner);
                 0
             }
         }
@@ -2696,7 +3049,7 @@ mod native {
         if pool.active_generation.load(Ordering::Acquire) != generation {
             return -1;
         }
-        let Some(_owner) = OwnerCall::enter(pool) else {
+        let Some(owner) = OwnerCall::enter(pool) else {
             return -1;
         };
         if pool.active_generation.load(Ordering::Acquire) != generation {
@@ -2705,14 +3058,14 @@ mod native {
         // SAFETY: active generation is stable under the single-owner guard.
         let round = unsafe { &*pool.round.get() };
         if round.active_mask == 0 {
-            return unsafe { finish_round(pool, generation) };
+            return unsafe { finish_round(pool, &owner, generation) };
         }
         unsafe {
             match mode {
-                0 => advance_once(pool, generation, false, false),
-                1 => advance_once(pool, generation, true, false),
-                2 => advance_drain(pool, generation),
-                3 => advance_once(pool, generation, true, true),
+                0 => advance_once(pool, &owner, generation, false, false),
+                1 => advance_once(pool, &owner, generation, true, false),
+                2 => advance_drain(pool, &owner, generation),
+                3 => advance_once(pool, &owner, generation, true, true),
                 _ => -1,
             }
         }
@@ -2778,6 +3131,89 @@ mod native {
         }
     }
 
+    /// Enable or disable stop accounting for a pool. Only valid while idle
+    /// (`enabled` is 0 or 1). Returns 1 when accepted, 0 when rejected.
+    ///
+    /// # Safety
+    /// `pool` must be null or a live pointer returned by `fk_cpu_pool_new_v1`.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_set_stop_trace_v1(
+        pool: *mut CpuPool,
+        enabled: u32,
+    ) -> i32 {
+        if pool.is_null() || enabled > 1 {
+            return 0;
+        }
+        // SAFETY: caller lends a live pool pointer for this synchronous call.
+        let pool = unsafe { &*pool };
+        let Some(owner) = OwnerCall::enter(pool) else {
+            return 0;
+        };
+        if pool.active_generation.load(Ordering::Acquire) != 0 {
+            return 0;
+        }
+        // SAFETY: owner guard serializes all recorder access.
+        let accepted = with_stop_trace(&owner, |recorder| recorder.set_enabled(enabled == 1));
+        if accepted {
+            // Idle toggle is the only transition point; always clear the
+            // owner-only trace mirror so enabling and disabling both start
+            // without stale ticket bits regardless of the new enabled state.
+            owner.trace_clear_mirror();
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Copy the current partial snapshot for the active generation or the
+    /// last terminal generation. Nonblocking. Returns 1 when a snapshot was
+    /// written, 0 for invalid/null/unaligned size or pointer, disabled trace,
+    /// stale/foreign generation, or re-entrant/concurrent owner calls without
+    /// mutating `out` or the recorded state.
+    ///
+    /// # Safety
+    /// `pool` must be null or a live pointer returned by `fk_cpu_pool_new_v1`.
+    /// `out` must be null or point to writable, 8-byte aligned storage of
+    /// exactly `size` (80) bytes that is disjoint from `pool`, its recorder
+    /// and every live round request/result/timing/plan buffer. The writer
+    /// validates all arguments and obtains the owner guard before touching
+    /// recorder state or writing `out`.
+    #[no_mangle]
+    pub unsafe extern "C" fn fk_cpu_pool_stop_trace_v1(
+        pool: *mut CpuPool,
+        generation: u64,
+        out: *mut StopTraceV1,
+        size: u32,
+    ) -> i32 {
+        if pool.is_null()
+            || out.is_null()
+            || size != STOP_TRACE_SIZE as u32
+            || generation == 0
+            || !(out as usize).is_multiple_of(std::mem::align_of::<StopTraceV1>())
+        {
+            return 0;
+        }
+        // SAFETY: caller lends a live pool pointer for this synchronous call.
+        let pool = unsafe { &*pool };
+        let Some(owner) = OwnerCall::enter(pool) else {
+            return 0;
+        };
+        // SAFETY: owner guard acquires exclusive single-owner serialization
+        // before any recorder access; recorder is untouched outside it.
+        let snapshot = with_stop_trace(&owner, |recorder| {
+            recorder.snapshot(generation, Instant::now())
+        });
+        let Some(snapshot) = snapshot else {
+            return 0;
+        };
+        // SAFETY: checked non-null, 8-byte aligned, exact-size and disjoint out
+        // pointer above; no recorder access remains.
+        unsafe {
+            *out = snapshot;
+        }
+        1
+    }
+
     /// Stop, join every hosted lane thread and release the pool.
     ///
     /// # Safety
@@ -2801,10 +3237,18 @@ mod tests {
     use super::native::{
         allocate_generation, fk_cpu_pool_advance_v1, fk_cpu_pool_begin_v1, fk_cpu_pool_begin_v2,
         fk_cpu_pool_drop_v1, fk_cpu_pool_end_v1, fk_cpu_pool_inline_v1, fk_cpu_pool_new_v1,
-        fk_cpu_pool_run_v1, test_expire_lane_deadline, test_process_completion,
-        test_process_completion_renewing, test_wait_completion, CpuPool,
+        fk_cpu_pool_run_v1, fk_cpu_pool_set_stop_trace_v1, fk_cpu_pool_stop_trace_v1,
+        test_expire_lane_deadline, test_process_completion, test_process_completion_renewing,
+        test_trace_outstanding, test_wait_completion, CpuPool,
     };
     use super::*;
+    use crate::resident::stop_trace::{
+        StopTraceV1, STOP_LANE_NONE, STOP_PHASE_RUNNING, STOP_PHASE_TERMINAL,
+        STOP_REASON_FAULT_REPLAY, STOP_REASON_MODE2, STOP_REASON_NONE, STOP_REASON_NORMAL,
+        STOP_REASON_SERVICE, STOP_REASON_URGENT, STOP_REASON_WAIT, STOP_TERMINAL_FAILED,
+        STOP_TERMINAL_NONE, STOP_TERMINAL_SUCCESS, STOP_TID_NONE, STOP_TRACE_SIZE,
+        STOP_TRACE_VERSION,
+    };
     use std::sync::atomic::{
         AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
     };
@@ -2854,13 +3298,23 @@ mod tests {
         kernel_ok: AtomicBool,
         extended: AtomicBool,
         exit_override: AtomicI32,
+        status_override: AtomicI32,
+        result_flags: AtomicU32,
         stop_requested: AtomicU32,
         consumed_work: AtomicU32,
         deferred_interrupts: AtomicU64,
         deferred_faults: AtomicU64,
         gate_lane: AtomicI32,
+        gate_mask: AtomicU32,
         gate_open: AtomicBool,
         urgent_after_calls: AtomicU32,
+        reentrant_pool: AtomicUsize,
+        reentrant_generation: AtomicU64,
+        reentrant_result: AtomicI32,
+        reentrant_unchanged: AtomicBool,
+        reentrant_set_result: AtomicI32,
+        concurrent_result: AtomicI32,
+        concurrent_unchanged: AtomicBool,
         delay_lane: AtomicI32,
         delay_nanos: AtomicU64,
         observed: Mutex<Vec<CallRecord>>,
@@ -2883,13 +3337,23 @@ mod tests {
                 kernel_ok: AtomicBool::new(false),
                 extended: AtomicBool::new(false),
                 exit_override: AtomicI32::new(-1),
+                status_override: AtomicI32::new(-1),
+                result_flags: AtomicU32::new(0),
                 stop_requested: AtomicU32::new(0),
                 consumed_work: AtomicU32::new(0),
                 deferred_interrupts: AtomicU64::new(0),
                 deferred_faults: AtomicU64::new(0),
                 gate_lane: AtomicI32::new(-1),
+                gate_mask: AtomicU32::new(0),
                 gate_open: AtomicBool::new(false),
                 urgent_after_calls: AtomicU32::new(0),
+                reentrant_pool: AtomicUsize::new(0),
+                reentrant_generation: AtomicU64::new(0),
+                reentrant_result: AtomicI32::new(i32::MIN),
+                reentrant_unchanged: AtomicBool::new(false),
+                reentrant_set_result: AtomicI32::new(i32::MIN),
+                concurrent_result: AtomicI32::new(i32::MIN),
+                concurrent_unchanged: AtomicBool::new(false),
                 delay_lane: AtomicI32::new(-1),
                 delay_nanos: AtomicU64::new(0),
                 observed: Mutex::new(Vec::new()),
@@ -3008,7 +3472,9 @@ mod tests {
         ));
         context.entered.fetch_or(1u32 << lane, Ordering::SeqCst);
         let gate_lane = context.gate_lane.load(Ordering::Acquire);
-        if gate_lane >= 0 && gate_lane == lane as i32 {
+        let gated = (gate_lane >= 0 && gate_lane == lane as i32)
+            || context.gate_mask.load(Ordering::Acquire) & (1u32 << lane) != 0;
+        if gated {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !context.gate_open.load(Ordering::Acquire) {
                 if Instant::now() >= deadline {
@@ -3018,6 +3484,63 @@ mod tests {
                 }
                 thread::yield_now();
             }
+        }
+        let reentrant_pool = context.reentrant_pool.load(Ordering::Acquire);
+        let reentrant_generation = context.reentrant_generation.load(Ordering::Acquire);
+        if reentrant_pool != 0 && reentrant_generation != 0 {
+            let mut trace = StopTraceV1 {
+                size: 0xDEAD_BEEF,
+                version: 0xA5A5_5A5A,
+                generation: 0x1234_5678,
+                ..StopTraceV1::default()
+            };
+            let sentinel = trace;
+            let result = unsafe {
+                fk_cpu_pool_stop_trace_v1(
+                    reentrant_pool as *mut CpuPool,
+                    reentrant_generation,
+                    &mut trace,
+                    STOP_TRACE_SIZE as u32,
+                )
+            };
+            context.reentrant_result.store(result, Ordering::Release);
+            context
+                .reentrant_unchanged
+                .store(trace == sentinel, Ordering::Release);
+            let set_result =
+                unsafe { fk_cpu_pool_set_stop_trace_v1(reentrant_pool as *mut CpuPool, 0) };
+            context
+                .reentrant_set_result
+                .store(set_result, Ordering::Release);
+            let (concurrent_result, concurrent_unchanged) = std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let mut trace = StopTraceV1 {
+                            size: 0xDEAD_BEEF,
+                            version: 0xA5A5_5A5A,
+                            generation: 0x1234_5678,
+                            ..StopTraceV1::default()
+                        };
+                        let sentinel = trace;
+                        let result = unsafe {
+                            fk_cpu_pool_stop_trace_v1(
+                                reentrant_pool as *mut CpuPool,
+                                reentrant_generation,
+                                &mut trace,
+                                STOP_TRACE_SIZE as u32,
+                            )
+                        };
+                        (result, trace == sentinel)
+                    })
+                    .join()
+                    .expect("concurrent snapshot thread")
+            });
+            context
+                .concurrent_result
+                .store(concurrent_result, Ordering::Release);
+            context
+                .concurrent_unchanged
+                .store(concurrent_unchanged, Ordering::Release);
         }
 
         if context.kernel_check.load(Ordering::Acquire) {
@@ -3065,12 +3588,17 @@ mod tests {
             return 0;
         }
 
+        let status_override = context.status_override.load(Ordering::Relaxed);
         *result = SliceResult {
             size: CPU_SLICE_RESULT_SIZE as u32,
             version: CPU_SLICE_ABI_VERSION,
             exit: CPU_SLICE_EXIT_BUDGET,
-            status: 1,
-            flags: 0,
+            status: if status_override >= 0 {
+                status_override as u32
+            } else {
+                1
+            },
+            flags: context.result_flags.load(Ordering::Relaxed),
             fault_vector: -1,
             pc: 0x1000 + lane as u64,
             fault_address: 0,
@@ -3149,6 +3677,87 @@ mod tests {
         pool
     }
 
+    fn enable_stop_trace(pool: *mut CpuPool) {
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 1) }, 1);
+    }
+
+    fn read_stop_trace(pool: *mut CpuPool, generation: u64) -> StopTraceV1 {
+        let mut trace = StopTraceV1::default();
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(pool, generation, &mut trace, STOP_TRACE_SIZE as u32)
+            },
+            1
+        );
+        trace
+    }
+
+    fn trace_sentinel() -> StopTraceV1 {
+        StopTraceV1 {
+            size: 0xDEAD_BEEF,
+            version: 0xA5A5_5A5A,
+            phase: 0x1357_2468,
+            reason: 0x2468_1357,
+            generation: 0x1234_5678_9ABC_DEF0,
+            ..StopTraceV1::default()
+        }
+    }
+
+    fn held_lane_trace_partial(
+        tid: Option<i32>,
+        configure: impl FnOnce(&TestSetup),
+    ) -> (StopTraceV1, StopTraceV1) {
+        let lanes = 2u32;
+        let setup = TestSetup::new(lanes as usize);
+        let task = tid.map(|tid| TestTask::new_tid(1, tid));
+        let pool = new_pool(lanes);
+        enable_stop_trace(pool);
+        let mut requests = [setup.request(0, lanes), setup.request(1, lanes)];
+        requests[0].pinned_cpu = 0;
+        requests[1].pinned_cpu = 1;
+        if let Some(task) = &task {
+            requests[1].kernel_enter = 1;
+            requests[1].kernel_round = 0;
+            requests[1].kernel_task = task.handle();
+        }
+        setup.context.gate_lane.store(0, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        configure(&setup);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        guard.activate(generation);
+        assert_ne!(generation, 0);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+            "cause lane and held peer enter",
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut advanced = guard.advance(0);
+        while advanced == 2 {
+            assert!(
+                Instant::now() < deadline,
+                "lane 1 cause completion was not observed"
+            );
+            thread::yield_now();
+            advanced = guard.advance(0);
+        }
+        assert_eq!(advanced, 3);
+        let partial = read_stop_trace(pool, generation);
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance_until_terminal(), 1);
+        let terminal = read_stop_trace(pool, generation);
+        drop(guard);
+        (partial, terminal)
+    }
+
     struct TestTask {
         process: *mut crate::task::Process,
         task: *mut crate::task::Task,
@@ -3156,9 +3765,13 @@ mod tests {
 
     impl TestTask {
         fn new(status: i32) -> Self {
+            Self::new_tid(status, 1)
+        }
+
+        fn new_tid(status: i32, tid: i32) -> Self {
             let process = crate::task::fk_process_new();
             // SAFETY: process was just created and is owned by this fixture.
-            let task = crate::task::fk_task_new(unsafe { &*process }, 1);
+            let task = crate::task::fk_task_new(unsafe { &*process }, tid);
             // SAFETY: task was just created and is owned by this fixture.
             crate::task::fk_task_set_status(unsafe { &*task }, status);
             Self { process, task }
@@ -4521,7 +5134,14 @@ mod tests {
     fn local_futex_chain_case(
         exit: u32,
         initial_stop: u32,
-    ) -> ([u32; 2], [SliceResult; 3], Vec<FkCpuBorrowedRunV1>, usize) {
+        trace: bool,
+    ) -> (
+        [u32; 2],
+        [SliceResult; 3],
+        Vec<FkCpuBorrowedRunV1>,
+        usize,
+        Option<StopTraceV1>,
+    ) {
         let lanes = 2u32;
         let primary = TestSetup::new(lanes as usize);
         let candidate = TestSetup::new(3);
@@ -4594,6 +5214,13 @@ mod tests {
             0,
         );
         let pool = new_pool(lanes);
+        if trace {
+            enable_stop_trace(pool);
+            candidate
+                .context
+                .stop_requested
+                .store(initial_stop, Ordering::Relaxed);
+        }
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(generation, 0);
         table.lanes.get().unwrap().publish(0x111);
@@ -4602,6 +5229,7 @@ mod tests {
         primary.context.gate_open.store(true, Ordering::Release);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
         let observed_len = candidate.context.observed.lock().unwrap().len();
+        let trace_snapshot = trace.then(|| read_stop_trace(pool, generation));
         crate::lanes::fk_lanes_end(&table);
         unsafe { fk_cpu_pool_drop_v1(pool) };
         (
@@ -4609,12 +5237,14 @@ mod tests {
             candidate_results,
             runs[8..11].to_vec(),
             observed_len,
+            trace_snapshot,
         )
     }
 
     #[test]
     fn local_futex_chain_accepts_wait_repark_with_ambient_service_stop() {
-        let (run_counts, results, runs, observed) = local_futex_chain_case(CPU_SLICE_EXIT_WAIT, 1);
+        let (run_counts, results, runs, observed, _) =
+            local_futex_chain_case(CPU_SLICE_EXIT_WAIT, 1, false);
         assert_eq!(run_counts, [0, 3]);
         assert_eq!(observed, 3);
         assert!(results
@@ -4631,7 +5261,7 @@ mod tests {
     #[test]
     fn local_futex_chain_stops_after_fault_or_service_without_deferred() {
         for exit in [CPU_SLICE_EXIT_FAULT, CPU_SLICE_EXIT_SERVICE] {
-            let (run_counts, results, runs, observed) = local_futex_chain_case(exit, 1);
+            let (run_counts, results, runs, observed, _) = local_futex_chain_case(exit, 1, false);
             assert_eq!(run_counts, [0, 1], "exit={exit}");
             assert_eq!(observed, 1, "exit={exit}");
             assert_eq!(results[0].exit, exit);
@@ -6707,6 +7337,7 @@ mod tests {
         setup.context.consumed_work.store(10, Ordering::Relaxed);
         let requests = prepare_mode3_requests(&setup, lanes);
         let pool = new_pool(lanes);
+        enable_stop_trace(pool);
         let mut results = [SliceResult::default(); 2];
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
@@ -6758,6 +7389,11 @@ mod tests {
                 && record.pinned_cpu == 0
                 && record.budget == 32
         }));
+        let partial = read_stop_trace(pool, generation);
+        assert_eq!(partial.phase, STOP_PHASE_RUNNING);
+        assert_eq!(partial.reason, STOP_REASON_NONE);
+        assert_eq!(partial.duration_ns, 0);
+        assert_eq!(partial.failed, 0);
 
         setup.context.gate_open.store(true, Ordering::Release);
         assert_eq!(guard.advance(2), 1);
@@ -7345,5 +7981,841 @@ mod tests {
         assert_eq!(results[1].exit, CPU_SLICE_EXIT_FAILURE);
         assert_eq!(guard.advance(0), -1);
         drop(guard);
+    }
+
+    #[test]
+    fn stop_trace_records_sparse_held_lane_service_cause_once() {
+        let lanes = 3u32;
+        let setup = TestSetup::new(lanes as usize);
+        let tid_task = TestTask::new_tid(1, 4242);
+        let pool = new_pool(lanes);
+        enable_stop_trace(pool);
+        let mut requests = [
+            setup.request(0, lanes),
+            SliceRequest::default(),
+            setup.request(2, lanes),
+        ];
+        requests[0].pinned_cpu = 0;
+        requests[2].pinned_cpu = 2;
+        requests[2].kernel_enter = 1;
+        requests[2].kernel_round = 0;
+        requests[2].kernel_task = tid_task.handle();
+        // Inactive hole: a trace implementation must never dereference it.
+        requests[1].stop = 0x10;
+        requests[1].kernel_task = 0x10;
+        setup.context.gate_lane.store(0, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        setup
+            .context
+            .deferred_interrupts
+            .store(1, Ordering::Relaxed);
+        setup.context.stop_requested.store(1, Ordering::Relaxed);
+        setup
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 3];
+        let mut timings = [FkCpuLaneTimingV1::default(); 3];
+        let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        guard.activate(generation);
+        assert_ne!(generation, 0);
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 0) }, 0);
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 1) }, 0);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) & 0b101 == 0b101,
+            "sparse active lanes enter",
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut advanced = guard.advance(0);
+        while advanced == 2 {
+            assert!(
+                Instant::now() < deadline,
+                "lane 2 service completion was not observed"
+            );
+            thread::yield_now();
+            advanced = guard.advance(0);
+        }
+        assert_eq!(advanced, 3);
+        let partial = read_stop_trace(pool, generation);
+        assert_eq!(partial.size, STOP_TRACE_SIZE as u32);
+        assert_eq!(partial.version, STOP_TRACE_VERSION);
+        assert_eq!(partial.phase, STOP_PHASE_RUNNING);
+        assert_eq!(partial.reason, STOP_REASON_SERVICE);
+        assert_eq!(partial.generation, generation);
+        assert_eq!(partial.initial_active_mask, 0b101);
+        assert_eq!(partial.observed_lane, 2);
+        assert_eq!(partial.logical_tid, 4242);
+        assert_eq!(partial.observed_peer_mask, 0b001);
+        assert_eq!(partial.remaining_ticket_mask, 0b001);
+        assert_eq!(partial.observed_stop_bits & 1, 1);
+        assert_eq!(partial.terminal_state, STOP_TERMINAL_NONE);
+        assert_eq!(partial.failed, 0);
+        assert_eq!(partial.failed_lane, STOP_LANE_NONE);
+        thread::sleep(Duration::from_millis(2));
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance_until_terminal(), 1);
+        let terminal = read_stop_trace(pool, generation);
+        assert_eq!(terminal.phase, STOP_PHASE_TERMINAL);
+        assert_eq!(terminal.reason, STOP_REASON_SERVICE);
+        assert_eq!(terminal.observed_lane, 2);
+        assert_eq!(terminal.logical_tid, 4242);
+        assert_eq!(terminal.observed_peer_mask, 0b001);
+        assert_eq!(terminal.remaining_ticket_mask, 0b001);
+        assert_eq!(terminal.terminal_state, STOP_TERMINAL_SUCCESS);
+        assert_eq!(terminal.failed, 0);
+        assert!(
+            terminal.duration_ns >= 1_000_000,
+            "duration {}",
+            terminal.duration_ns
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn stop_trace_keeps_later_failure_separate_from_initial_cause() {
+        let lanes = 2u32;
+        let setup = TestSetup::new(lanes as usize);
+        let lane_one_task = TestTask::new_tid(1, 77);
+        let pool = new_pool(lanes);
+        enable_stop_trace(pool);
+        let mut requests = [setup.request(0, lanes), setup.request(1, lanes)];
+        requests[0].pinned_cpu = 0;
+        requests[1].pinned_cpu = 1;
+        // Failure on lane zero must never dereference this untrusted task
+        // pointer; only the accepted lane one completion may resolve a TID.
+        requests[0].kernel_enter = 1;
+        requests[0].kernel_round = 0;
+        requests[0].kernel_task = 0x10;
+        requests[1].kernel_enter = 1;
+        requests[1].kernel_round = 0;
+        requests[1].kernel_task = lane_one_task.handle();
+        setup.context.gate_lane.store(0, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        setup
+            .context
+            .deferred_interrupts
+            .store(1, Ordering::Relaxed);
+        setup.context.stop_requested.store(1, Ordering::Relaxed);
+        setup
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        guard.activate(generation);
+        assert_ne!(generation, 0);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+            "service lane and held peer enter",
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut advanced = guard.advance(0);
+        while advanced == 2 {
+            assert!(
+                Instant::now() < deadline,
+                "lane 1 service completion was not observed"
+            );
+            thread::yield_now();
+            advanced = guard.advance(0);
+        }
+        assert_eq!(advanced, 3);
+        let partial = read_stop_trace(pool, generation);
+        assert_eq!(partial.reason, STOP_REASON_SERVICE);
+        assert_eq!(partial.observed_lane, 1);
+        assert_eq!(partial.logical_tid, 77);
+        setup.context.reject_lane.store(0, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(2));
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance_until_terminal(), 0);
+        let terminal = read_stop_trace(pool, generation);
+        assert_eq!(terminal.phase, STOP_PHASE_TERMINAL);
+        assert_eq!(terminal.reason, STOP_REASON_SERVICE);
+        assert_eq!(terminal.observed_lane, 1);
+        assert_eq!(terminal.logical_tid, 77);
+        assert_eq!(terminal.terminal_state, STOP_TERMINAL_FAILED);
+        assert_eq!(terminal.failed, 1);
+        assert_eq!(terminal.failed_lane, 0);
+        assert!(
+            terminal.duration_ns >= 1_000_000,
+            "duration {}",
+            terminal.duration_ns
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn stop_trace_records_held_lane_urgent_and_owner_mode2() {
+        {
+            let lanes = 2u32;
+            let setup = TestSetup::new(lanes as usize);
+            let pool = new_pool(lanes);
+            enable_stop_trace(pool);
+            let requests = [setup.request(0, lanes), setup.request(1, lanes)];
+            setup.context.gate_lane.store(0, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            setup.context.stop_requested.store(2, Ordering::Relaxed);
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_STOP as i32, Ordering::Relaxed);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = begin_split(
+                pool,
+                &requests,
+                &mut results,
+                &mut timings,
+                std::ptr::null(),
+            );
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "urgent lane and held peer enter",
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut advanced = guard.advance(0);
+            while advanced == 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "lane 1 urgent completion was not observed"
+                );
+                thread::yield_now();
+                advanced = guard.advance(0);
+            }
+            assert_eq!(advanced, 3);
+            let partial = read_stop_trace(pool, generation);
+            assert_eq!(partial.phase, STOP_PHASE_RUNNING);
+            assert_eq!(partial.reason, STOP_REASON_URGENT);
+            assert_eq!(partial.observed_lane, STOP_LANE_NONE);
+            assert_eq!(partial.logical_tid, STOP_TID_NONE);
+            assert_eq!(partial.initial_active_mask, 0b11);
+            assert_eq!(partial.observed_peer_mask, 0b11);
+            assert_eq!(partial.remaining_ticket_mask, 0b001);
+            assert_eq!(partial.observed_stop_bits & 2, 2);
+            assert_eq!(partial.terminal_state, STOP_TERMINAL_NONE);
+            thread::sleep(Duration::from_millis(2));
+            setup.context.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance_until_terminal(), 1);
+            let terminal = read_stop_trace(pool, generation);
+            assert_eq!(terminal.phase, STOP_PHASE_TERMINAL);
+            assert_eq!(terminal.reason, STOP_REASON_URGENT);
+            assert_eq!(terminal.observed_lane, STOP_LANE_NONE);
+            assert_eq!(terminal.observed_peer_mask, 0b11);
+            assert_eq!(terminal.remaining_ticket_mask, 0b001);
+            assert_eq!(terminal.terminal_state, STOP_TERMINAL_SUCCESS);
+            assert!(
+                terminal.duration_ns >= 1_000_000,
+                "duration {}",
+                terminal.duration_ns
+            );
+            drop(guard);
+        }
+
+        {
+            let lanes = 2u32;
+            let setup = TestSetup::new(lanes as usize);
+            let stop = AtomicU32::new(0);
+            let stop_handle = &stop as *const AtomicU32 as usize as u64;
+            let mut requests = [setup.request(0, lanes), setup.request(1, lanes)];
+            for request in &mut requests {
+                request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+                request.stop = stop_handle;
+                request.pinned_cpu = request.lane;
+            }
+            setup.context.gate_mask.store(0b11, Ordering::Relaxed);
+            setup.context.gate_open.store(false, Ordering::Release);
+            let pool = new_pool(lanes);
+            enable_stop_trace(pool);
+            let mut results = [SliceResult::default(); 2];
+            let mut timings = [FkCpuLaneTimingV1::default(); 2];
+            let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+            let generation = begin_split(
+                pool,
+                &requests,
+                &mut results,
+                &mut timings,
+                std::ptr::null(),
+            );
+            guard.activate(generation);
+            assert_ne!(generation, 0);
+            bounded_wait(
+                || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+                "both held lanes enter before mode2",
+            );
+            let (end, saw_stop) = thread::scope(|scope| {
+                let gate = &setup.context.gate_open;
+                let stop_ref = &stop;
+                let watcher = scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while stop_ref.load(Ordering::Acquire) & 2 == 0 {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    let saw = stop_ref.load(Ordering::Acquire) & 2 != 0;
+                    thread::sleep(Duration::from_millis(2));
+                    gate.store(true, Ordering::Release);
+                    saw
+                });
+                let end = guard.advance(2);
+                let saw = watcher.join().unwrap();
+                (end, saw)
+            });
+            assert_eq!(end, 1);
+            assert!(saw_stop, "mode2 urgent stop bits were not posted");
+            let trace = read_stop_trace(pool, generation);
+            assert_eq!(trace.phase, STOP_PHASE_TERMINAL);
+            assert_eq!(trace.reason, STOP_REASON_MODE2);
+            assert_eq!(trace.observed_lane, STOP_LANE_NONE);
+            assert_eq!(trace.logical_tid, STOP_TID_NONE);
+            assert_eq!(trace.initial_active_mask, 0b11);
+            assert_eq!(trace.observed_peer_mask, 0b11);
+            assert_eq!(trace.remaining_ticket_mask, 0b11);
+            assert_eq!(trace.terminal_state, STOP_TERMINAL_SUCCESS);
+            assert_eq!(trace.failed, 0);
+            assert!(
+                trace.duration_ns >= 1_000_000,
+                "duration {}",
+                trace.duration_ns
+            );
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn stop_trace_pure_budget_disabled_stale_foreign_and_size_checks() {
+        let lanes = 3u32;
+        let setup = TestSetup::new(lanes as usize);
+        let pool = new_pool(lanes);
+        let mut sentinel = trace_sentinel();
+        let before = sentinel;
+        assert_eq!(
+            unsafe { fk_cpu_pool_stop_trace_v1(pool, 1, &mut sentinel, STOP_TRACE_SIZE as u32) },
+            0
+        );
+        assert_eq!(sentinel, before);
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 2) }, 0);
+        assert_eq!(
+            unsafe { fk_cpu_pool_set_stop_trace_v1(std::ptr::null_mut(), 1) },
+            0
+        );
+        enable_stop_trace(pool);
+        let mut requests = [
+            setup.request(0, lanes),
+            SliceRequest::default(),
+            setup.request(2, lanes),
+        ];
+        requests[0].pinned_cpu = 0;
+        requests[2].pinned_cpu = 2;
+        requests[1].stop = 0x10;
+        requests[1].kernel_task = 0x10;
+        let mut results = [SliceResult::default(); 3];
+        let mut timings = [FkCpuLaneTimingV1::default(); 3];
+        let mut guard = ActivePoolGuard::new(pool);
+        let first = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        guard.activate(first);
+        assert_ne!(first, 0);
+        assert_eq!(guard.advance_until_terminal(), 1);
+        let trace = read_stop_trace(pool, first);
+        assert_eq!(trace.phase, STOP_PHASE_TERMINAL);
+        assert_eq!(trace.reason, STOP_REASON_NORMAL);
+        assert_eq!(trace.generation, first);
+        assert_eq!(trace.initial_active_mask, 0b101);
+        assert_eq!(trace.observed_peer_mask, 0);
+        assert_eq!(trace.remaining_ticket_mask, 0);
+        assert_eq!(trace.duration_ns, 0);
+        assert_eq!(trace.terminal_state, STOP_TERMINAL_SUCCESS);
+        assert_eq!(trace.failed, 0);
+        assert_eq!(trace.observed_lane, STOP_LANE_NONE);
+        assert_eq!(trace.logical_tid, STOP_TID_NONE);
+        assert_eq!(trace.observed_stop_bits, 0);
+        assert_eq!(trace.failed_lane, STOP_LANE_NONE);
+
+        let mut second_results = [SliceResult::default(); 3];
+        let mut second_timings = [FkCpuLaneTimingV1::default(); 3];
+        let second = begin_split(
+            pool,
+            &requests,
+            &mut second_results,
+            &mut second_timings,
+            std::ptr::null(),
+        );
+        guard.activate(second);
+        assert_ne!(second, 0);
+        assert_eq!(guard.advance_until_terminal(), 1);
+
+        let mut stale_out = trace_sentinel();
+        let before_stale = stale_out;
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(pool, first, &mut stale_out, STOP_TRACE_SIZE as u32)
+            },
+            0
+        );
+        assert_eq!(stale_out, before_stale);
+        for size in [0u32, 79, 81, 160] {
+            let mut size_out = trace_sentinel();
+            let before_size = size_out;
+            assert_eq!(
+                unsafe { fk_cpu_pool_stop_trace_v1(pool, second, &mut size_out, size) },
+                0
+            );
+            assert_eq!(size_out, before_size);
+        }
+        let mut invalid_out = trace_sentinel();
+        let before_invalid = invalid_out;
+        assert_eq!(
+            unsafe { fk_cpu_pool_stop_trace_v1(pool, 0, &mut invalid_out, STOP_TRACE_SIZE as u32) },
+            0
+        );
+        assert_eq!(invalid_out, before_invalid);
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(
+                    std::ptr::null_mut(),
+                    second,
+                    &mut invalid_out,
+                    STOP_TRACE_SIZE as u32,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(
+                    pool,
+                    second,
+                    std::ptr::null_mut(),
+                    STOP_TRACE_SIZE as u32,
+                )
+            },
+            0
+        );
+        let mut unknown_out = trace_sentinel();
+        let before_unknown = unknown_out;
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(
+                    pool,
+                    second.wrapping_add(77),
+                    &mut unknown_out,
+                    STOP_TRACE_SIZE as u32,
+                )
+            },
+            0
+        );
+        assert_eq!(unknown_out, before_unknown);
+        let mut words = [0xDEAD_BEEF_DEAD_BEEF_u64; 11];
+        let before_words = words;
+        let misaligned = unsafe { (words.as_mut_ptr() as *mut u8).add(1) as *mut StopTraceV1 };
+        assert_eq!(
+            unsafe { fk_cpu_pool_stop_trace_v1(pool, second, misaligned, STOP_TRACE_SIZE as u32) },
+            0
+        );
+        assert_eq!(words, before_words);
+
+        let other = new_pool(2);
+        enable_stop_trace(other);
+        let mut foreign_out = trace_sentinel();
+        let before_foreign = foreign_out;
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(other, second, &mut foreign_out, STOP_TRACE_SIZE as u32)
+            },
+            0
+        );
+        assert_eq!(foreign_out, before_foreign);
+        unsafe { fk_cpu_pool_drop_v1(other) };
+
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 0) }, 1);
+        let mut disabled_out = trace_sentinel();
+        let before_disabled = disabled_out;
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(pool, second, &mut disabled_out, STOP_TRACE_SIZE as u32)
+            },
+            0
+        );
+        assert_eq!(disabled_out, before_disabled);
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 1) }, 1);
+        let mut fresh_out = trace_sentinel();
+        let before_fresh = fresh_out;
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(pool, second, &mut fresh_out, STOP_TRACE_SIZE as u32)
+            },
+            0
+        );
+        assert_eq!(fresh_out, before_fresh);
+        drop(guard);
+    }
+
+    #[test]
+    fn stop_trace_rejects_reentrant_snapshot_and_set_without_mutation() {
+        let pool = new_pool(1);
+        enable_stop_trace(pool);
+        let setup = TestSetup::new(1);
+        let requests = [setup.request(0, 1)];
+        let mut results = [SliceResult::default(); 1];
+        let mut timings = [FkCpuLaneTimingV1::default(); 1];
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        assert_ne!(generation, 0);
+        setup
+            .context
+            .reentrant_pool
+            .store(pool as usize, Ordering::Release);
+        setup
+            .context
+            .reentrant_generation
+            .store(generation, Ordering::Release);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        assert_eq!(setup.context.reentrant_result.load(Ordering::Acquire), 0);
+        assert!(setup.context.reentrant_unchanged.load(Ordering::Acquire));
+        assert_eq!(
+            setup.context.reentrant_set_result.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(setup.context.concurrent_result.load(Ordering::Acquire), 0);
+        assert!(setup.context.concurrent_unchanged.load(Ordering::Acquire));
+        let partial = read_stop_trace(pool, generation);
+        assert_eq!(partial.phase, STOP_PHASE_RUNNING);
+        assert_eq!(partial.reason, STOP_REASON_NONE);
+        assert_eq!(partial.observed_lane, STOP_LANE_NONE);
+        assert_eq!(partial.terminal_state, STOP_TERMINAL_NONE);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        let terminal = read_stop_trace(pool, generation);
+        assert_eq!(terminal.phase, STOP_PHASE_TERMINAL);
+        assert_eq!(terminal.reason, STOP_REASON_NORMAL);
+        assert_eq!(terminal.terminal_state, STOP_TERMINAL_SUCCESS);
+        unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn stop_trace_classifies_fault_replay_wait_and_service_statuses() {
+        const OWNER_RETRY: u32 = 1 << 0;
+        const OWNER_REPLAY: u32 = 1 << 1;
+        const EMU_YIELD: i32 = 3;
+        const EMU_CACHE_PRESSURE: i32 = 4;
+
+        let (fault, fault_terminal) = held_lane_trace_partial(Some(91), |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_FAULT as i32, Ordering::Relaxed);
+            setup.context.deferred_faults.store(1, Ordering::Relaxed);
+            setup.context.stop_requested.store(1, Ordering::Relaxed);
+        });
+        assert_eq!(fault.reason, STOP_REASON_FAULT_REPLAY);
+        assert_eq!(fault.observed_lane, 1);
+        assert_eq!(fault.logical_tid, 91);
+        assert_eq!(fault_terminal.reason, STOP_REASON_FAULT_REPLAY);
+
+        let (replay, _) = held_lane_trace_partial(Some(92), |setup| {
+            setup
+                .context
+                .result_flags
+                .store(OWNER_REPLAY, Ordering::Relaxed);
+        });
+        assert_eq!(replay.reason, STOP_REASON_FAULT_REPLAY);
+        assert_eq!(replay.observed_lane, 1);
+        assert_eq!(replay.logical_tid, 92);
+
+        let (retry, _) = held_lane_trace_partial(Some(93), |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+            setup
+                .context
+                .result_flags
+                .store(OWNER_RETRY, Ordering::Relaxed);
+            setup.context.stop_requested.store(1, Ordering::Relaxed);
+        });
+        assert_eq!(retry.reason, STOP_REASON_FAULT_REPLAY);
+        assert_eq!(retry.observed_lane, 1);
+        assert_eq!(retry.logical_tid, 93);
+
+        let (wait, _) = held_lane_trace_partial(Some(94), |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_WAIT as i32, Ordering::Relaxed);
+            setup.context.stop_requested.store(1, Ordering::Relaxed);
+        });
+        assert_eq!(wait.reason, STOP_REASON_WAIT);
+        assert_eq!(wait.observed_lane, 1);
+        assert_eq!(wait.logical_tid, 94);
+
+        let (ambient_service, _) = held_lane_trace_partial(None, |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+            setup.context.status_override.store(1, Ordering::Relaxed);
+            setup.context.stop_requested.store(1, Ordering::Relaxed);
+        });
+        assert_eq!(ambient_service.reason, STOP_REASON_SERVICE);
+        assert_eq!(ambient_service.observed_lane, STOP_LANE_NONE);
+        assert_eq!(ambient_service.logical_tid, STOP_TID_NONE);
+        assert_eq!(ambient_service.observed_stop_bits & 1, 1);
+
+        let (yield_service, _) = held_lane_trace_partial(Some(95), |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+            setup
+                .context
+                .status_override
+                .store(EMU_YIELD, Ordering::Relaxed);
+            setup.context.stop_requested.store(1, Ordering::Relaxed);
+        });
+        assert_eq!(yield_service.reason, STOP_REASON_SERVICE);
+        assert_eq!(yield_service.observed_lane, 1);
+        assert_eq!(yield_service.logical_tid, 95);
+
+        let (cache_service, _) = held_lane_trace_partial(Some(96), |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+            setup
+                .context
+                .status_override
+                .store(EMU_CACHE_PRESSURE, Ordering::Relaxed);
+            setup.context.stop_requested.store(1, Ordering::Relaxed);
+        });
+        assert_eq!(cache_service.reason, STOP_REASON_SERVICE);
+        assert_eq!(cache_service.observed_lane, 1);
+        assert_eq!(cache_service.logical_tid, 96);
+
+        let (plain_yield, plain_terminal) = held_lane_trace_partial(None, |setup| {
+            setup
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_YIELD as i32, Ordering::Relaxed);
+            setup
+                .context
+                .status_override
+                .store(EMU_YIELD, Ordering::Relaxed);
+            setup.context.stop_requested.store(0, Ordering::Relaxed);
+        });
+        assert_eq!(plain_yield.reason, STOP_REASON_NONE);
+        assert_eq!(plain_yield.observed_lane, STOP_LANE_NONE);
+        assert_eq!(plain_terminal.reason, STOP_REASON_NORMAL);
+        assert_eq!(plain_terminal.duration_ns, 0);
+
+        // Native primary YIELD with a real shared service bit (e.g. managed
+        // TryDeferGuestService -> EmuYield) is ambient service evidence, even
+        // when the request carries a live Task/TID.
+        let (ambient_yield_service, terminal_yield_service) =
+            held_lane_trace_partial(Some(97), |setup| {
+                setup
+                    .context
+                    .exit_override
+                    .store(CPU_SLICE_EXIT_YIELD as i32, Ordering::Relaxed);
+                setup
+                    .context
+                    .status_override
+                    .store(EMU_YIELD, Ordering::Relaxed);
+                setup.context.stop_requested.store(1, Ordering::Relaxed);
+            });
+        assert_eq!(ambient_yield_service.reason, STOP_REASON_SERVICE);
+        assert_eq!(ambient_yield_service.observed_lane, STOP_LANE_NONE);
+        assert_eq!(ambient_yield_service.logical_tid, STOP_TID_NONE);
+        assert_eq!(ambient_yield_service.observed_stop_bits & 1, 1);
+        assert_eq!(terminal_yield_service.reason, STOP_REASON_SERVICE);
+        assert_eq!(terminal_yield_service.observed_lane, STOP_LANE_NONE);
+        assert_eq!(terminal_yield_service.logical_tid, STOP_TID_NONE);
+    }
+
+    #[test]
+    fn stop_trace_disabled_mirror_stays_untouched_and_rebuilds_after_enable() {
+        let lanes = 2u32;
+        let setup = TestSetup::new(lanes as usize);
+        let pool = new_pool(lanes);
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 0) }, 1);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0);
+
+        // Disabled round with both workers actually inside gated jobs.
+        setup.context.gate_mask.store(0b11, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        let mut requests = [setup.request(0, lanes), setup.request(1, lanes)];
+        requests[0].pinned_cpu = 0;
+        requests[1].pinned_cpu = 1;
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let mut guard = ActivePoolGuard::with_gate(pool, &setup.context.gate_open);
+        let first = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        guard.activate(first);
+        assert_ne!(first, 0);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+            "disabled lanes enter gated jobs",
+        );
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0);
+        let mut snapshot = trace_sentinel();
+        let before = snapshot;
+        assert_eq!(
+            unsafe {
+                fk_cpu_pool_stop_trace_v1(pool, first, &mut snapshot, STOP_TRACE_SIZE as u32)
+            },
+            0
+        );
+        assert_eq!(snapshot, before);
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance_until_terminal(), 1);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0);
+
+        // Idle enable starts clean, then the reused pool records real tickets.
+        enable_stop_trace(pool);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0);
+        setup.context.gate_mask.store(0, Ordering::Relaxed);
+        setup.context.gate_lane.store(0, Ordering::Relaxed);
+        setup.context.gate_open.store(false, Ordering::Release);
+        setup.context.entered.store(0, Ordering::SeqCst);
+        setup
+            .context
+            .exit_override
+            .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        setup
+            .context
+            .deferred_interrupts
+            .store(1, Ordering::Relaxed);
+        setup.context.stop_requested.store(1, Ordering::Relaxed);
+        let mut enabled_requests = [setup.request(0, lanes), setup.request(1, lanes)];
+        enabled_requests[0].pinned_cpu = 0;
+        enabled_requests[1].pinned_cpu = 1;
+        let mut enabled_results = [SliceResult::default(); 2];
+        let mut enabled_timings = [FkCpuLaneTimingV1::default(); 2];
+        let second = begin_split(
+            pool,
+            &enabled_requests,
+            &mut enabled_results,
+            &mut enabled_timings,
+            std::ptr::null(),
+        );
+        guard.activate(second);
+        assert_ne!(second, 0);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0b11);
+        bounded_wait(
+            || setup.context.entered.load(Ordering::SeqCst) == 0b11,
+            "enabled cause lane and held peer enter",
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut advanced = guard.advance(0);
+        while advanced == 2 {
+            assert!(
+                Instant::now() < deadline,
+                "enabled lane one completion was not observed"
+            );
+            thread::yield_now();
+            advanced = guard.advance(0);
+        }
+        assert_eq!(advanced, 3);
+        let partial = read_stop_trace(pool, second);
+        assert_eq!(partial.phase, STOP_PHASE_RUNNING);
+        assert_eq!(partial.reason, STOP_REASON_SERVICE);
+        assert_eq!(partial.observed_lane, 1);
+        assert_eq!(partial.initial_active_mask, 0b11);
+        assert_eq!(partial.observed_peer_mask, 0b001);
+        assert_eq!(partial.remaining_ticket_mask, 0b001);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0b001);
+        setup.context.gate_open.store(true, Ordering::Release);
+        assert_eq!(guard.advance_until_terminal(), 1);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0);
+
+        // Idle disable clears any retained mirror state and keeps it zero.
+        assert_eq!(unsafe { fk_cpu_pool_set_stop_trace_v1(pool, 0) }, 1);
+        assert_eq!(test_trace_outstanding(unsafe { &*pool }), 0);
+        drop(guard);
+    }
+
+    #[test]
+    fn stop_trace_mode2_empty_active_mask_is_not_a_stop() {
+        let lanes = 2u32;
+        let pool = new_pool(lanes);
+        enable_stop_trace(pool);
+        let requests = [SliceRequest::default(), SliceRequest::default()];
+        let mut results = [SliceResult::default(); 2];
+        let mut timings = [FkCpuLaneTimingV1::default(); 2];
+        let mut guard = ActivePoolGuard::new(pool);
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        guard.activate(generation);
+        assert_ne!(generation, 0);
+        assert_eq!(guard.advance(2), 1);
+        let trace = read_stop_trace(pool, generation);
+        assert_eq!(trace.phase, STOP_PHASE_TERMINAL);
+        assert_eq!(trace.reason, STOP_REASON_NORMAL);
+        assert_eq!(trace.initial_active_mask, 0);
+        assert_eq!(trace.observed_peer_mask, 0);
+        assert_eq!(trace.remaining_ticket_mask, 0);
+        assert_eq!(trace.observed_lane, STOP_LANE_NONE);
+        assert_eq!(trace.duration_ns, 0);
+        assert_eq!(trace.terminal_state, STOP_TERMINAL_SUCCESS);
+        assert_eq!(trace.failed, 0);
+        drop(guard);
+    }
+
+    #[test]
+    fn stop_trace_ignores_local_futex_chain_repark_as_global_stop() {
+        let (run_counts, results, runs, observed, trace) =
+            local_futex_chain_case(CPU_SLICE_EXIT_WAIT, 1, true);
+        assert_eq!(run_counts, [0, 3]);
+        assert_eq!(observed, 3);
+        assert!(results
+            .iter()
+            .all(|result| result.exit == CPU_SLICE_EXIT_WAIT));
+        assert_eq!(runs.len(), 3);
+        let trace = trace.expect("trace snapshot");
+        assert_eq!(trace.phase, STOP_PHASE_TERMINAL);
+        assert_eq!(trace.reason, STOP_REASON_NORMAL);
+        assert_eq!(trace.duration_ns, 0);
+        assert_eq!(trace.terminal_state, STOP_TERMINAL_SUCCESS);
+        assert_eq!(trace.failed, 0);
+        assert_eq!(trace.observed_lane, STOP_LANE_NONE);
+        assert_eq!(trace.logical_tid, STOP_TID_NONE);
     }
 }

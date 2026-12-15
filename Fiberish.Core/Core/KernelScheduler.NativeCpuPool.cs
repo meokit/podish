@@ -192,6 +192,13 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_advance_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int fk_cpu_pool_advance_v1(nint pool, ulong generation, uint mode);
 
+    [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_set_stop_trace_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int fk_cpu_pool_set_stop_trace_v1(nint pool, uint enabled);
+
+    [DllImport(NativeKernel.Library, EntryPoint = "fk_cpu_pool_stop_trace_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int fk_cpu_pool_stop_trace_v1(nint pool, ulong generation, GuestStopTraceV1* output,
+        uint size);
+
     internal const uint AdvanceTry = 0;
     internal const uint AdvanceWaitOne = 1;
     internal const uint AdvanceUrgentDrain = 2;
@@ -204,6 +211,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
 
     private readonly Handle _handle;
     private readonly NativeRoundBuffers _round;
+    private readonly bool _stopTrace;
     private readonly object _gate = new();
     private int _ownerCallActive;
     private NativeFollowupPlan? _plan;
@@ -238,6 +246,38 @@ internal sealed unsafe class NativeCpuPool : IDisposable
         _handle = new Handle(pool);
         Lanes = lanes;
         _round = new NativeRoundBuffers(lanes);
+        _stopTrace = TryEnableStopTrace(pool);
+    }
+
+    private static bool TryEnableStopTrace(nint pool)
+    {
+        if (!GuestStopTrace.EnabledFromEnvironment()) return false;
+        try
+        {
+            return fk_cpu_pool_set_stop_trace_v1(pool, 1) == 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ReportStopTrace(nint handle, ulong generation)
+    {
+        if (!_stopTrace) return;
+        try
+        {
+            var snapshot = default(GuestStopTraceV1);
+            if (fk_cpu_pool_stop_trace_v1(handle, generation, &snapshot, GuestStopTraceV1.AbiSize) != 1)
+                return;
+            if (!GuestStopTrace.Validate(in snapshot, generation))
+                return;
+            GuestStopTrace.WriteNative(in snapshot);
+        }
+        catch
+        {
+            // Diagnostic snapshot errors must not alter drain or cleanup proof.
+        }
     }
 
     internal ulong NextSubmission()
@@ -479,6 +519,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
                     _roundProven = true;
                 }
             }
+            ReportStopTrace(handle, generation);
             return result;
         }
         if (result is AdvancePending or AdvancePendingProgress or AdvanceRejected)

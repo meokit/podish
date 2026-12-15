@@ -7,6 +7,7 @@
 mod browser;
 pub(crate) mod cpu;
 mod pool;
+pub mod stop_trace;
 #[cfg(not(target_arch = "wasm32"))]
 mod threads;
 mod worker;
