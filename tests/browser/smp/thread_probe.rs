@@ -13,6 +13,8 @@ mod dispatch_probe;
 #[cfg(target_arch = "wasm32")]
 #[path = "idle_probe.rs"]
 mod idle_probe;
+#[path = "service_probe.rs"]
+mod service_probe;
 
 const PEERS: usize = 3;
 const POOL_WORKERS: usize = 4;
@@ -1206,6 +1208,7 @@ fn run_all() -> Result<(), String> {
         test_resume_boundary()?;
     }
     dispatch_probe::run()?;
+    service_probe::run()?;
     Ok(())
 }
 

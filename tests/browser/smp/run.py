@@ -96,7 +96,7 @@ try {
     def log(msg):
         if " template_peer=" in msg.text:
             template_peers.append(int(msg.text.split(" template_peer=")[1]))
-        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ", "[b30] ", "[b31] ", "[b32] ")):
+        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ", "[b30] ", "[b31] ", "[b32] ", "[b33] ")):
             rust_thread_marks.append(msg.text)
         print(msg.text, flush=True)
         if msg.text.startswith("sample "):
@@ -140,6 +140,9 @@ try {
     b32_marker = "[b32] browser rust mm pause ok lanes=2,4 target=held second_pause=rejected sentinel=blocked_then_once held=invalidate+debug+preempt peer_clean=yes drained=after_exit single=no_invalidate"
     require(sum(mark == b32_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust memory pause evidence: {b32_marker}; log={rust_thread_marks}")
+    b33_marker = "[b33] browser rust service ok lanes=2,4 workers=distinct pinned=all a=withheld secondary=reverse duplicates=rejected results=unique_once a=blocked_until_reply lane0=stable"
+    require(sum(mark == b33_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust service probe evidence: {b33_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

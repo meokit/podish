@@ -268,6 +268,14 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 另一用例关闭同时有排队请求和在途请求的线程组，再复用 TGID、TID 和引擎。新任务挂起后，旧请求的迟到回复只能结算原票据。新请求的回复才会唤醒符合亲和性限制的 lane。可用 `cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --lib exit::dispatch::service_races::` 复现。
 
+### B33d 在 Browser pthread 上扣住第一份回复
+
+[服务测试](../tests/browser/smp/service_probe.rs)分别启动 2 条和 4 条 pthread。任务 A 先在 lane 0 提交请求并挂起。测试驱动取走这个请求，扣住回复，等每条线程都执行另一个固定到本 lane 的任务并提交请求后，才继续从服务队列取请求。回调核对线程、lane、任务和引擎身份，确保 lane 0 的两个任务在同一条 pthread 上执行。
+
+测试驱动按启动顺序的逆序回复后续请求。每个任务只能领取自己的结果一次。等这些任务全部退出，测试驱动再次尝试派发 A，确认它仍在等待。交付第一份回复后，原来的 lane 0 线程恢复 A。所有线程结束后，测试检查各 lane 都没有遗留任务，已退出的任务无法再次唤醒或关闭。
+
+沿用 B30 的 [Chrome 运行命令](../tests/browser/smp/run.py)。每次启动须恰好收到一条完整的 `[b33]` 记录。该测试覆盖 Rust 标量队列与任务派发，生产 C# 服务泵暂停时的 guest 进度仍需单独验证。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
