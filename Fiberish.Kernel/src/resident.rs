@@ -8,6 +8,7 @@ mod boundaries;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 pub(crate) mod cpu;
+mod doorbell;
 pub(crate) mod execution;
 mod pool;
 pub mod stop_trace;
@@ -18,6 +19,9 @@ mod worker;
 pub use crate::exit::controlled::{DispatchGroup, DispatchSession, DispatchTask};
 pub use crate::exit::dispatch::Disposition;
 pub use crate::scheduler::ReadySpec;
+pub use doorbell::{
+    DoorbellError, LaneDoorbell, LaneEpoch, LaneToken, NotifyOutcome, RecheckBusy, WaitOutcome,
+};
 pub use execution::RunTicket;
 pub use pool::{
     CompletionPhase, Pool, PoolError, PoolFinish, PoolObservation, PoolState, PoolToken,
