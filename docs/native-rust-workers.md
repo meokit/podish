@@ -164,10 +164,13 @@ Rust 端可以调用 [`Pool::observe()`](../Fiberish.Kernel/src/resident/pool.rs
 
 [Native 验收测试](../Fiberish.Kernel/src/exit/dispatch/acceptance.rs)在 2 和 4 个真实工作线程上各执行一次场景。lane 0 在回调里等待，其余每个 lane 都必须在一次 `run_ready` 内先挂起一个任务、再结束另一个任务，返回次数均为 2 后才放行 lane 0。另有 8 个线程竞争同一任务的测试，覆盖两个允许执行的 lane。
 
+[Browser 验收测试](../tests/browser/smp/dispatch_probe.rs)在共享 Wasm 内存上启动 2 或 4 个 pthread。最高编号的 lane 进入回调后才放行其他线程，直到每个线程都从一次 `run_ready` 返回并报告两次执行。提交方在此期间只等待线程结束。随后检查各线程和任务身份、执行代次、每项提交的唯一完成记录，以及挂起后只能唤醒一次、退出后不能唤醒。[运行脚本](../tests/browser/smp/run.py)要求每次启动 Chrome 都收到恰好一条完整的 `[b30]` 成功记录。
+
 这些测试使用 Rust 回调和会话内的引擎编号。生产 guest 仍使用 B28 的托管选取、整轮借用和最终汇合。受控组持有独立的 Rust 内存生命周期对象，尚不能直接借用托管 SafeHandle 或替代真实引擎的页表失效确认。
 
 ```sh
 cargo +1.99.1 test --locked --manifest-path Fiberish.Kernel/Cargo.toml --release --lib exit::
+NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.podish/toolchain/browser-shared" --jobs 8 --repeat 2
 ```
 
 ### 用进度证明隔离

@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "dispatch_probe.rs"]
+mod dispatch_probe;
+
 const PEERS: usize = 3;
 const POOL_WORKERS: usize = 4;
 const SLOT_PEERS: usize = POOL_WORKERS + 1;
@@ -1128,6 +1131,7 @@ fn run_all() -> Result<(), String> {
         test_blocking_std_thread_channel()?;
         test_resume_boundary()?;
     }
+    dispatch_probe::run()?;
     Ok(())
 }
 

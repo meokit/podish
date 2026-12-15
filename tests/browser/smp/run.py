@@ -96,7 +96,7 @@ try {
     def log(msg):
         if " template_peer=" in msg.text:
             template_peers.append(int(msg.text.split(" template_peer=")[1]))
-        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ")):
+        if msg.text.startswith(("[b23a] ", "[b25b] ", "[b28] ", "[b29] ", "[b30] ")):
             rust_thread_marks.append(msg.text)
         print(msg.text, flush=True)
         if msg.text.startswith("sample "):
@@ -121,6 +121,13 @@ try {
             server.shutdown()
     if decode_cache:
         require(any(template_peers), "No cross-worker decode template hits")
+    b30_marker = (
+        "[b30] browser rust dispatch ok lanes=2,4 workers=distinct held_lane=highest "
+        "free_callbacks=2 generations=unique pre_park_wake=rejected park_wake=once "
+        "exit_wake=rejected pool_completions=exact"
+    )
+    require(sum(mark == b30_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust dispatch probe evidence: {b30_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",
