@@ -218,6 +218,7 @@ def queue_bindings(functions, source, module_name, prefix, owner, types, records
 def descriptor_bindings(functions):
     """Generate table operations, keeping the owning SafeHandle in managed code."""
     types = {'i32': 'int', 'u32': 'uint', 'u64': 'ulong', 'usize': 'nuint', 'void': 'void',
+             'i64': 'long', '&IoQueue': 'NativeIoQueue',
              '&Table': 'TableHandle', '&mut Table': 'TableHandle', '*mut Table': 'nint',
              '&mut i32': 'out int', '*mut i32': 'int*', '*mut Binding': 'Binding*',
              '*mut BrowserBinding': 'BrowserBinding*', '&FileState': 'Fiberish.VFS.NativeFileState'}

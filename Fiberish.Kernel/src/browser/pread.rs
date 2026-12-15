@@ -1,4 +1,5 @@
-//! A bounded window of unmapped memfd pages pinned through the round.
+//! A bounded window of unmapped memfd pages pinned through the round,
+//! or a metadata-only submission for an external aligned page read.
 use super::DeferredReason::{Arguments, Output, ReadSource};
 use super::{user::GuestAccess, BrowserKernel, DeferredReason};
 use crate::fd::Table;
@@ -32,10 +33,14 @@ pub(super) unsafe fn dispatch(
     // SAFETY: the synchronous round holds the owning table handle.
     let table = unsafe { table.as_ref() }.ok_or(ReadSource)?;
     let fd = x[0] as i32;
-    let Some((pages, bytes, description)) = table.browser_read(fd) else {
-        context.fd_hint = table.browser_source(fd).unwrap_or(-1);
-        return Err(ReadSource);
-    };
+    let request =
+        (!shared && x[2] == PAGE && x[3].is_multiple_of(PAGE)).then_some((context.tid, x[3]));
+    let (pages, bytes, description) = table.browser_read(fd, request).map_err(|hint| {
+        // The owner validates the original syscall and destination before
+        // adopting a submitted read. No guest pointer reaches the queue.
+        context.fd_hint = hint;
+        ReadSource
+    })?;
     let position = if shared {
         // SAFETY: even a closed duplicate keeps its base root until join.
         let file = unsafe { (description as *const FileState).as_ref() }.ok_or(ReadSource)?;
@@ -107,7 +112,8 @@ mod tests {
     use super::*;
     use crate::fd::{
         browser::{
-            fk_fd_browser_description, fk_fd_browser_finish, fk_fd_browser_grant, BrowserBinding,
+            fk_fd_browser_description, fk_fd_browser_finish, fk_fd_browser_grant, fk_fd_browser_io,
+            fk_fd_browser_take_io, BrowserBinding,
         },
         fk_fd_install, fk_fd_lookup,
     };
@@ -123,6 +129,50 @@ mod tests {
             }
             self.0.extend_from_slice(data);
             true
+        }
+    }
+
+    #[test]
+    fn external_pread_submits_only_whole_pages_and_defers_the_guest_copy() {
+        use crate::io_queue::{fk_io_adopt, IoQueue};
+        let mut table = Table::default();
+        let root = fk_fd_install(&mut table, 3, 0, 0);
+        let mut q = IoQueue::default();
+        fk_fd_browser_grant(&mut table, root, 0, 0, 0, 0, 0, 0);
+        fk_fd_browser_io(&mut table, root, &q, 17, 3 * PAGE - 1);
+        let mut lane = BrowserKernel {
+            tid: 23,
+            enabled: 1,
+            ..Default::default()
+        };
+        let mut output = 123;
+        for (nr, len, offset, accepted) in [
+            (READ, PAGE, 0, false),
+            (PREAD64, PAGE - 1, 0, false),
+            (PREAD64, PAGE, 1, false),
+            (PREAD64, PAGE, PAGE * 2, false),
+            (PREAD64, PAGE, PAGE, true),
+        ] {
+            lane.fd_table = std::ptr::from_ref(&table) as usize as u64;
+            let x = [3, u64::MAX, len, offset, 0, 0, 0, 0, nr.into()];
+            assert_eq!(
+                unsafe { crate::browser::fk_browser_svc(&mut lane, 8, &x, &mut output) },
+                crate::vcpu::FALLBACK
+            );
+            assert_eq!(lane.deferred_reason, ReadSource as u32);
+            assert_eq!(
+                (output, lane.fd_hint, lane.reads, lane.preads),
+                (123, 3, 0, 0)
+            );
+            let mut taken = -1;
+            let id = fk_fd_browser_take_io(&mut table, 23, &mut taken);
+            if accepted {
+                assert!(id > 0);
+                assert_eq!(taken, root);
+                assert_eq!(fk_io_adopt(&mut q, id, 17, 4096, 4096), id);
+            } else {
+                assert_eq!((id, taken), (0, -1));
+            }
         }
     }
 

@@ -3,10 +3,34 @@
 //! a published duplicate. Only the owner can release a driver reference.
 use super::{Table, EBADF, EINVAL};
 use crate::file::FileState;
+use crate::io_queue::{IoQueue, LanePort};
 use std::sync::Mutex;
 
 const MAX_GRANTS: usize = 8;
 const MAX_COPIES: usize = 64;
+const MAX_LANES: usize = 4;
+
+struct ReadGrant {
+    port: LanePort,
+    ino: i64,
+    size: u64,
+}
+
+struct LaneRead {
+    port: LanePort,
+    id: i32,
+    tid: i32,
+    root: i32,
+}
+
+impl Drop for LaneRead {
+    fn drop(&mut self) {
+        // Only a successful take transfers retirement to the owner.
+        if self.id > 0 {
+            self.port.discard(self.id);
+        }
+    }
+}
 
 struct Grant {
     root: i32,
@@ -14,6 +38,7 @@ struct Grant {
     bytes: u64,
     description: usize,
     close_ok: bool,
+    io: Option<ReadGrant>,
 }
 
 struct CopySlot {
@@ -27,9 +52,31 @@ struct Pending {
     // Sorted by fd. Both vectors are preallocated before entering worker code.
     copies: Vec<CopySlot>,
     removed: Vec<i32>,
+    reads: [Option<LaneRead>; MAX_LANES],
 }
 
 impl Pending {
+    fn submit(&mut self, grant: &Grant, tid: i32, offset: u64) {
+        let Some(io) = &grant.io else { return };
+        if tid <= 0
+            || io.size.saturating_sub(offset) < 4096
+            || self.reads.iter().flatten().any(|r| r.tid == tid)
+        {
+            return;
+        }
+        let Some(slot) = self.reads.iter_mut().find(|slot| slot.is_none()) else {
+            return;
+        };
+        if let Some(id) = io.port.submit(io.ino, offset as i64) {
+            *slot = Some(LaneRead {
+                port: io.port.clone(),
+                id,
+                tid,
+                root: grant.root,
+            });
+        }
+    }
+
     fn index(&self, fd: i32) -> Result<usize, usize> {
         self.copies.binary_search_by_key(&fd, |slot| slot.fd)
     }
@@ -77,6 +124,7 @@ pub extern "C" fn fk_fd_browser_grant(
         bytes,
         description: 0,
         close_ok: close_ok != 0,
+        io: None,
     };
     let grants = &mut t.browser.grants;
     if let Some(existing) = grants.iter_mut().find(|g| g.root == root) {
@@ -105,6 +153,40 @@ pub extern "C" fn fk_fd_browser_description(t: &mut Table, root: i32, descriptio
     }
 }
 
+/// Only lend the independent submission port. The worker never borrows
+/// the volume queue itself or reads from an owner buffer.
+#[no_mangle]
+pub extern "C" fn fk_fd_browser_io(t: &mut Table, root: i32, queue: &IoQueue, ino: i64, size: u64) {
+    if let Some(grant) = t
+        .browser
+        .grants
+        .iter_mut()
+        .find(|g| g.root == root && g.pages == [0; 4])
+    {
+        grant.io = Some(ReadGrant {
+            port: queue.lane_port(),
+            ino,
+            size,
+        });
+    }
+}
+
+/// Join before publishing descriptor changes. The owner must capture the
+/// original root's description and queue before finish can reuse that root.
+#[no_mangle]
+pub extern "C" fn fk_fd_browser_take_io(t: &mut Table, tid: i32, root: &mut i32) -> i32 {
+    let pending = t.browser.pending.get_mut().unwrap();
+    *root = -1;
+    for slot in &mut pending.reads {
+        if slot.as_ref().is_some_and(|r| r.tid == tid) {
+            let mut read = slot.take().unwrap();
+            *root = read.root;
+            return std::mem::take(&mut read.id);
+        }
+    }
+    0
+}
+
 impl Table {
     // An anchor cannot itself be closed in this round. C# proves identity,
     // Rust checks membership and prevents chains or cycles of close grants.
@@ -120,23 +202,29 @@ impl Table {
         }
     }
 
-    pub(crate) fn browser_source(&self, fd: i32) -> Option<i32> {
-        let pending = self.browser.pending.lock().unwrap();
-        let source = pending.source(self, fd)?;
-        if pending.removed.contains(&source) {
-            self.browser_anchor(source)
-        } else {
-            Some(source)
+    // Resolve once under the same lock as dup/close. A memfd grant stays
+    // pinned until join. For a deferred read, submit against this exact
+    // root and return the next-round fd hint, even for a surviving alias.
+    pub(crate) fn browser_read(
+        &self,
+        fd: i32,
+        request: Option<(i32, u64)>,
+    ) -> Result<([u64; 4], u64, usize), i32> {
+        let mut pending = self.browser.pending.lock().unwrap();
+        let source = pending.source(self, fd).ok_or(-1)?;
+        if let Some(grant) = self.browser.grant(self.slots[&source].root) {
+            if grant.pages != [0; 4] {
+                return Ok((grant.pages, grant.bytes, grant.description));
+            }
+            if let Some((tid, offset)) = request {
+                pending.submit(grant, tid, offset);
+            }
         }
-    }
-
-    pub(crate) fn browser_read(&self, fd: i32) -> Option<([u64; 4], u64, usize)> {
-        let source = self.browser.pending.lock().unwrap().source(self, fd)?;
-        let grant = self.browser.grant(self.slots[&source].root)?;
-        // The grant remains pinned after releasing the mutex, including
-        // when another lane closes fd before the caller copies the bytes.
-        // A second fd lookup could select another open description on reuse.
-        (grant.pages != [0; 4]).then_some((grant.pages, grant.bytes, grant.description))
+        Err(if pending.removed.contains(&source) {
+            self.browser_anchor(source).unwrap_or(-1)
+        } else {
+            source
+        })
     }
 
     pub(crate) fn browser_flags(&self, fd: i32, set: Option<bool>) -> i32 {
@@ -251,6 +339,9 @@ pub unsafe extern "C" fn fk_fd_browser_finish(
     let pending = t.browser.pending.get_mut().unwrap();
     let copies = pending.copies.len();
     let count = (copies + pending.removed.len()) as i32;
+    // Requests not claimed at join (e.g. interrupted rounds) never reach
+    // the transport. Drop their tickets even if finish needs a binding retry.
+    pending.reads = Default::default();
     if count > capacity || (count > 0 && out.is_null()) {
         return EINVAL;
     }
@@ -295,6 +386,7 @@ mod tests {
     use crate::fd::{
         fk_fd_flags, fk_fd_install, fk_fd_lookup, fk_fd_reserve, fk_fd_sibling, EMFILE,
     };
+    use crate::io_queue::fk_io_adopt;
     use std::ptr::null_mut;
 
     #[test]
@@ -310,11 +402,9 @@ mod tests {
         assert_eq!(t.browser_close(0), None);
         assert_eq!(t.browser_close(90), None);
         assert_eq!(t.browser_dup(70, 0, 100, false, &mut -1), Some(0));
-        assert_eq!(t.browser_source(1), Some(90));
-        assert_eq!(t.browser_read(1), Some(([0x1000, 0, 0, 0], 123, 0)));
-        assert_eq!(t.browser_source(0), Some(70));
-        assert_eq!(t.browser_read(0), None);
-        assert_eq!(t.browser_read(70), None);
+        assert_eq!(t.browser_read(1, None), Ok(([0x1000, 0, 0, 0], 123, 0)));
+        assert_eq!(t.browser_read(0, None), Err(70));
+        assert_eq!(t.browser_read(70, None), Err(70));
         assert_eq!(t.browser_flags(1, None), 1);
         assert_eq!(t.browser_flags(0, Some(true)), 0);
         assert_eq!(t.browser_flags(70, None), 0);
@@ -335,17 +425,17 @@ mod tests {
         );
         assert_eq!(bindings[0].target_root, -1);
         assert_eq!(fk_fd_lookup(&t, 0), EBADF);
-        assert_eq!(t.browser_read(1), Some(([0x1000, 0, 0, 0], 123, 0)));
+        assert_eq!(t.browser_read(1, None), Ok(([0x1000, 0, 0, 0], 123, 0)));
         assert_eq!(unsafe { fk_fd_browser_finish(&mut t, out, 2) }, 2);
         for (fd, src) in [(0, b), (1, a)] {
             assert_eq!(bindings[fd as usize].source_root, src);
             assert_eq!(bindings[fd as usize].target_root, fk_fd_lookup(&t, fd));
             assert_eq!(fk_fd_sibling(&t, fd), src);
             assert_eq!(fk_fd_flags(&t, fd), 1);
-            assert_eq!(t.browser_read(fd), None);
+            assert_eq!(t.browser_read(fd, None), Err(fd));
             assert_eq!(t.browser_close(fd), None);
         }
-        assert_eq!(t.browser_read(90), None);
+        assert_eq!(t.browser_read(90, None), Err(90));
         assert_eq!(unsafe { fk_fd_browser_finish(&mut t, null_mut(), 0) }, 0);
     }
 
@@ -375,13 +465,13 @@ mod tests {
             fk_fd_browser_grant(&mut t, root, 0x1000, 0, 0, 0, 7, 0);
         }
         fk_fd_browser_grant(&mut t, 7, 0x4000, 0, 0, 0, 8, 0);
-        assert_eq!(t.browser_read(7), Some(([0x4000, 0, 0, 0], 8, 0)));
-        assert_eq!(t.browser_read(8), None);
+        assert_eq!(t.browser_read(7, None), Ok(([0x4000, 0, 0, 0], 8, 0)));
+        assert_eq!(t.browser_read(8, None), Err(8));
         let mut hint = -1;
         assert_eq!(t.browser_dup(8, 0, 10, false, &mut hint), None);
         assert_eq!(hint, 8);
         assert_eq!(unsafe { fk_fd_browser_finish(&mut t, null_mut(), 0) }, 0);
-        assert_eq!(t.browser_read(7), None);
+        assert_eq!(t.browser_read(7, None), Err(7));
     }
 
     #[test]
@@ -415,18 +505,94 @@ mod tests {
     };
 
     #[test]
+    fn lane_reads_retain_the_original_queue_across_close_and_root_reuse() {
+        let mut t = Table::default();
+        let mut original = IoQueue::default();
+        let mut replacement = IoQueue::default();
+        fk_fd_install(&mut t, 0, 0, 0);
+        let new = fk_fd_install(&mut t, 1, 0, 0);
+        let old = t.put(2, false, Some(0));
+        fk_fd_browser_grant(&mut t, old, 0, 0, 0, 0, 0, 1);
+        fk_fd_browser_grant(&mut t, new, 0, 0, 0, 0, 0, 0);
+        fk_fd_browser_io(&mut t, old, &original, 7, 8192);
+        fk_fd_browser_io(&mut t, new, &replacement, 7, 8192);
+        assert_eq!(t.browser_dup(2, 3, 4, false, &mut -1), Some(3));
+        assert_eq!(t.browser_close(2), Some(true));
+        assert_eq!(t.browser_read(2, Some((10, 0))), Err(-1));
+        assert_eq!(t.browser_read(3, Some((10, 4096))), Err(0));
+        assert_eq!(t.browser_dup(1, 2, 3, false, &mut -1), Some(2));
+        assert_eq!(t.browser_read(2, Some((11, 0))), Err(1));
+
+        // Ticket numbers and inode numbers may coincide across volumes.
+        let mut root = -1;
+        let a = fk_fd_browser_take_io(&mut t, 10, &mut root);
+        assert!(a > 0);
+        assert_eq!(root, old);
+        let b = fk_fd_browser_take_io(&mut t, 11, &mut root);
+        assert!(b > 0);
+        assert_eq!(root, new);
+        let mut out = [const { EMPTY }; 3];
+        assert_eq!(
+            unsafe { fk_fd_browser_finish(&mut t, out.as_mut_ptr(), 3) },
+            3
+        );
+        assert_eq!(fk_fd_lookup(&t, 2), old);
+        assert_eq!(fk_io_adopt(&mut original, a, 7, 4096, 4096), a);
+        assert_eq!(fk_io_adopt(&mut replacement, b, 7, 0, 4096), b);
+    }
+
+    #[test]
+    fn four_concurrent_lanes_submit_once_per_tid_and_unclaimed_reads_expire_at_join() {
+        let mut t = Table::default();
+        let mut q = IoQueue::default();
+        let root = fk_fd_install(&mut t, 3, 0, 0);
+        fk_fd_browser_grant(&mut t, root, 0, 0, 0, 0, 0, 0);
+        fk_fd_browser_io(&mut t, root, &q, 5, 16384);
+        let table = &t;
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for tid in 1..=4 {
+                let start = &start;
+                s.spawn(move || {
+                    start.wait();
+                    let request = Some((tid, (tid as u64 - 1) * 4096));
+                    assert_eq!(table.browser_read(3, request), Err(3));
+                    assert_eq!(table.browser_read(3, request), Err(3));
+                });
+            }
+        });
+        assert_eq!(t.browser_read(3, Some((5, 0))), Err(3));
+        assert_eq!(fk_fd_browser_take_io(&mut t, 5, &mut -1), 0);
+        for tid in 1..=3 {
+            let id = fk_fd_browser_take_io(&mut t, tid, &mut -1);
+            assert!(id > 0);
+            assert_eq!(
+                fk_io_adopt(&mut q, id, 5, i64::from(tid - 1) * 4096, 4096),
+                id
+            );
+            assert_eq!(fk_fd_browser_take_io(&mut t, tid, &mut -1), 0);
+        }
+        assert_eq!(unsafe { fk_fd_browser_finish(&mut t, null_mut(), 0) }, 0);
+        assert_eq!(fk_fd_browser_take_io(&mut t, 4, &mut -1), 0);
+        // All four ingress slots are available, including the discarded one.
+        let port = q.lane_port();
+        for _ in 0..4 {
+            port.submit(5, 0).unwrap();
+        }
+    }
+
+    #[test]
     fn published_close_is_immediate_but_the_driver_is_retained_until_join() {
         let mut t = Table::default();
         let anchor = fk_fd_install(&mut t, 7, 0, 0);
         let root = t.put(4, false, Some(7));
         fk_fd_browser_grant(&mut t, root, 1, 2, 3, 4, 1 << 33, 1);
-        let read = Some(([1, 2, 3, 4], 1 << 33, 0));
-        assert_eq!(t.browser_read(4), read);
+        let read = Ok(([1, 2, 3, 4], 1 << 33, 0));
+        assert_eq!(t.browser_read(4, None), read);
         assert_eq!(t.browser_dup(4, 10, 100, true, &mut -1), Some(10));
         assert_eq!(t.browser_close(4), Some(true));
         assert_eq!(t.browser_close(4), None);
-        assert_eq!(t.browser_read(4), None);
-        assert_eq!(t.browser_source(4), None);
+        assert_eq!(t.browser_read(4, None), Err(-1));
         assert_eq!(t.browser_flags(4, None), EBADF);
         assert_eq!(t.browser_flags(4, Some(true)), EBADF);
         assert_eq!(t.browser_dup(4, 0, 100, false, &mut -1), Some(EBADF));
@@ -434,11 +600,10 @@ mod tests {
         assert_eq!(fk_fd_lookup(&t, 4), root);
 
         // Surviving copies keep their read grant and point hints at a live fd.
-        assert_eq!(t.browser_read(10), read);
-        assert_eq!(t.browser_source(10), Some(7));
+        assert_eq!(t.browser_read(10, None), read);
         assert_eq!(t.browser_dup(10, 4, 5, true, &mut -1), Some(4));
         assert_eq!(t.browser_flags(4, None), 1);
-        assert_eq!(t.browser_read(4), read);
+        assert_eq!(t.browser_read(4, None), read);
         assert_eq!(t.browser_dup(10, 4, 5, false, &mut -1), Some(EMFILE));
         assert_eq!(t.browser_close(4), Some(false));
         assert_eq!(t.browser_dup(10, 4, 100, false, &mut -1), Some(4));
@@ -491,12 +656,12 @@ mod tests {
         assert_eq!(t.browser_flags(2, None), 0);
         assert_eq!(t.browser_flags(2, Some(true)), 0);
         assert_eq!(
-            t.browser_read(2),
-            Some(([200, 0, 0, 0], 2, std::ptr::from_ref(&*new_file) as usize))
+            t.browser_read(2, None),
+            Ok(([200, 0, 0, 0], 2, std::ptr::from_ref(&*new_file) as usize))
         );
         assert_eq!(
-            t.browser_read(3),
-            Some(([100, 0, 0, 0], 1, std::ptr::from_ref(&*old_file) as usize))
+            t.browser_read(3, None),
+            Ok(([100, 0, 0, 0], 1, std::ptr::from_ref(&*old_file) as usize))
         );
         let mut out = [const { EMPTY }; 3];
         assert_eq!(
