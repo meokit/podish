@@ -260,6 +260,16 @@ impl Objects {
         self.next_notification_sequence
     }
 
+    #[cfg(test)]
+    pub(super) fn set_pin_generation(&mut self, value: u64) {
+        self.next_pin_generation = value;
+    }
+
+    #[cfg(test)]
+    pub(super) fn pin_generation(&self) -> u64 {
+        self.next_pin_generation
+    }
+
     fn enqueue_batch(&mut self, node_id: NodeId, batch: NotificationBatch) {
         let owner_generation = node_id.owner.generation();
         for notification in batch.as_slice().iter().copied() {
@@ -543,15 +553,14 @@ impl Objects {
         Ok(())
     }
 
-    /// Minimal strong-handle target resolution for synchronous transactions:
-    /// returns the node owner connection and whether its owner already closed,
-    /// or `None` when the handle is missing or has no strong/transfer-strong
-    /// reference.
-    pub(super) fn resolve_strong_target(
+    /// Strong-handle resolution returning the exact node identity and whether
+    /// its owner already closed, or `None` when the handle is missing or has
+    /// no strong/transfer-strong reference.
+    pub(super) fn resolve_strong_node(
         &self,
         holder: ConnectionHandle,
         handle: u32,
-    ) -> Option<(ConnectionHandle, bool)> {
+    ) -> Option<(NodeId, bool)> {
         if handle == 0 {
             return None;
         }
@@ -561,7 +570,20 @@ impl Objects {
             return None;
         }
         let node = self.nodes.get(&slot.node)?;
-        Some((slot.node.owner, node.owner_closed))
+        Some((slot.node, node.owner_closed))
+    }
+
+    /// Minimal strong-handle target resolution for synchronous transactions:
+    /// returns the node owner connection and whether its owner already closed,
+    /// or `None` when the handle is missing or has no strong/transfer-strong
+    /// reference.
+    pub(super) fn resolve_strong_target(
+        &self,
+        holder: ConnectionHandle,
+        handle: u32,
+    ) -> Option<(ConnectionHandle, bool)> {
+        let (node, owner_closed) = self.resolve_strong_node(holder, handle)?;
+        Some((node.owner(), owner_closed))
     }
 
     pub(super) fn handle_death_target(
@@ -600,7 +622,7 @@ impl Objects {
         }
     }
 
-    fn pin_target_buffer(
+    pub(super) fn pin_target_buffer(
         &mut self,
         holder: ConnectionHandle,
         handle: u32,
@@ -644,7 +666,7 @@ impl Objects {
         })
     }
 
-    fn unpin_target_buffer(&mut self, pin: BufferPin) -> BinderResult<()> {
+    pub(super) fn unpin_target_buffer(&mut self, pin: BufferPin) -> BinderResult<()> {
         let node_id = pin.node;
         let node = self.nodes.get(&node_id).ok_or(BinderError::Invalid)?;
         if !node.pins.contains(&pin.generation) {

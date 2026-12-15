@@ -21,11 +21,13 @@ mod call;
 mod call_wait;
 mod death;
 pub(super) mod object;
+mod oneway;
 mod reference;
 
 pub use self::call::{CallEvent, CallId};
 pub use self::call_wait::{CallDelivery, CallWait};
 pub use self::death::{DeathEvent, DeathEventKind, DeathTarget, DeathWatchId};
+pub use self::oneway::{BufferId, OneWayTarget};
 
 /// `FLAT_BINDER_FLAG_ACCEPTS_FDS` from `BinderDeviceInode.Objects.cs`.
 pub const FLAT_BINDER_FLAG_ACCEPTS_FDS: u32 = 0x100;
@@ -286,6 +288,8 @@ struct ConnectionRecord {
     registered_loopers: u32,
     looper_requested: bool,
     eligible_waiters: HashSet<ThreadHandle>,
+    arena: Option<oneway::ArenaState>,
+    one_way_targets: HashMap<oneway::OneWayTarget, oneway::OneWayOrder>,
 }
 
 impl ConnectionRecord {
@@ -319,6 +323,7 @@ struct State {
     next_thread_membership: u64,
     next_manager_generation: u64,
     next_wait_generation: u64,
+    next_buffer_generation: u64,
     connections: HashMap<u64, ConnectionRecord>,
     /// Sticky `_managerUid`: set by the first successful installation and
     /// retained across connection close/manager restart for the device lifetime.
@@ -434,6 +439,8 @@ impl BinderDevice {
                 registered_loopers: 0,
                 looper_requested: false,
                 eligible_waiters: HashSet::new(),
+                arena: None,
+                one_way_targets: HashMap::new(),
             },
         );
         Ok(ConnectionHandle {
@@ -480,6 +487,7 @@ impl BinderDevice {
                 return Err(BinderError::PermissionDenied);
             }
             state.objects.close_connection(connection)?;
+            state.release_connection_one_way_pins(connection);
             let mut record = state
                 .connections
                 .remove(&connection.generation)

@@ -2,8 +2,11 @@
 //!
 //! Mirrors the synchronous transaction path of `BinderDeviceInode.cs`
 //! `SendTransaction`, `FindCallingThread`, `CanTakeIncoming`, `ReadMessages`,
-//! `DropThread` and `Release` without guest memory, parcels, buffers, one-way
-//! transactions, priority donation or FFI.
+//! `DropThread` and `Release` without guest memory, parcels, fd/object
+//! transfers, priority donation or FFI. The same queues also carry typed
+//! one-way events from `super::oneway` (no synchronous frame or call ID);
+//! guest wire transactions still accept only plain zero-size, zero-flag
+//! synchronous forms.
 //!
 //! All call state shares the existing per-device mutex. Thread-local event
 //! queues and transaction frames live inside `ThreadRecord`; process incoming
@@ -18,6 +21,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::super::command::BinderTransaction;
 use super::call_wait::{CallDelivery, WakeBatch};
+use super::oneway::{BufferId, OneWayTarget};
 use super::{
     call_readable_member, process_eligible, BinderDevice, BinderError, BinderResult,
     ConnectionHandle, ConnectionRecord, DeviceId, LooperState, State, ThreadHandle, ThreadRecord,
@@ -25,7 +29,7 @@ use super::{
 
 /// Maximum queued call-protocol events per thread or connection incoming FIFO.
 /// Owed reply/dead completions are never dropped when this capacity is reached.
-const MAX_CALL_MESSAGES: usize = 256;
+pub(super) const MAX_CALL_MESSAGES: usize = 256;
 
 /// Exact synchronous call identity: owning device and checked nonzero
 /// never-reused generation.
@@ -58,6 +62,12 @@ pub enum CallEvent {
         call: CallId,
         code: u32,
     },
+    OneWay {
+        target: OneWayTarget,
+        buffer: BufferId,
+        code: u32,
+        size: u32,
+    },
     FailedReply,
     DeadReply,
 }
@@ -83,7 +93,7 @@ pub(super) struct QueuedEvent {
 }
 
 impl QueuedEvent {
-    fn local(event: CallEvent) -> Self {
+    pub(super) fn local(event: CallEvent) -> Self {
         Self {
             event,
             completes: None,
@@ -131,7 +141,7 @@ impl State {
         self.member(thread).is_some()
     }
 
-    fn thread_event_len(&self, thread: ThreadHandle) -> BinderResult<usize> {
+    pub(super) fn thread_event_len(&self, thread: ThreadHandle) -> BinderResult<usize> {
         let connection = self.connection(thread.connection.generation())?;
         let member = connection.exact_member(thread)?;
         Ok(member.events.len())
@@ -165,7 +175,12 @@ impl State {
         true
     }
 
-    fn push_local_event(&mut self, thread: ThreadHandle, event: CallEvent, wakes: &mut WakeBatch) {
+    pub(super) fn push_local_event(
+        &mut self,
+        thread: ThreadHandle,
+        event: CallEvent,
+        wakes: &mut WakeBatch,
+    ) {
         let pushed = self.push_thread_event(thread, QueuedEvent::local(event), wakes);
         debug_assert!(pushed, "issuing thread membership was validated");
     }
@@ -414,18 +429,23 @@ impl State {
     }
 
     pub(super) fn deliver_queued_event(&mut self, thread: ThreadHandle, queued: QueuedEvent) {
-        if let CallEvent::Transaction { call, .. } = queued.event {
-            let Some(member) = self.member_mut(thread) else {
-                return;
-            };
-            member.frames.push(TransactionFrame {
-                call,
-                outgoing: false,
-            });
-            if let Some(record) = self.calls.records.get_mut(&call.generation()) {
-                record.delivered = true;
+        match queued.event {
+            CallEvent::Transaction { call, .. } => {
+                let Some(member) = self.member_mut(thread) else {
+                    return;
+                };
+                member.frames.push(TransactionFrame {
+                    call,
+                    outgoing: false,
+                });
+                if let Some(record) = self.calls.records.get_mut(&call.generation()) {
+                    record.delivered = true;
+                }
             }
-        } else if let Some(call) = queued.completes {
+            CallEvent::OneWay { buffer, .. } => self.mark_one_way_delivered(buffer),
+            _ => {}
+        }
+        if let Some(call) = queued.completes {
             self.complete_outgoing(thread, call);
         }
     }

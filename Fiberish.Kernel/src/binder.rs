@@ -64,8 +64,14 @@
 //! reply routing over the same device mutex. `binder/device/call_wait.rs` adds
 //! one-shot readiness waits (`arm_call_wait`/`CallWait`) and looper spawn
 //! requests (`take_call_delivery`/`CallDelivery`) for the same call queues,
-//! keeping waker callbacks outside the device lock. Later stages cover one-way
-//! ordering, priority donation and waiting primitives (B36b), arena and FD
+//! keeping waker callbacks outside the device lock. `binder/device/oneway.rs`
+//! implements the typed safe one-way API (`bind_arena`, `send_one_way`,
+//! `read_buffer`, `free_buffer`, `CallEvent::OneWay`): per-connection logical
+//! arena, bounded payload snapshots, per-target in-flight/deferred ordering,
+//! target-buffer pins and owner-close cleanup. Guest wire commands are
+//! unchanged: `BC_FREE_BUFFER`, nonzero flags, nonempty bodies and
+//! scatter/gather still return `EOPNOTSUPP` through `apply_command`. Later
+//! stages cover priority donation and waiting primitives (B36b), arena and FD
 //! transfer (B36c), the managed switch and checkpoint restore (B36d), and guest
 //! ioctl entry.
 
@@ -78,10 +84,10 @@ pub use device::object::{
     OwnerNotification, FLAT_BINDER_FLAG_SECURITY_CONTEXT, MAX_REFERENCES,
 };
 pub use device::{
-    BinderDevice, BinderError, BinderResult, CallDelivery, CallEvent, CallId, CallWait,
+    BinderDevice, BinderError, BinderResult, BufferId, CallDelivery, CallEvent, CallId, CallWait,
     ConnectionHandle, ConnectionInfo, ContextManagerInfo, DeathEvent, DeathEventKind, DeathTarget,
-    DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId, ProcessIdentity, ThreadHandle,
-    ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId, OneWayTarget, ProcessIdentity,
+    ThreadHandle, ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -113,3 +119,9 @@ mod call_wait_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod spawn_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod oneway_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod oneway_acceptance;
