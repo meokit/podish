@@ -105,9 +105,16 @@ python3 -B tests/browser/smp/compare.py "$OUT/wwwroot" --cli "$CLI" --scale 4 --
 
 ```sh
 python3 -B tests/browser/smp/run.py --root "$TC" --jobs 8 --repeat 3 --out "$OUT/loops.csv"
+python3 -B tests/browser/smp/renewal.py "$OUT/wwwroot"
 python3 -B tests/browser/cold_file_io.py "$OUT/wwwroot" --arch aarch64 --vcpus 4
 python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp --out "$OUT/recheck.json"
 ```
+
+[续跑回归](../tests/browser/smp/renewal.py) 在 2 核和 4 核下运行同一个
+[计算程序](../tests/browser/smp/renewal.c)。主线程与其余线程一起计算，
+避免主线程在计算开始时就进入等待。脚本逐个验证线程结果和总校验和，
+并要求每种配置的 `renewal_advances` 大于零。常规吞吐量基准使用了
+额外的屏障等待者，不能单独证明调度器授予了续跑许可。
 
 ## 方案选择
 
@@ -135,7 +142,8 @@ python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp -
 - 单 vCPU 直接执行普通时间片，不轮询并行轮次的停止标志。独占执行的 Wasm JIT 用普通访存，DMB 和 DSB 保留指令计数但不生成屏障。并行路径仍使用原子访存并交给解释器处理屏障。ISB 继续触发重新取指。
 - [执行池](../libfibercpu/src/browser_smp.cpp) 为每个工作项分配独立票据。每次进入 CPU 的指令预算是 600 万条，时间目标是 2 ms。执行期间会检查停止标志和 IRQ 序列。编译和宿主调度可能延长实际用时。
 - 同一地址空间的 AArch64 计算任务占满全部通道时，调度线程可通过 `Advance` 模式 3 等待一个完成事件，并允许原通道用新票据继续执行同一任务。每个任务仍受单次 CPU 预算约束。完成队列按通道轮转。只要一个通道退出且没有新任务接续，本次提交就不能再获得额外续跑许可。
-- 调度线程在两次授权之间检查就绪任务、定时器、运行期限和宿主工作。`X86_BrowserRenewalPending` 只读取中断和 JIT 状态，保留 IRQ 供外层调度循环消费。需要处理紧急工作时，调度线程设置停止标志并用模式 2 等待剩余任务全部退出，然后才能运行托管回调或修改共享映射。SVC 已推进 PC，缺页和需要串行化的原子指令保持原 PC，在调度线程重试一次。
+- 调度线程在两次授权之间检查就绪任务、定时器、运行期限和宿主工作。需要处理紧急工作时，调度线程设置停止标志并用模式 2 等待剩余任务全部退出，然后才能运行托管回调或修改共享映射。SVC 已推进 PC，缺页和需要串行化的原子指令保持原 PC，在调度线程重试一次。
+- [宿主中断桥](../Fiberish.Core/Core/BrowserSchedulerHostBridge.cs) 为续跑检查和外层中断轮询生成同一套掩码。输入就绪和输出已排空始终有效，HTTP RPC 仅在有 I/O 等待者时有效，隧道相关中断仅在服务挂接后有效。调度器按需监听唤醒位。`X86_BrowserRenewalPending` 只读取中断和 JIT 状态。提前到达的 HTTP 完成位保留到等待者注册后再由外层循环消费，在此之前不会阻止纯计算任务续跑。
 - `[browser-smp]` 中的 `renewal_advances` 记录模式 3 取回一个结果后仍有任务在途的次数。[Chromium 探针](../tests/browser/smp/probe.cpp) 另用阻塞通道和独立执行计数验证同一提交内的实际续跑。
 - [Wasm JIT](../libfibercpu/src/jit/arm_direct_jit.cpp) 按地址空间和执行通道隔离块缓存。每个 Worker 首次编译时按 `WasmJitBatchSlots` 在自己的函数表上保留动态槽，同步安装热点块。未指定时每通道 1,024 个槽，[Android 设备策略](../spec/android/device-v1.json) 指定 4,096。显式设置需启用 `WasmJitBatch=1`，范围为 256 到 32,768。此设置不改变 JS 模块 LRU 容量。清除映射、回收缓存和销毁线程池时解除块与槽的关联。并行路径不共享动态表索引，不使用单线程异步批量安装。Linux 使用 region，Android 沿用设备策略的 exact 配置。
 - [Android 启动离线块](../libfibercpu/src/jit/arm_linked_block_cache.cpp) 在构建时用 `--android-boot-block-cache` 链接 8,000 个处理函数。各通道独立检查可执行页、指令和解码槽布局，命中后直接写入本通道的块入口，不占用动态 JIT 槽。未命中时沿用热点编译。共享模式下的访存使用 `SharedFast`，探测失败后从当前指令进入通用访存路径。单核沿用 `Direct`。

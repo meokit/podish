@@ -212,9 +212,12 @@ The [Native pool test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)
 requires 32 consecutive advances under one generation. The [scheduler
 tests](../Fiberish.Tests/Core/NativeCpuRenewalTests.cs) cover deadline
 expiry, queued work and urgent ingress. The Browser probe holds a sibling
-while a fast lane completes at least 12 fresh jobs. The profile counter
-`renewal_advances` counts mode 3 calls returning pending progress. A call
-can retire a job without renewing it.
+while a fast lane completes at least 12 fresh jobs. The [Browser renewal
+guest](../tests/browser/smp/renewal.py) exercises the published scheduler
+with two and four vCPUs. It verifies each worker's checksum and requires
+a positive `renewal_advances` count in both configurations. The scheduler
+increments it when mode 3 processes one completion and jobs remain in
+flight. A call can retire a job without renewing it.
 
 **Execution boundary.** Implement one versioned slice request and result
 contract with target-specific CPU entry points. Include task identity,
