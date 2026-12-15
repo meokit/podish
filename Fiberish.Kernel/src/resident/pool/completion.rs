@@ -94,6 +94,9 @@ pub(super) struct CompletionBook {
     lanes: Box<[LaneState]>,
     ready: u64,
     active: u64,
+    /// First lane considered by the next `take_any` / `take_any_into` scan.
+    /// Always in `0..64`; scans rotate through the bit mask and wrap at 64.
+    cursor: u32,
 }
 
 impl CompletionBook {
@@ -109,6 +112,7 @@ impl CompletionBook {
                 .into_boxed_slice(),
             ready: 0,
             active: 0,
+            cursor: 0,
         }
     }
 
@@ -192,21 +196,41 @@ impl CompletionBook {
         })
     }
 
-    pub(super) fn take_any(&mut self, pool: u64) -> Option<TrackedCompletion> {
+    /// Find the next ready lane at or after the rotating cursor, wrapping
+    /// once across all 64 bits. The ready mask only sets lane bits below
+    /// `lanes.len()`, so rotating the `u64` is constant time for both sparse
+    /// and dense pools and handles lane 63 -> lane 0 without a shift-by-64.
+    fn next_ready_lane(&self) -> Option<usize> {
         if self.ready == 0 {
             return None;
         }
-        let lane = self.ready.trailing_zeros() as usize;
-        self.take_ready(lane, pool)
+        let start = self.cursor & 63;
+        let offset = self.ready.rotate_right(start).trailing_zeros();
+        let lane = ((start + offset) & 63) as usize;
+        Some(lane)
+    }
+
+    fn advance_cursor(&mut self, lane: usize) {
+        self.cursor = if lane == 63 { 0 } else { (lane as u32) + 1 };
+    }
+
+    pub(super) fn take_any(&mut self, pool: u64) -> Option<TrackedCompletion> {
+        let lane = self.next_ready_lane()?;
+        let completion = self.take_ready(lane, pool)?;
+        self.advance_cursor(lane);
+        Some(completion)
     }
 
     pub(super) fn take_any_into(&mut self, pool: u64, out: &mut [TrackedCompletion]) -> usize {
         let mut count = 0;
-        while count < out.len() && self.ready != 0 {
-            let lane = self.ready.trailing_zeros() as usize;
+        while count < out.len() {
+            let Some(lane) = self.next_ready_lane() else {
+                break;
+            };
             let Some(completion) = self.take_ready(lane, pool) else {
                 break;
             };
+            self.advance_cursor(lane);
             out[count] = completion;
             count += 1;
         }
@@ -253,5 +277,174 @@ impl CompletionBook {
     /// unconsumed completion payload.
     pub(super) fn is_drained(&self) -> bool {
         self.active == 0 && self.ready == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POOL: u64 = 7;
+
+    fn ticket(lane: usize, generation: u64) -> TrackedTicket {
+        TrackedTicket {
+            pool: POOL,
+            lane: lane as u32,
+            generation,
+        }
+    }
+
+    fn activate(book: &mut CompletionBook, lane: usize, payload: usize) -> TrackedTicket {
+        let generation = book.next_generation(lane).expect("lane generation");
+        assert!(book.activate(lane, generation, payload));
+        ticket(lane, generation)
+    }
+
+    fn ready(book: &mut CompletionBook, lane: usize, phase: CompletionPhase) -> TrackedTicket {
+        let ticket = activate(book, lane, lane * 10 + 1);
+        assert!(book.complete(lane, phase));
+        ticket
+    }
+
+    fn dummy_completion() -> TrackedCompletion {
+        TrackedCompletion {
+            ticket: ticket(0, 0),
+            payload: 0,
+            phase: CompletionPhase::Completed,
+        }
+    }
+
+    #[test]
+    fn continuously_republished_low_lane_rotates_through_all_ready_lanes() {
+        let mut book = CompletionBook::new(4);
+        for lane in 0..4 {
+            let _ = ready(&mut book, lane, CompletionPhase::Completed);
+        }
+        let mut lanes = Vec::new();
+        for _ in 0..16 {
+            let completion = book.take_any(POOL).expect("ready completion");
+            lanes.push(completion.lane());
+            // Lane zero is immediately republished every time; no lane may
+            // stay ready for longer than one full rotation.
+            let _ = ready(
+                &mut book,
+                completion.lane() as usize,
+                CompletionPhase::Completed,
+            );
+        }
+        for round in 0..4 {
+            assert_eq!(&lanes[round * 4..round * 4 + 4], &[0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn sparse_ready_mask_rotates_and_wraps_without_scanning_empty_lanes() {
+        let mut book = CompletionBook::new(64);
+        let _ = ready(&mut book, 37, CompletionPhase::Completed);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 37);
+
+        let _ = ready(&mut book, 5, CompletionPhase::Completed);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 5);
+
+        let _ = ready(&mut book, 37, CompletionPhase::Completed);
+        let _ = ready(&mut book, 5, CompletionPhase::Completed);
+        // Cursor is past lane 5; the next ready lane at or after 6 is 37,
+        // then the scan wraps to 5.
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 37);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 5);
+        assert!(book.take_any(POOL).is_none());
+
+        let mut one = CompletionBook::new(1);
+        let _ = ready(&mut one, 0, CompletionPhase::Completed);
+        assert_eq!(one.take_any(POOL).unwrap().lane(), 0);
+        let _ = ready(&mut one, 0, CompletionPhase::Completed);
+        assert_eq!(one.take_any(POOL).unwrap().lane(), 0);
+    }
+
+    #[test]
+    fn sixty_four_lanes_take_one_and_multi_take_wrap_cleanly() {
+        let mut book = CompletionBook::new(64);
+        for lane in 0..64 {
+            let _ = ready(&mut book, lane, CompletionPhase::Completed);
+        }
+        let mut out = vec![dummy_completion(); 64];
+        assert_eq!(book.take_any_into(POOL, &mut out), 64);
+        assert_eq!(
+            out.iter().map(|entry| entry.lane()).collect::<Vec<_>>(),
+            (0..64).collect::<Vec<_>>()
+        );
+        assert!(!book.has_ready());
+
+        // Cursor wrapped from lane 63 to lane 0.
+        let _ = ready(&mut book, 63, CompletionPhase::Stopped);
+        let _ = ready(&mut book, 0, CompletionPhase::Completed);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 0);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 63);
+
+        // Taking lane 63 again leaves the cursor at zero for the next lane 0.
+        let _ = ready(&mut book, 63, CompletionPhase::Completed);
+        let _ = ready(&mut book, 0, CompletionPhase::Completed);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 0);
+        assert_eq!(book.take_any(POOL).unwrap().lane(), 63);
+        assert_eq!(book.cursor, 0);
+        assert!(book.take_any(POOL).is_none());
+    }
+
+    #[test]
+    fn multi_take_rotates_across_ready_lanes_and_resubmissions() {
+        let mut book = CompletionBook::new(8);
+        for lane in [0, 2, 5, 7] {
+            let _ = ready(&mut book, lane, CompletionPhase::Completed);
+        }
+        let mut out = [dummy_completion(); 3];
+        assert_eq!(book.take_any_into(POOL, &mut out[..2]), 2);
+        assert_eq!([out[0].lane(), out[1].lane()], [0, 2]);
+
+        let _ = ready(&mut book, 0, CompletionPhase::Completed);
+        assert_eq!(book.take_any_into(POOL, &mut out[..2]), 2);
+        assert_eq!([out[0].lane(), out[1].lane()], [5, 7]);
+
+        assert_eq!(book.take_any_into(POOL, &mut out[..1]), 1);
+        assert_eq!(out[0].lane(), 0);
+        assert!(!book.has_ready());
+    }
+
+    #[test]
+    fn pending_resubmit_stop_and_ticket_specific_stale_protection_remain_intact() {
+        let mut book = CompletionBook::new(4);
+        let first = activate(&mut book, 0, 10);
+        let stopped = activate(&mut book, 1, 11);
+        assert!(book.take_any(POOL).is_none());
+        assert!(book.take_ticket(POOL, stopped).is_none());
+
+        assert!(book.complete(1, CompletionPhase::Stopped));
+        let completion = book.take_any(POOL).expect("stopped lane");
+        assert_eq!(completion.lane(), 1);
+        assert_eq!(completion.payload(), 11);
+        assert_eq!(completion.phase(), CompletionPhase::Stopped);
+        assert!(book.take_any(POOL).is_none());
+
+        // Resubmitting lane 1 must use a fresh generation and still rotates
+        // fairly behind the older completed lane 0.
+        let fresh = activate(&mut book, 1, 12);
+        assert!(book.complete(1, CompletionPhase::Completed));
+        assert!(book.complete(0, CompletionPhase::Failed));
+        let failed = book.take_any(POOL).expect("wrapped to lane 0");
+        assert_eq!(failed.ticket(), first);
+        assert_eq!(failed.phase(), CompletionPhase::Failed);
+        let resubmitted = book.take_any(POOL).expect("fresh lane 1");
+        assert_eq!(resubmitted.ticket(), fresh);
+
+        // Stale tickets, wrong pools and repeated delivery are rejected.
+        assert!(book.take_ticket(POOL, stopped).is_none());
+        assert!(book.take_ticket(POOL + 1, fresh).is_none());
+        let next = activate(&mut book, 0, 13);
+        assert!(book.complete(0, CompletionPhase::Stopped));
+        assert!(book.take_ticket(POOL, first).is_none());
+        let current = book.take_ticket(POOL, next).expect("current ticket");
+        assert_eq!(current.lane(), 0);
+        assert_eq!(current.payload(), 13);
+        assert!(book.take_ticket(POOL, next).is_none());
+        assert!(book.take_any(POOL).is_none());
     }
 }
