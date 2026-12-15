@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
@@ -44,22 +45,32 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
 [SupportedOSPlatform("browser")]
 internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore, ISilkAsyncPayloadReader, IDisposable
 {
-    private readonly BrowserHostReads _reads = new(new Transport(token));
+    private readonly HostIoQueue _reads = new(new Transport(token));
 
     public ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination) =>
         _reads.ReadAsync(task, ino, offset, destination);
 
     public void Dispose() => _reads.Dispose();
 
-    private sealed class Transport(int token) : IHostReadTransport
+    private sealed class Transport(int token) : IHostIoTransport
     {
-        public int Begin(NativeIoQueue.Submission request) =>
-            BeginRead(token, request.Id, Name(request.Ino), request.Offset, request.Length);
+        public int Begin(KernelScheduler scheduler, NativeIoQueue.Submission request, ReadOnlySpan<byte> source) =>
+            request.Op == (int)HostIoOperation.Read
+                ? BeginRead(token, request.Id, Name(request.Ino), request.Offset, request.Length)
+                : -(int)Fiberish.Native.Errno.EINVAL;
+
+        private long _completedAt;
+        public long CompletedAt(int id) => _completedAt;
 
         public unsafe int Poll(int id, Span<byte> destination)
         {
+            uint latencyMicros = 0;
+            int result;
             fixed (byte* pointer = destination)
-                return PollRead(token, id, (nint)pointer, destination.Length);
+                result = PollRead(token, id, (nint)pointer, destination.Length, (nint)(&latencyMicros));
+            if (result != -(int)Fiberish.Native.Errno.EAGAIN)
+                _completedAt = Stopwatch.GetTimestamp() - latencyMicros * Stopwatch.Frequency / 1_000_000;
+            return result;
         }
 
         public void Cancel(int id) => CancelRead(token, id);
@@ -68,7 +79,7 @@ internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayl
     [JSImport("payloadReadBegin", "podish-data-volume")]
     private static partial int BeginRead(int token, int id, string name, double offset, int length);
     [JSImport("payloadReadPoll", "podish-data-volume")]
-    private static partial int PollRead(int token, int id, nint pointer, int length);
+    private static partial int PollRead(int token, int id, nint pointer, int length, nint latencyMicros);
     [JSImport("payloadReadCancel", "podish-data-volume")]
     private static partial void CancelRead(int token, int id);
 

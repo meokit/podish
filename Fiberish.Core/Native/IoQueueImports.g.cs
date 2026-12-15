@@ -5,21 +5,41 @@ namespace Fiberish.Core;
 
 internal sealed unsafe partial class NativeIoQueue
 {
+    internal const int Depth = 16;
     [StructLayout(LayoutKind.Sequential)]
-    internal readonly partial record struct Submission(int Id, int Length, long Ino, long Offset);
+    internal readonly partial record struct Submission(int Id, int Length, long Ino, long Offset, int Op);
 
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_new")]
     private static partial nint Create();
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_free")]
     private static partial void Free(nint queue);
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_read")]
-    internal static partial int Read(NativeIoQueue queue, long ino, long offset, int length);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_submit")]
+    internal static partial int Submit(NativeIoQueue queue, int op, long ino, long offset, int length, byte* source);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_next")]
     internal static partial int Next(NativeIoQueue queue, out Submission output);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_defer")]
+    internal static partial int Defer(NativeIoQueue queue, int id);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_buffer")]
+    internal static partial byte* Buffer(NativeIoQueue queue, int id);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_complete")]
     internal static partial int Complete(NativeIoQueue queue, int id, int result);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_status")]
     internal static partial int Status(NativeIoQueue queue, int id, out int output);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_detached")]
+    internal static partial int Detached(NativeIoQueue queue, int after);
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_retire")]
     internal static partial int Retire(NativeIoQueue queue, int id);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_io_shutdown")]
+    internal static partial int Shutdown(NativeIoQueue queue);
+}
+
+internal enum HostIoOperation
+{
+    Read = 0,
+    Write = 1,
+    Flush = 2,
+    Close = 3,
+    Truncate = 4,
+    Remove = 5,
+    Open = 6,
 }

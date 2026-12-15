@@ -49,7 +49,7 @@ let rejectNextRead = false;
 let timeoutState = null;
 let completionState;
 let holdQueued = false;
-let held;
+let held, firstHeld;
 globalThis.Worker = class extends WorkerType {
     postMessage(message) {
         if (message.op === 'init') {
@@ -75,6 +75,7 @@ globalThis.Worker = class extends WorkerType {
                 throw Error('Queued read retained a Wasm span');
             if (holdQueued) {
                 held = new Int32Array(message.mailbox, 0, 1);
+                firstHeld ??= held;
                 return;
             }
         }
@@ -162,6 +163,8 @@ onmessage = async ({data}) => {
             if (Atomics.load(held, 0) !== PayloadState.Cancelled ||
                 io.payloadReadPoll(token, 16, 0, 4096) !== -5) throw Error('active cancel failed');
             holdQueued = false;
+            if (io.payloadReadBegin(token, 17, '42', 0, 1) !== -11) throw Error('canceled worker released capacity early');
+            Atomics.store(held, 0, PayloadState.Retired); // simulate worker acknowledgement
             if (io.payloadReadBegin(token, 16, '42', 8190, 5) !== 0) throw Error('id reuse failed');
             Atomics.store(held, 0, PayloadState.Complete); // stale completion on retired storage
             if (io.payloadFlush(token, '42') !== 0 || io.payloadReadPoll(token, 16, 20, 5) !== 5)
@@ -172,6 +175,7 @@ onmessage = async ({data}) => {
                 if (io.payloadReadPoll(token, 1, 0, 4096) !== -5) throw Error('queued read did not time out');
             } finally { delete performance.now; }
             holdQueued = true;
+            Atomics.store(firstHeld, 0, PayloadState.Retired);
             if (io.payloadReadBegin(token, 1, '42', 0, 5) !== 0) throw Error('timeout retained slot');
         }
         if (data === 'close') {

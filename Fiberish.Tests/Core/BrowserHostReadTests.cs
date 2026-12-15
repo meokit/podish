@@ -12,12 +12,12 @@ public sealed class BrowserHostReadTests
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DrainEvents")]
     private static extern bool DrainEvents(KernelScheduler scheduler);
 
-    private sealed class Transport : IHostReadTransport
+    private sealed class Transport : IHostIoTransport
     {
         public readonly List<int> Cancelled = [];
         public int Ready;
         public int Last;
-        public int Begin(NativeIoQueue.Submission request)
+        public int Begin(KernelScheduler scheduler, NativeIoQueue.Submission request, ReadOnlySpan<byte> source)
         {
             Assert.Equal(9L, request.Ino);
             Assert.Equal(1, request.Length);
@@ -48,7 +48,7 @@ public sealed class BrowserHostReadTests
         var first = new FiberTask(101, process, cpu1, kernel);
         var second = new FiberTask(102, process, cpu2, kernel);
         var transport = new Transport();
-        using var reads = new BrowserHostReads(transport);
+        using var reads = new HostIoQueue(transport);
         byte[] a = [0], b = [0];
         var slow = reads.ReadAsync(first, 9, 1L << 33, a);
         var fast = reads.ReadAsync(second, 9, 1L << 33, b);
@@ -76,7 +76,7 @@ public sealed class BrowserHostReadTests
         var process = TestRuntimeFactory.CreateProcess(100, memory);
         kernel.RegisterProcess(process);
         var transport = new Transport();
-        using var reads = new BrowserHostReads(transport);
+        using var reads = new HostIoQueue(transport);
         var cpus = new List<Engine>();
         var tasks = new List<FiberTask>();
         var pending = new List<ValueTask<int>>();
@@ -123,7 +123,7 @@ public sealed class BrowserHostReadTests
         using var cpu = new Engine(memory);
         var task = new FiberTask(101, TestRuntimeFactory.CreateProcess(100, memory), cpu, kernel);
         var transport = new Transport();
-        using var reads = new BrowserHostReads(transport);
+        using var reads = new HostIoQueue(transport);
         byte[] data = [0];
         var read = reads.ReadAsync(task, 9, 1L << 33, data);
         Assert.False(read.IsCompleted);

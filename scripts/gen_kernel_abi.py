@@ -182,14 +182,21 @@ def shmem_bindings(functions):
 def io_bindings(functions):
     source = (SRC / 'io_queue.rs').read_text(encoding='utf8')
     types = {'i32': 'int', 'i64': 'long', 'void': 'void', '&mut i32': 'out int',
+             '*const u8': 'byte*', '*mut u8': 'byte*',
              '&mut Submission': 'out Submission', '*mut IoQueue': 'nint',
              '&mut IoQueue': 'NativeIoQueue', '&IoQueue': 'NativeIoQueue'}
-    return queue_bindings(functions, source, 'io_queue', 'fk_io_', 'NativeIoQueue', types, ('Submission',))
+    bindings = queue_bindings(functions, source, 'io_queue', 'fk_io_', 'NativeIoQueue', types, ('Submission',))
+    operations = re.findall(r'^const ([A-Z]+): i32 = (\d+);', source, re.M)
+    return bindings + '\ninternal enum HostIoOperation\n{\n' + ''.join(
+        f'    {name.title()} = {value},\n' for name, value in operations) + '}\n'
 
 
 def queue_bindings(functions, source, module_name, prefix, owner, types, records):
     text = BANNER + ('using System.Runtime.InteropServices;\n\nnamespace Fiberish.Core;\n\n'
                      f'internal sealed unsafe partial class {owner}\n{{\n')
+    if module_name == 'io_queue':
+        depth = re.search(r'^const DEPTH: usize = (\d+);', source, re.M)
+        text += f'    internal const int Depth = {depth[1]};\n'
     for record in records:
         params = ', '.join(f'{types[ty]} {pascal(key) if key != "owner" else "OwnerId"}'
                            for key, ty in fields(source, record))

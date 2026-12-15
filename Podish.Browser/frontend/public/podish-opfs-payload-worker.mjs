@@ -1,6 +1,6 @@
 // Synchronous operations and queued reads share one ordered OPFS handle pool.
 import {attachInterruptController, IRQ_HTTP_RPC} from './interrupt-controller.mjs';
-import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
+import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_RESULT_OFFSET, PAYLOAD_TIME_OFFSET, payloadMicros, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
 const maxHandles = 48;
 const handles = new Map();
@@ -116,16 +116,25 @@ async function dispatch(data) {
         !Number.isInteger(data.length) || data.length < 1 || data.length > PAYLOAD_READ_BYTES ||
         data.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES + data.length)) return;
     const state = queued ? new Int32Array(data.mailbox, 0, 1) : control;
-    if (Atomics.load(state, 0) !== PayloadState.Pending) return;
+    if (Atomics.load(state, 0) !== PayloadState.Pending) {
+        if (queued) retireCancelled(state);
+        return;
+    }
     const result = new Float64Array(state.buffer, PAYLOAD_RESULT_OFFSET, 1);
     try { result[0] = await operation(data, state); }
     catch (error) { result[0] = errno(error); }
+    if (queued) new Uint32Array(state.buffer, PAYLOAD_TIME_OFFSET, 1)[0] = payloadMicros();
     const current = Atomics.load(state, 0);
     if ((current === PayloadState.Pending || current === PayloadState.Active) &&
         Atomics.compareExchange(state, 0, current, PayloadState.Complete) === current) {
         if (queued) irq?.signal(IRQ_HTTP_RPC);
         else Atomics.notify(state, 0);
-    }
+    } else if (queued) retireCancelled(state);
+}
+
+function retireCancelled(state) {
+    if (Atomics.compareExchange(state, 0, PayloadState.Cancelled, PayloadState.Retired) === PayloadState.Cancelled)
+        irq?.signal(IRQ_HTTP_RPC);
 }
 
 // An await in getHandle/delete yields to the next message. Keep later calls

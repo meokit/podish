@@ -1,5 +1,5 @@
 import {waitForSharedStatus} from './interrupt-controller.mjs';
-import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_READ_LIMIT, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
+import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_READ_LIMIT, PAYLOAD_RESULT_OFFSET, PAYLOAD_TIME_OFFSET, payloadMicros, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
 // Only the dedicated emulator worker opens an exclusive volume lease. SQLite
 // metadata handles live here; a child worker manages the asynchronous acquisition
@@ -31,7 +31,7 @@ async function openPayloadPool(volumeId, sharedHostControl) {
             worker.postMessage({op: 'init', volumeId, mailbox, sharedHostControl});
         });
     } catch (error) { worker.terminate(); throw error; }
-    return {worker, reads: new Map(), state: new Int32Array(mailbox, 0, 1),
+    return {worker, reads: new Map(), draining: new Set(), state: new Int32Array(mailbox, 0, 1),
         result: new Float64Array(mailbox, PAYLOAD_RESULT_OFFSET, 1), poisoned: false};
 }
 
@@ -39,7 +39,10 @@ function cancelRead(pool, id) {
     const read = pool?.reads.get(id);
     if (!read) return;
     // Even an active read can only write into this detached request's SAB.
-    Atomics.store(read.state, 0, PayloadState.Cancelled);
+    // Charge posted mailboxes until dispatch acknowledges cancellation,
+    // including requests still queued behind an unrelated slow operation.
+    if (Atomics.exchange(read.state, 0, PayloadState.Cancelled) !== PayloadState.Complete)
+        pool.draining.add(read.state);
     pool.reads.delete(id);
 }
 
@@ -299,7 +302,9 @@ export function dataVolumeImports(getHeap) {
             typeof ino !== 'string' || !/^[0-9]+$/.test(ino) ||
             !Number.isInteger(length) || length < 1 || length > PAYLOAD_READ_BYTES ||
             !Number.isSafeInteger(offset) || offset < 0 || offset > Number.MAX_SAFE_INTEGER - length) return EIO;
-        if (pool.reads.size >= PAYLOAD_READ_LIMIT) return EAGAIN;
+        for (const state of pool.draining)
+            if (Atomics.load(state, 0) === PayloadState.Retired) pool.draining.delete(state);
+        if (pool.reads.size + pool.draining.size >= PAYLOAD_READ_LIMIT) return EAGAIN;
         try {
             // Fresh Pending mailbox per submission. An old completion can
             // never alias a reused id. No heap view is retained or sent.
@@ -309,11 +314,11 @@ export function dataVolumeImports(getHeap) {
             pool.worker.postMessage({op: 'readQueued', name: ino + '.bin', offset, length, mailbox});
             return 0;
         } catch (error) {
-            cancelRead(pool, id);
+            pool.reads.delete(id); // postMessage failed, no worker owns this buffer
             return errno(error);
         }
     }
-    function payloadReadPoll(token, id, ptr, length) {
+    function payloadReadPoll(token, id, ptr, length, latencyPtr = 0) {
         const pool = volumes.get(token)?.pool;
         const read = pool?.reads.get(id);
         if (!read) return EIO;
@@ -328,6 +333,10 @@ export function dataVolumeImports(getHeap) {
         }
         pool.reads.delete(id);
         const mailbox = read.state.buffer;
+        if (latencyPtr) {
+            const completed = new Uint32Array(mailbox, PAYLOAD_TIME_OFFSET, 1)[0];
+            new Uint32Array(getHeap().buffer, latencyPtr >>> 0, 1)[0] = (payloadMicros() - completed) >>> 0;
+        }
         const result = new Float64Array(mailbox, PAYLOAD_RESULT_OFFSET, 1)[0];
         if (!Number.isInteger(result) || result > length || result === EAGAIN) return EIO;
         if (result <= 0) return result;

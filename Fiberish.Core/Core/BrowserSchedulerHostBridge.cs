@@ -311,13 +311,16 @@ public static class BrowserSchedulerHostBridge
         return (flags & irqSchedulerWake) != 0;
     }
 
-    internal static void WakeHostIoWaiters()
+    internal static void WakeHostIoWaiters() => WakeHostIoWaiters(null);
+
+    internal static void WakeHostIoWaiters(KernelScheduler? scheduler)
     {
         HostIoWaitRegistration[] waiters;
         lock (Sync)
             waiters = [.. HostIoWaiters];
         foreach (var waiter in waiters)
-            waiter.Operation.TryComplete(WakeReason.IO);
+            if (scheduler == null || ReferenceEquals(waiter.Scheduler, scheduler))
+                waiter.Operation.TryComplete(WakeReason.IO);
     }
 
     public static IDisposable TrackHostIoRequest(FiberTask task, IDisposable request)
@@ -329,11 +332,11 @@ public static class BrowserSchedulerHostBridge
         throw new OperationCanceledException();
     }
 
-    public readonly struct HostIoWait(FiberTask task, int timeoutMs)
+    public readonly struct HostIoWait(FiberTask task, int timeoutMs, bool interruptible = true)
     {
-        public Awaiter GetAwaiter() => new(task, timeoutMs);
+        public Awaiter GetAwaiter() => new(task, timeoutMs, interruptible);
 
-        public readonly struct Awaiter(FiberTask task, int timeoutMs) : INotifyCompletion
+        public readonly struct Awaiter(FiberTask task, int timeoutMs, bool interruptible) : INotifyCompletion
         {
             private readonly FiberTask.WaitToken _token = task.BeginWaitToken();
             public bool IsCompleted => false;
@@ -345,7 +348,7 @@ public static class BrowserSchedulerHostBridge
                     return;
 
                 operation.TryInitialize(continuation);
-                var waiter = new HostIoWaitRegistration(operation);
+                var waiter = new HostIoWaitRegistration(task.CommonKernel, operation);
                 lock (Sync)
                     HostIoWaiters.Add(waiter);
 
@@ -353,7 +356,7 @@ public static class BrowserSchedulerHostBridge
                 if (timeoutMs >= 0)
                     operation.TryAddRegistration(TaskAsyncRegistration.From(
                         task.CommonKernel.ScheduleTimer(timeoutMs, () => operation.TryComplete(WakeReason.Timer))));
-                task.ArmInterruptingSignalSafetyNet(_token, () => operation.TryComplete(WakeReason.Signal));
+                if (interruptible) task.ArmInterruptingSignalSafetyNet(_token, () => operation.TryComplete(WakeReason.Signal));
             }
         }
     }
@@ -363,8 +366,9 @@ public static class BrowserSchedulerHostBridge
         public void Dispose() => operation.TryCompleteWithoutScheduling();
     }
 
-    private sealed class HostIoWaitRegistration(TaskAsyncOperationHandle operation) : ITaskAsyncRegistration
+    private sealed class HostIoWaitRegistration(KernelScheduler scheduler, TaskAsyncOperationHandle operation) : ITaskAsyncRegistration
     {
+        public KernelScheduler Scheduler => scheduler;
         public TaskAsyncOperationHandle Operation => operation;
         public bool IsActive => operation.IsActive;
         public void Cancel() => Dispose();
