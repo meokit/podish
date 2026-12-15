@@ -49,13 +49,21 @@ impl Wheel {
     }
 
     fn link(&mut self, id: Id) {
-        let timer = self.nodes.get_mut(&id).unwrap();
-        let expires = timer.deadline.max(self.tick);
+        // A callback or racing reschedule can run after the current tick's
+        // bucket was detached. Place such a timer into the next tick instead
+        // of an already-drained slot that would wait for a 256-tick wrap.
+        let base = if self.firing.is_some() {
+            self.tick.saturating_add(1)
+        } else {
+            self.tick
+        };
+        let expires = self.nodes[&id].deadline.max(base);
         let delta = expires.abs_diff(self.tick);
         let level = SHIFTS
             .partition_point(|&n| (1u64 << n) <= delta)
             .saturating_sub(1);
-        timer.next = std::mem::replace(&mut self.heads[slot(level, expires)], id);
+        let head = std::mem::replace(&mut self.heads[slot(level, expires)], id);
+        self.nodes.get_mut(&id).unwrap().next = head;
     }
 
     fn schedule(&mut self, id: Id, deadline: i64, canceled: bool) {
@@ -143,6 +151,28 @@ impl Wheel {
         if !self.nodes.contains_key(&id) {
             return None;
         }
+        // A timer whose tick was detached into `firing` is still registered
+        // until advance returns it. Remove and reschedule must see that chain.
+        if let Some(mut current) = self.firing {
+            if current == id {
+                let next = self.nodes[&id].next;
+                self.firing = Some(next);
+                let timer = self.nodes.remove(&id).unwrap();
+                self.cache = None;
+                return Some(timer);
+            }
+            while current != 0 {
+                let next = self.nodes[&current].next;
+                if next == id {
+                    let after = self.nodes[&id].next;
+                    self.nodes.get_mut(&current).unwrap().next = after;
+                    let timer = self.nodes.remove(&id).unwrap();
+                    self.cache = None;
+                    return Some(timer);
+                }
+                current = next;
+            }
+        }
         for head in &mut self.heads {
             let mut current = *head;
             let mut prev = 0;
@@ -165,10 +195,19 @@ impl Wheel {
     }
 
     fn capture(&self, output: &mut [Id]) -> usize {
+        let firing_slot = self
+            .firing
+            .filter(|&id| id != 0)
+            .map(|_| slot(0, self.tick));
         let mut count = 0;
-        for &head in &self.heads {
+        for (index, &head) in self.heads.iter().enumerate() {
             let begin = count;
-            let mut id = head;
+            // While a tick is firing its bucket is detached into `firing`.
+            let mut id = if firing_slot == Some(index) {
+                self.firing.unwrap()
+            } else {
+                head
+            };
             while id != 0 {
                 let timer = &self.nodes[&id];
                 if !timer.canceled {
@@ -305,5 +344,87 @@ mod tests {
         assert_eq!(tick, i64::MAX);
         assert_eq!(fk_timer_remove(&t, 1), 1);
         assert_eq!(fk_timer_deadline(&t, 1, &mut tick), 0);
+    }
+
+    #[test]
+    fn reschedule_and_remove_from_the_firing_chain() {
+        let t = Timers(Mutex::new(Wheel::new(0)));
+        fk_timer_add(&t, 1, 7);
+        fk_timer_add(&t, 2, 7);
+        let mut tick = 0;
+        assert_eq!(fk_timer_advance(&t, 8, &mut tick), 2);
+        assert_eq!(tick, 7);
+        fk_timer_reschedule(&t, 1, 10);
+        assert_eq!(fk_timer_advance(&t, 8, &mut tick), 0);
+        assert_eq!(tick, 8);
+        assert_eq!(fk_timer_deadline(&t, 0, &mut tick), 1);
+        assert_eq!(tick, 10);
+        assert_eq!(fk_timer_advance(&t, 11, &mut tick), 1);
+        assert_eq!(tick, 10);
+
+        fk_timer_add(&t, 3, 20);
+        fk_timer_add(&t, 4, 20);
+        assert_eq!(fk_timer_advance(&t, 21, &mut tick), 4);
+        assert_eq!(tick, 20);
+        assert_eq!(fk_timer_remove(&t, 3), 1);
+        assert_eq!(fk_timer_remove(&t, 3), 0);
+        assert_eq!(fk_timer_advance(&t, 21, &mut tick), 0);
+        assert_eq!(tick, 21);
+        assert_eq!(fk_timer_deadline(&t, 1, &mut tick), 0);
+    }
+
+    #[test]
+    fn scheduling_during_a_firing_tick_targets_the_next_tick() {
+        let mut w = Wheel::new(0);
+        w.schedule(1, 5, false);
+        assert_eq!(w.advance(6), 1);
+        assert_eq!(w.tick, 5);
+        w.schedule(2, 5, false);
+        assert_eq!(w.advance(7), 2);
+        assert_eq!(w.tick, 6);
+        assert_eq!(w.advance(7), 0);
+        assert_eq!(w.tick, 7);
+    }
+
+    #[test]
+    fn capture_during_firing_preserves_logical_order_and_restore() {
+        let mut w = Wheel::new(0);
+        w.schedule(1, 5, false);
+        w.schedule(2, 5, false);
+        w.schedule(3, 6, false);
+        w.schedule(4, 5, true);
+        assert_eq!(w.advance(7), 4);
+        assert_eq!(w.tick, 5);
+        let mut ids = [0; 4];
+        assert_eq!(w.capture(&mut ids), 3);
+        assert_eq!(&ids[..3], [1, 2, 3]);
+
+        let mut restored = Wheel::new(w.tick);
+        for (new_id, deadline) in [(10, 5), (11, 5), (12, 6)] {
+            restored.schedule(new_id, deadline, false);
+        }
+        let mut original_ids = Vec::new();
+        loop {
+            let id = w.advance(7);
+            if id == 0 {
+                break;
+            }
+            original_ids.push(id);
+        }
+        let mut restored_fired = Vec::new();
+        loop {
+            let id = restored.advance(7);
+            if id == 0 {
+                break;
+            }
+            restored_fired.push(match id {
+                10 => 1,
+                11 => 2,
+                12 => 3,
+                _ => panic!("unexpected id"),
+            });
+        }
+        assert_eq!(original_ids, [2, 1, 3]);
+        assert_eq!(restored_fired, original_ids);
     }
 }

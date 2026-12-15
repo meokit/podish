@@ -74,7 +74,6 @@ mod superblock;
 #[cfg(not(target_arch = "wasm32"))]
 mod sysv_shm;
 mod task;
-#[cfg(not(target_arch = "wasm32"))]
 mod timer;
 mod vcpu;
 #[cfg(not(target_arch = "wasm32"))]

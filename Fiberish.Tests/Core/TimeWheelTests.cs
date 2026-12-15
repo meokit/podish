@@ -278,4 +278,110 @@ public class TimeWheelTests
         Assert.False(wheel.HasTimers);
         Assert.False(fired);
     }
+
+    [Fact]
+    public void Callback_CanRearmPeriodically()
+    {
+        var wheel = new TimeWheel();
+        var ticks = new List<long>();
+        void Tick()
+        {
+            ticks.Add(wheel.CurrentTick);
+            if (ticks.Count < 3) wheel.Schedule(10, Tick);
+        }
+
+        wheel.Schedule(10, Tick);
+        wheel.Advance(100);
+        Assert.Equal(new long[] { 10, 20, 30 }, ticks);
+        Assert.Equal(100, wheel.CurrentTick);
+        Assert.False(wheel.HasTimers);
+    }
+
+    [Fact]
+    public void Callback_ReschedulesAnotherDueTimerInTheFiringChain()
+    {
+        var wheel = new TimeWheel();
+        var fired = new List<string>();
+        var later = wheel.ScheduleAbsolute(7, () => fired.Add($"later@{wheel.CurrentTick}"));
+        wheel.ScheduleAbsolute(7, () =>
+        {
+            fired.Add($"first@{wheel.CurrentTick}");
+            later.ExpirationTick = 20;
+        });
+
+        wheel.Advance(30);
+        Assert.Equal(new[] { "first@7", "later@20" }, fired);
+        Assert.False(wheel.HasTimers);
+    }
+
+    [Fact]
+    public void Callback_RemovesAnotherDueTimerInTheFiringChain()
+    {
+        var wheel = new TimeWheel();
+        var fired = new List<string>();
+        var later = wheel.ScheduleAbsolute(7, () => fired.Add("later"));
+        wheel.ScheduleAbsolute(7, () =>
+        {
+            fired.Add("first");
+            wheel.RemoveCheckpointTimers([later]);
+        });
+
+        wheel.Advance(8);
+        Assert.Equal(new[] { "first" }, fired);
+        Assert.False(wheel.HasTimers);
+        Assert.True(later.Canceled);
+    }
+
+    [Fact]
+    public void Callback_SchedulingAtTheDrainedTickFiresNextTick()
+    {
+        var wheel = new TimeWheel();
+        var ticks = new List<long>();
+        wheel.ScheduleAbsolute(7, () =>
+        {
+            ticks.Add(wheel.CurrentTick);
+            wheel.ScheduleAbsolute(wheel.CurrentTick, () => ticks.Add(wheel.CurrentTick));
+        });
+
+        wheel.Advance(100);
+        Assert.Equal(new long[] { 7, 8 }, ticks);
+        Assert.False(wheel.HasTimers);
+    }
+
+    [Fact]
+    public void CaptureLiveTimers_RestoresLogicalOrder()
+    {
+        var original = new TimeWheel(startTick: 17);
+        var originalLog = new List<string>();
+        var restoredLog = new List<string>();
+        var labels = new Dictionary<Fiberish.Core.Timer, string>(ReferenceEqualityComparer.Instance);
+        foreach (var (label, deadline, canceled) in new (string, long, bool)[]
+                 {
+                     ("a", 400, false), ("b", 400, false), ("c", 30, false), ("d", 30, false),
+                     ("e", 400, true), ("f", 900, false), ("g", 30, true)
+                 })
+        {
+            var timer = original.ScheduleAbsolute(deadline, () => originalLog.Add($"{label}@{original.CurrentTick}"));
+            labels.Add(timer, label);
+            if (canceled) timer.Cancel();
+        }
+
+        var live = original.CaptureLiveTimers();
+        Assert.Equal(5, live.Count);
+        Assert.DoesNotContain(live, timer => labels[timer] is "e" or "g");
+        var restored = new TimeWheel(original.CurrentTick);
+        foreach (var timer in live)
+        {
+            var label = labels[timer];
+            restored.ScheduleAbsolute(timer.ExpirationTick, () => restoredLog.Add($"{label}@{restored.CurrentTick}"));
+        }
+
+        original.Advance(1000);
+        restored.Advance(1000);
+        Assert.Equal(5, originalLog.Count);
+        Assert.Equal(originalLog, restoredLog);
+        Assert.DoesNotContain(originalLog, entry => entry.StartsWith("e@") || entry.StartsWith("g@"));
+        Assert.False(original.HasTimers);
+        Assert.False(restored.HasTimers);
+    }
 }
