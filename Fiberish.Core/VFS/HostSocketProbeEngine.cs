@@ -221,7 +221,8 @@ internal sealed class HostSocketProbeEngine : IDisposable
                 hasError = true;
             }
 
-            if (_owner.PeekCachedSocketError() != 0)
+            var cachedError = _owner.PeekCachedSocketError() != 0;
+            if (cachedError)
             {
                 hasError = true;
                 canWrite = false;
@@ -233,36 +234,41 @@ internal sealed class HostSocketProbeEngine : IDisposable
                 (canWrite || hasError))
                 try
                 {
-                    if (_owner.HasManagedConnectPending)
-                    {
-                        canWrite = false;
-                        hasError = false;
-                    }
-                    else
-                    {
-                    var soObj = _socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
-                    var soError = soObj switch
-                    {
-                        int i => (SocketError)i,
-                        SocketError se => se,
-                        _ => SocketError.SocketError
-                    };
-                    if (soError == SocketError.Success)
-                    {
-                        canWrite = true;
-                        hasError = false;
-                    }
-                    else if (soError != SocketError.WouldBlock && soError != SocketError.InProgress &&
-                             soError != SocketError.IOPending)
+                    if (cachedError)
                     {
                         hasError = true;
                         canWrite = false;
-                        _owner.CachePendingSocketError(soError);
+                    }
+                    else if (_owner.HasManagedConnectPending)
+                    {
+                        canWrite = false;
+                        hasError = false;
                     }
                     else
                     {
-                        hasError = false;
-                    }
+                        var soObj = _socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
+                        var soError = soObj switch
+                        {
+                            int i => (SocketError)i,
+                            SocketError se => se,
+                            _ => SocketError.SocketError
+                        };
+                        if (soError == SocketError.Success)
+                        {
+                            canWrite = true;
+                            hasError = false;
+                        }
+                        else if (soError != SocketError.WouldBlock && soError != SocketError.InProgress &&
+                                 soError != SocketError.IOPending)
+                        {
+                            hasError = true;
+                            canWrite = false;
+                            _owner.CachePendingSocketError(soError);
+                        }
+                        else
+                        {
+                            hasError = false;
+                        }
                     }
                 }
                 catch

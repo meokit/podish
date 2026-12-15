@@ -529,6 +529,91 @@ public class HostSocketReadinessTests
         }, env, 300);
     }
 
+    [Fact(Timeout = TestTimeoutMs)]
+    public async Task WaitAsync_CompletionBetweenPollAndRegistration_RechecksReady()
+    {
+        using var env = new ReadinessEnv();
+        var inode = new HostSocketInode(3020, env.SyscallManager.MemfdSuperBlock, AddressFamily.InterNetwork,
+            SocketType.Stream, ProtocolType.Tcp);
+        var file = new LinuxFile(
+            new Dentry(FsName.FromString("readiness-registration-race"), inode, null, env.SyscallManager.MemfdSuperBlock),
+            FileFlags.O_RDWR, env.SyscallManager.AnonMount);
+
+        var published = 0;
+        var waiter = new ReadinessWaiter(
+            (_, _) => Volatile.Read(ref published) != 0 ? PollEvents.POLLOUT : (short)0,
+            (_, _, _, _) =>
+            {
+                // Completion is published after the initial poll and before the
+                // waiter is registered, and no later notification is delivered.
+                Volatile.Write(ref published, 1);
+                return new NoopDisposable();
+            });
+
+        var ready = await waiter.WaitAsync(file, new SchedulerReadyDispatcher(env.Scheduler), env.Task,
+            PollEvents.POLLOUT);
+        Assert.True(ready);
+    }
+
+    [Fact(Timeout = TestTimeoutMs)]
+    public async Task WaitAsync_StaleCallbackAfterEarlyCompletion_DoesNotSignalReusedQueue()
+    {
+        using var env = new ReadinessEnv();
+        var inode = new HostSocketInode(3022, env.SyscallManager.MemfdSuperBlock, AddressFamily.InterNetwork,
+            SocketType.Stream, ProtocolType.Tcp);
+        var file = new LinuxFile(new Dentry(FsName.FromString("readiness-stale-signal"), inode, null,
+                env.SyscallManager.MemfdSuperBlock),
+            FileFlags.O_RDWR, env.SyscallManager.AnonMount);
+
+        var published = 0;
+        var waiter = new ReadinessWaiter(
+            (_, _) => Volatile.Read(ref published) != 0 ? PollEvents.POLLOUT : (short)0,
+            (_, dispatcher, callback, _) =>
+            {
+                Volatile.Write(ref published, 1);
+                dispatcher.Post(callback);
+                return new NoopDisposable();
+            });
+
+        var ready = await waiter.WaitAsync(file, new SchedulerReadyDispatcher(env.Scheduler), env.Task,
+            PollEvents.POLLOUT);
+        Assert.True(ready);
+
+        var reused = env.Scheduler.RentAsyncWaitQueue();
+        try
+        {
+            Assert.False(reused.IsSignaled);
+            env.DrainEvents();
+            env.DrainEvents();
+            Assert.False(reused.IsSignaled);
+        }
+        finally
+        {
+            env.Scheduler.ReturnAsyncWaitQueue(reused);
+        }
+    }
+
+    [Fact(Timeout = TestTimeoutMs)]
+    public void Poll_CachedConnectErrorWhileCompletionStillInFlight_ReportsReady()
+    {
+        using var env = new ReadinessEnv();
+        var inode = new HostSocketInode(3021, env.SyscallManager.MemfdSuperBlock, AddressFamily.InterNetwork,
+            SocketType.Stream, ProtocolType.Tcp);
+        var file = new LinuxFile(new Dentry(FsName.FromString("readiness-cached-connect-error"), inode, null,
+                env.SyscallManager.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, env.SyscallManager.AnonMount);
+
+        var connectInFlight = typeof(HostSocketInode).GetField("_connectInFlight",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(connectInFlight);
+        connectInFlight!.SetValue(inode, 1);
+        inode.CachePendingSocketError(SocketError.ConnectionRefused);
+
+        var revents = inode.Poll(file, PollEvents.POLLOUT);
+        Assert.NotEqual(0, revents & (PollEvents.POLLOUT | PollEvents.POLLERR));
+        Assert.Equal((int)Errno.ECONNREFUSED, inode.ConsumeCachedSocketError());
+    }
+
     private static async Task DrainUntil(Func<bool> done, ReadinessEnv env, int timeoutMs = TestTimeoutMs)
     {
         var sw = Stopwatch.StartNew();
@@ -606,6 +691,13 @@ public class HostSocketReadinessTests
         public void Post(Action callback)
         {
             // Intentionally drop callbacks to emulate a scheduler that cannot drain events.
+        }
+    }
+
+    private sealed class NoopDisposable : IDisposable
+    {
+        public void Dispose()
+        {
         }
     }
 }

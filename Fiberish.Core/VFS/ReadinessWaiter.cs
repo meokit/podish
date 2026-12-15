@@ -29,11 +29,25 @@ internal sealed class ReadinessWaiter
                 return false;
 
             var waitQueue = task.CommonKernel.RentAsyncWaitQueue();
+            var active = 1;
             IDisposable? registration = null;
             try
             {
-                registration =
-                    _registerWaitHandle(file, dispatcher, () => DispatchSignal(waitQueue, dispatcher), events);
+                Action callback = () =>
+                {
+                    if (Volatile.Read(ref active) == 0)
+                        return;
+                    if (!dispatcher.CanDispatch)
+                        throw new InvalidOperationException(
+                            "ReadinessWaiter callback requires an explicit dispatch-capable context.");
+                    dispatcher.Post(() =>
+                    {
+                        if (Volatile.Read(ref active) != 0)
+                            waitQueue.Signal();
+                    });
+                };
+
+                registration = _registerWaitHandle(file, dispatcher, callback, events);
 
                 if (registration == null)
                 {
@@ -45,24 +59,23 @@ internal sealed class ReadinessWaiter
                     continue;
                 }
 
+                // A readiness source may publish completion between the initial
+                // poll and waiter registration without retaining a callback for
+                // this generation. Recheck after registration before parking.
+                if ((_poll(file, events) & (events | terminal)) != 0)
+                    return true;
+
                 var result = await waitQueue.WaitInterruptiblyAsync(task);
                 if (result == AwaitResult.Interrupted)
                     return false;
             }
             finally
             {
+                Volatile.Write(ref active, 0);
                 registration?.Dispose();
                 task.CommonKernel.ReturnAsyncWaitQueue(waitQueue);
             }
         }
-    }
-
-    private static void DispatchSignal(AsyncWaitQueue queue, IReadyDispatcher dispatcher)
-    {
-        if (!dispatcher.CanDispatch)
-            throw new InvalidOperationException(
-                "ReadinessWaiter callback requires an explicit dispatch-capable context.");
-        dispatcher.Post(queue.Signal);
     }
 
     private bool WaitSynchronously(LinuxFile file, short events)
