@@ -72,7 +72,7 @@ thread. Measure host CPU cost separately from guest work.
 | 25 (async ioctl and SMP pool landed) | The host service owns queued async driver calls and each SMP lane has a dedicated thread | A guest exits while an ioctl remains pending. Tests exercise cancellation, saturation, partial startup, full four-worker capacity and teardown. Measure host CPU cost separately |
 | 26 (shared timer and signal state landed) | Native and Browser share the Rust timer wheel, timerfd state, signal queues, restart policy and exit epochs. The owner builds guest frames and wakes tasks. | [Lifecycle tests](../Fiberish.Tests/Core/SignalLifecycleTests.cs) cover stale signals after ID reuse. [Guest clock tests](../Fiberish.Tests/Syscalls/WaitSyscallTests.cs) check absolute deadlines immediately after wakeup. The [safe points guest](../tests/browser/smp/safe_points.py) checks timerfd order and counts. |
 | 27 (backing page retirement) | Protect backing pages across SMP execution and mapping changes with Rust reader epochs and per-address-space invalidation acknowledgments | [Lifetime tests](../Fiberish.Tests/Memory/MemoryLifetimeTests.cs) check unmap from sequence zero, fixed replacement, executable page discard, peer acknowledgment, fork and teardown. The safe points guest checks data and code reuse. |
-| 28 (independent completion within one submission) | Retire and resubmit eligible jobs without waiting for all lanes. Keep the final rendezvous while task roots, stop words and memory grants are shared across the submission. Removing the remaining routine barrier requires moving those resources to independently owned jobs. | Verify independent dispatch, idle wakeups, work stealing and urgent stop. Repeat the [live checkpoint test](../tests/snapshots/test_browser_smp_live_checkpoint.py) at 2 and 4 vCPUs after integrating the dispatch changes. |
+| 28 (independent completion and AArch64 renewal) | Keep eligible compute tasks running across budget exits without a routine all-lane rendezvous. Drain before changing shared grants, handling owner services or checkpointing. | Verify same-generation progress, ready-lane fairness, urgent stop and [live checkpoint](../tests/snapshots/test_browser_smp_live_checkpoint.py) at 2 and 4 vCPUs. |
 
 Track task switches per owner visit, time spent waiting for peers and host
 service latency separately. Compare performance only against a separate
@@ -140,8 +140,10 @@ can still occupy the host. Binder keeps its checkpointable wait protocol.
 guest ioctl and hold its reply until a second guest exits.
 
 **Independent completion.** A [pool ticket](../Fiberish.Kernel/src/resident/pool/completion.rs)
-identifies the pool, lane and submission generation. The next submission
-requires consumption of the previous completion. A quiescence request
+identifies the pool, lane and submission generation. A lane needs its
+previous completion consumed before resubmission. Taking any ready
+completion rotates the search past that lane, including across bit 63.
+Taking a specific ticket leaves the cursor unchanged. A quiescence request
 closes admission while the owner drains outstanding tickets. Pool tests
 exercise retirement and resubmission with a held sibling. The [Browser
 probe](../tests/browser/smp/probe.cpp) drives the Rust adapter with
@@ -179,8 +181,9 @@ The mixed i386 owner still stops AArch64 peers before invoking a managed
 callback.
 
 Both adapters allow one active submission per pool. Mode 0 checks for
-one completion, mode 1 waits for one and mode 2 stops new dispatches
-and drains existing jobs. A Native inline lane can execute one step
+one completion, mode 1 waits for one, mode 2 stops new dispatches
+and drains existing jobs, and mode 3 waits for one with permission to
+renew that job. A Native inline lane can execute one step
 during a check. An invalid ticket or mode returns `-1` without releasing
 anything. Pending results `2` and `3` distinguish no progress from one
 retired job. Only failure `0` and success `1` permit releasing the buffers.
@@ -188,12 +191,30 @@ If an exception leaves a valid ticket outstanding, the owner requests an
 emergency drain. If the ABI cannot confirm that all workers have stopped
 using those resources, the host terminates to prevent unsafe reuse.
 
-The managed run queue still waits for the submission to drain before
-publishing effects or lending the same resources again. A later change
-must keep each job's task, CPU state, stop word and memory grants alive
-across owner visits and isolate shared mapping changes. Checkpoint,
-process teardown and changes to a shared address space still require
-explicit coordination.
+**Renewal.** The owner can grant mode 3 to a full AArch64 SMP cohort
+running one process and address space without a lease or futex plan.
+For a clean budget exit with positive work, Rust may issue one new ticket
+for the same task on the same lane beyond the ordinary continuation
+limits. The CPU keeps its per-slice budget. Each call returns control to
+the owner. Once any lane retires without another ticket, only bounded
+continuations remain available in that submission.
+
+The owner checks for queued work, pending host operations, timers,
+interactive work, stop requests and run deadlines between completions.
+Browser also checks pending interrupts without consuming them or updating
+the JIT cache. Withdrawal triggers an urgent drain. Tracing, stepping,
+CPU time accounting and mixed-ISA execution keep their existing bounds.
+The scheduler drains before publishing managed effects, changing shared
+mappings, tearing down a process or capturing a checkpoint. Independent
+managed submissions with overlapping grants remain outside this protocol.
+
+The [Native pool test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)
+requires 32 consecutive advances under one generation. The [scheduler
+tests](../Fiberish.Tests/Core/NativeCpuRenewalTests.cs) cover deadline
+expiry, queued work and urgent ingress. The Browser probe holds a sibling
+while a fast lane completes at least 12 fresh jobs. The profile counter
+`renewal_advances` counts mode 3 calls returning pending progress. A call
+can retire a job without renewing it.
 
 **Execution boundary.** Implement one versioned slice request and result
 contract with target-specific CPU entry points. Include task identity,

@@ -133,7 +133,10 @@ python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp -
 
 - [托管调度器](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs) 复用 Native 的任务选择、地址空间同步和退出处理。AArch64 多核模式下，宿主 Worker 负责调度和驱动服务，通道 0 也使用独立的 pthread。[启动配置](../Podish.Browser/native/browser-smp.targets) 使用带指纹的原生模块 URL，按请求的 2 到 4 个 vCPU 预热等量的 Worker，每个线程预留 4 MiB 栈空间。单核和 i386 不创建 vCPU Worker。
 - 单 vCPU 直接执行普通时间片，不轮询并行轮次的停止标志。独占执行的 Wasm JIT 用普通访存，DMB 和 DSB 保留指令计数但不生成屏障。并行路径仍使用原子访存并交给解释器处理屏障。ISB 继续触发重新取指。
-- [执行池](../libfibercpu/src/browser_smp.cpp) 在发布工作及回收结果时用原子序列号交接。短暂自旋后使用 Wasm wait/notify。每通道每轮最多约 600 万条指令，每 16,384 条轮询停止标志和 IRQ 序列，每 32,768 条检查 2 ms 时间目标。单次编译或宿主调度可造成超时。命中 Rust 直接入口的普通返回继续执行本通道。回退、等待及需要交付唤醒时先停轮，只有调度线程能进入托管代码。SVC 已推进 PC，缺页和需要串行化的原子指令保持原 PC，在调度线程重试一次。
+- [执行池](../libfibercpu/src/browser_smp.cpp) 为每个工作项分配独立票据。每次进入 CPU 的指令预算是 600 万条，时间目标是 2 ms。执行期间会检查停止标志和 IRQ 序列。编译和宿主调度可能延长实际用时。
+- 同一地址空间的 AArch64 计算任务占满全部通道时，调度线程可通过 `Advance` 模式 3 等待一个完成事件，并允许原通道用新票据继续执行同一任务。每个任务仍受单次 CPU 预算约束。完成队列按通道轮转。只要一个通道退出且没有新任务接续，本次提交就不能再获得额外续跑许可。
+- 调度线程在两次授权之间检查就绪任务、定时器、运行期限和宿主工作。`X86_BrowserRenewalPending` 只读取中断和 JIT 状态，保留 IRQ 供外层调度循环消费。需要处理紧急工作时，调度线程设置停止标志并用模式 2 等待剩余任务全部退出，然后才能运行托管回调或修改共享映射。SVC 已推进 PC，缺页和需要串行化的原子指令保持原 PC，在调度线程重试一次。
+- `[browser-smp]` 中的 `renewal_advances` 记录模式 3 取回一个结果后仍有任务在途的次数。[Chromium 探针](../tests/browser/smp/probe.cpp) 另用阻塞通道和独立执行计数验证同一提交内的实际续跑。
 - [Wasm JIT](../libfibercpu/src/jit/arm_direct_jit.cpp) 按地址空间和执行通道隔离块缓存。每个 Worker 首次编译时按 `WasmJitBatchSlots` 在自己的函数表上保留动态槽，同步安装热点块。未指定时每通道 1,024 个槽，[Android 设备策略](../spec/android/device-v1.json) 指定 4,096。显式设置需启用 `WasmJitBatch=1`，范围为 256 到 32,768。此设置不改变 JS 模块 LRU 容量。清除映射、回收缓存和销毁线程池时解除块与槽的关联。并行路径不共享动态表索引，不使用单线程异步批量安装。Linux 使用 region，Android 沿用设备策略的 exact 配置。
 - [Android 启动离线块](../libfibercpu/src/jit/arm_linked_block_cache.cpp) 在构建时用 `--android-boot-block-cache` 链接 8,000 个处理函数。各通道独立检查可执行页、指令和解码槽布局，命中后直接写入本通道的块入口，不占用动态 JIT 槽。未命中时沿用热点编译。共享模式下的访存使用 `SharedFast`，探测失败后从当前指令进入通用访存路径。单核沿用 `Direct`。
 - [访存代码生成](../libfibercpu/src/jit/arm_wasm_builder.cpp) 校验 39 位地址、TLB、权限、对齐和整段页边界。并行快路径使用 1/2/4/8 字节 Wasm 原子操作，普通 128 位向量分段传输。慢路径处理非对齐和跨页访问。不满足对齐要求的原子操作交回调度线程。模式切换会清理不兼容的 TLB 标签。
