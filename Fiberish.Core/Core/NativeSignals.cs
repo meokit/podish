@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Collections;
 using System.Runtime.InteropServices;
 using Fiberish.Native;
@@ -60,7 +59,44 @@ internal struct NativeSignalInfo
     };
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeSignalTarget
+{
+    internal int Tid, Leader, Prefers, Ignored, Blocked;
+}
+
 internal enum SignalSelection { Visible, Deliver, Interrupt, SignalFd }
+
+internal static class NativeSignalRules
+{
+    private const string Lib = NativeKernel.Library;
+
+    internal static bool NeverRestart(uint syscall, uint arg1, uint arg2, bool socketTimeout) =>
+        fk_signal_never_restart(syscall, arg1, arg2, socketTimeout ? 1 : 0) != 0;
+
+    internal static bool StopInterrupts(uint syscall, uint arg1, bool socketTimeout) =>
+        fk_signal_stop_interrupts(syscall, arg1, socketTimeout ? 1 : 0) != 0;
+
+    internal static int RestartDecision(int result, ulong handler, uint flags, bool neverRestart) =>
+        fk_signal_restart_decision(result, handler, flags, neverRestart ? 1 : 0);
+
+    internal static bool PtraceRestart(int signal, ulong handler, uint flags, int result,
+        bool neverRestart, bool isStop, bool stopInterrupts) =>
+        fk_signal_ptrace_restart(signal, handler, flags, result, neverRestart ? 1 : 0,
+            isStop ? 1 : 0, stopInterrupts ? 1 : 0) != 0;
+
+    internal static int DefaultAction(int sig) => fk_signal_default_action(sig);
+
+    internal static unsafe int SelectTarget(NativeSignalTarget* candidates, int count) =>
+        fk_signal_select_target(candidates, (nuint)count);
+
+    [DllImport(Lib)] private static extern int fk_signal_never_restart(uint syscall, uint arg1, uint arg2, int socketTimeout);
+    [DllImport(Lib)] private static extern int fk_signal_stop_interrupts(uint syscall, uint arg1, int socketTimeout);
+    [DllImport(Lib)] private static extern int fk_signal_restart_decision(int result, ulong handler, uint flags, int neverRestart);
+    [DllImport(Lib)] private static extern int fk_signal_ptrace_restart(int signal, ulong handler, uint flags, int result, int neverRestart, int isStop, int stopInterrupts);
+    [DllImport(Lib)] private static extern int fk_signal_default_action(int sig);
+    [DllImport(Lib)] private static extern unsafe int fk_signal_select_target(NativeSignalTarget* candidates, nuint count);
+}
 
 public sealed class NativeSignalQueue
 {
@@ -79,6 +115,7 @@ public sealed class NativeSignalQueue
 
     internal void Enqueue(SigInfo info) => fk_signal_enqueue(_state, new NativeSignalInfo(info));
     internal SigInfo? Dequeue(int sig) => fk_signal_take(_state, sig, out var info) != 0 ? info.ToManaged() : null;
+    internal void Clear() => fk_signal_set_pending(_state, 0);
     internal ulong Visible(Process process, SignalSelection mode, ulong filter = ulong.MaxValue) =>
         fk_signal_visible(_state, process.PendingProcessSignalQueue._state, mode, filter);
 
@@ -169,15 +206,3 @@ public sealed class NativeSignalQueue
     [DllImport(Lib)] private static extern ulong fk_signal_visible(Handle task, Handle process, SignalSelection mode, ulong filter);
     [DllImport(Lib)] private static extern int fk_signal_select(Handle task, Handle process, SignalSelection mode, ulong filter, out NativeSignalInfo info);
 }
-#else
-using Fiberish.Core.Utils;
-using Fiberish.Native;
-
-namespace Fiberish.Core;
-
-internal static class SignalQueueExtensions
-{
-    internal static SigInfo[] Snapshot(this Locked<List<SigInfo>> queue) => queue.Lock(q => q.ToArray());
-    internal static void Restore(this Locked<List<SigInfo>> queue, IEnumerable<SigInfo> items) => queue.Lock(q => q.AddRange(items));
-}
-#endif

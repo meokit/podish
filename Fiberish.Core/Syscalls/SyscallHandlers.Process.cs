@@ -48,6 +48,7 @@ public partial class SyscallManager
 
             task.Exited = true;
             task.ExitStatus = exitCode;
+            task.CommonKernel.BeginThreadGroupExit(task, exitCode);
             FinalizeProcessExit(task, exitCode, false, 0, false);
         }
 

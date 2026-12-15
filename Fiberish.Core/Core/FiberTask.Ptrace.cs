@@ -127,14 +127,9 @@ public partial class FiberTask
         // A tracer may suppress or replace the signal, or set a different return value.
         var currentResult = CPU.IsAArch64 ? (long)CPU.ReturnValue : (int)CPU.ReturnValue;
         if (currentResult != result || CPU.InstructionPointer != SyscallEip + (CPU.IsAArch64 ? 4UL : 2UL)) return;
-        var restart = signal == 0 || action.Handler <= 1 ||
-                      result == -(int)Errno.ERESTARTNOINTR ||
-                      (result == -(int)Errno.ERESTARTSYS && (action.Flags & LinuxConstants.SA_RESTART) != 0);
-
-        if ((action.Handler > 1 && IsSyscallNeverRestart(this, SyscallNr, SyscallArg1, SyscallArg2)) ||
-            (IsStopSignal(signal) && IsSyscallInterruptedByStopSignal(this, SyscallNr, SyscallArg1)))
-            restart = false;
-
+        var restart = NativeSignalRules.PtraceRestart(signal, action.Handler, action.Flags, (int)result,
+            action.Handler > 1 && IsSyscallNeverRestart(this, SyscallNr, SyscallArg1, SyscallArg2),
+            IsStopSignal(signal), IsSyscallInterruptedByStopSignal(this, SyscallNr, SyscallArg1));
         if (restart)
         {
             CPU.InstructionPointer = SyscallEip;

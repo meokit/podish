@@ -69,6 +69,18 @@ internal sealed class NativeRegistry<T> where T : class
             if (value != null) yield return (id, value);
     }
 
+    public (int Id, T Value)[] Snapshot()
+    {
+        lock (_gate)
+        {
+            var items = new List<(int, T)>(Count);
+            foreach (var (id, value) in _roots)
+                if (value != null)
+                    items.Add((id, value));
+            return items.ToArray();
+        }
+    }
+
     public ValueView Values => new(_roots);
     public readonly struct ValueView((int Id, T? Value)[] roots) : IEnumerable<T>
     {

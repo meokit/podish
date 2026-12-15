@@ -319,6 +319,195 @@ extern "C" fn fk_signal_select(
     }
     0
 }
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct TargetCandidate {
+    tid: i32,
+    leader: i32,
+    prefers: i32,
+    ignored: i32,
+    blocked: i32,
+}
+
+// Select the thread most likely to consume a process-directed signal. The
+// caller supplies live task state; the ranking stays shared across Native and
+// Browser and matches the previous scheduler policy:
+// waiting leader, waiting peer, eligible leader, eligible peer, leader, peer.
+#[no_mangle]
+unsafe extern "C" fn fk_signal_select_target(
+    candidates: *const TargetCandidate,
+    count: usize,
+) -> i32 {
+    if candidates.is_null() || count == 0 {
+        return -1;
+    }
+    let candidates = unsafe { std::slice::from_raw_parts(candidates, count) };
+    let (mut wait_leader, mut wait_peer) = (-1i32, -1i32);
+    let (mut eligible_leader, mut eligible_peer) = (-1i32, -1i32);
+    let (mut leader, mut fallback) = (-1i32, -1i32);
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.tid <= 0 {
+            continue;
+        }
+        let index = index as i32;
+        if fallback < 0 {
+            fallback = index;
+        }
+        let is_leader = candidate.leader != 0;
+        if is_leader {
+            leader = index;
+        }
+        if candidate.prefers != 0 {
+            if is_leader {
+                wait_leader = index;
+            } else if wait_peer < 0 {
+                wait_peer = index;
+            }
+        }
+        if candidate.ignored == 0 && candidate.blocked == 0 {
+            if is_leader {
+                eligible_leader = index;
+            } else if eligible_peer < 0 {
+                eligible_peer = index;
+            }
+        }
+    }
+    [
+        wait_leader,
+        wait_peer,
+        eligible_leader,
+        eligible_peer,
+        leader,
+        fallback,
+    ]
+    .into_iter()
+    .find(|&index| index >= 0)
+    .unwrap_or(-1)
+}
+
+const SIG_IGN: u64 = 1;
+const DEFAULT_IGNORE: i32 = 0;
+const DEFAULT_TERMINATE: i32 = 1;
+const DEFAULT_CORE: i32 = 2;
+const DEFAULT_STOP: i32 = 3;
+const DEFAULT_CONTINUE: i32 = 4;
+
+#[no_mangle]
+extern "C" fn fk_signal_default_action(sig: i32) -> i32 {
+    match sig {
+        17 | 23 | 28 => DEFAULT_IGNORE,
+        19..=22 => DEFAULT_STOP,
+        18 => DEFAULT_CONTINUE,
+        3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31 => DEFAULT_CORE,
+        _ => DEFAULT_TERMINATE,
+    }
+}
+
+const SA_RESTART: u32 = 0x1000_0000;
+const ERESTARTSYS: i32 = 512;
+const ERESTARTNOINTR: i32 = 513;
+const ERESTARTNOHAND: i32 = 514;
+const ERESTART_RESTARTBLOCK: i32 = 516;
+
+const FUTEX_WAIT: u32 = 0;
+const FUTEX_WAIT_BITSET: u32 = 9;
+const FUTEX_WAIT_REQUEUE_PI: u32 = 11;
+const IPC: u32 = 117;
+const SEMOP: u32 = 1;
+const SEMTIMEDOP: u32 = 4;
+
+fn semaphore_wait(syscall: u32, arg1: u32) -> bool {
+    syscall == 420 || syscall == IPC && matches!(arg1 & 0xffff, SEMOP | SEMTIMEDOP)
+}
+
+// Linux syscalls that never restart even when the handler has SA_RESTART.
+#[no_mangle]
+extern "C" fn fk_signal_never_restart(
+    syscall: u32,
+    arg1: u32,
+    arg2: u32,
+    socket_timeout: i32,
+) -> i32 {
+    let futex_wait = matches!(syscall, 240 | 422)
+        && matches!(
+            arg2 & 0x7f,
+            FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI
+        );
+    i32::from(
+        matches!(
+            syscall,
+            29 | 179 | 162 | 267 | 256 | 319 | 441 | 309 | 414 | 308 | 413 | 168 | 82 | 142
+        ) || futex_wait
+            || semaphore_wait(syscall, arg1)
+            || socket_timeout != 0,
+    )
+}
+
+#[no_mangle]
+extern "C" fn fk_signal_stop_interrupts(syscall: u32, arg1: u32, socket_timeout: i32) -> i32 {
+    i32::from(
+        matches!(syscall, 256 | 319 | 441) || semaphore_wait(syscall, arg1) || socket_timeout != 0,
+    )
+}
+
+const RESTART_NONE: i32 = 0;
+const RESTART_HANDLER: i32 = 1;
+const RESTART_INTERRUPT_HANDLER: i32 = 2;
+const RESTART_NO_HANDLER: i32 = 3;
+
+// Decide how an interrupted syscall resumes once a signal is selected.
+#[no_mangle]
+extern "C" fn fk_signal_restart_decision(
+    result: i32,
+    handler: u64,
+    flags: u32,
+    never_restart: i32,
+) -> i32 {
+    let code = result.checked_neg().unwrap_or(0);
+    if !matches!(
+        code,
+        ERESTARTSYS | ERESTARTNOINTR | ERESTARTNOHAND | ERESTART_RESTARTBLOCK
+    ) {
+        return RESTART_NONE;
+    }
+    if handler <= SIG_IGN {
+        return RESTART_NO_HANDLER;
+    }
+    let restart = if code == ERESTARTNOINTR {
+        true
+    } else if matches!(code, ERESTARTNOHAND | ERESTART_RESTARTBLOCK) {
+        false
+    } else {
+        flags & SA_RESTART != 0
+    };
+    if restart && never_restart == 0 {
+        RESTART_HANDLER
+    } else {
+        RESTART_INTERRUPT_HANDLER
+    }
+}
+
+// Restart decision for a syscall stop visible to ptrace.
+#[no_mangle]
+extern "C" fn fk_signal_ptrace_restart(
+    signal: i32,
+    handler: u64,
+    flags: u32,
+    result: i32,
+    never_restart: i32,
+    is_stop: i32,
+    stop_interrupts: i32,
+) -> i32 {
+    let code = result.checked_neg().unwrap_or(0);
+    let mut restart = signal == 0
+        || handler <= SIG_IGN
+        || code == ERESTARTNOINTR
+        || (code == ERESTARTSYS && flags & SA_RESTART != 0);
+    if (handler > SIG_IGN && never_restart != 0) || (is_stop != 0 && stop_interrupts != 0) {
+        restart = false;
+    }
+    i32::from(restart)
+}
 
 #[cfg(test)]
 mod tests {
@@ -441,5 +630,104 @@ mod tests {
         });
         all.sort_unstable();
         assert_eq!(all, (0..1024).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn target_selection_preserves_wait_eligibility_and_leader_precedence() {
+        use super::*;
+        let candidate = |tid, leader, prefers, ignored, blocked| TargetCandidate {
+            tid,
+            leader,
+            prefers,
+            ignored,
+            blocked,
+        };
+        let select = |items: &[TargetCandidate]| unsafe {
+            fk_signal_select_target(items.as_ptr(), items.len())
+        };
+        assert_eq!(
+            select(&[candidate(10, 1, 0, 0, 0), candidate(11, 0, 0, 0, 0)]),
+            0
+        );
+        assert_eq!(
+            select(&[candidate(10, 1, 0, 1, 0), candidate(11, 0, 0, 0, 0)]),
+            1
+        );
+        assert_eq!(
+            select(&[
+                candidate(10, 1, 0, 0, 1),
+                candidate(11, 0, 1, 0, 0),
+                candidate(12, 0, 0, 0, 0),
+            ]),
+            1
+        );
+        assert_eq!(
+            select(&[
+                candidate(10, 1, 0, 1, 1),
+                candidate(11, 0, 1, 0, 0),
+                candidate(12, 1, 1, 0, 0),
+            ]),
+            2
+        );
+        assert_eq!(select(&[]), -1);
+    }
+
+    #[test]
+    fn restart_policy_matches_linux_lists_and_handler_flags() {
+        use super::*;
+        assert_eq!(fk_signal_never_restart(162, 0, 0, 0), 1);
+        assert_eq!(fk_signal_never_restart(422, 0, FUTEX_WAIT, 0), 1);
+        assert_eq!(fk_signal_never_restart(422, 0, 1, 0), 0);
+        assert_eq!(fk_signal_never_restart(117, SEMOP & 0xffff, 0, 0), 1);
+        assert_eq!(fk_signal_never_restart(117, 9, 0, 0), 0);
+        assert_eq!(fk_signal_never_restart(0, 0, 0, 1), 1);
+        assert_eq!(fk_signal_stop_interrupts(256, 0, 0), 1);
+        assert_eq!(fk_signal_stop_interrupts(29, 0, 0), 0);
+
+        let handler = 0x1000_0000_0000_u64;
+        assert_eq!(
+            fk_signal_restart_decision(-ERESTARTSYS, handler, SA_RESTART, 0),
+            RESTART_HANDLER
+        );
+        assert_eq!(
+            fk_signal_restart_decision(-ERESTARTSYS, handler, 0, 0),
+            RESTART_INTERRUPT_HANDLER
+        );
+        assert_eq!(
+            fk_signal_restart_decision(-ERESTARTNOINTR, handler, 0, 1),
+            RESTART_INTERRUPT_HANDLER
+        );
+        assert_eq!(
+            fk_signal_restart_decision(-ERESTARTNOHAND, handler, SA_RESTART, 0),
+            RESTART_INTERRUPT_HANDLER
+        );
+        assert_eq!(
+            fk_signal_restart_decision(-ERESTART_RESTARTBLOCK, handler, SA_RESTART, 0),
+            RESTART_INTERRUPT_HANDLER
+        );
+        assert_eq!(
+            fk_signal_restart_decision(-ERESTARTSYS, 0, SA_RESTART, 0),
+            RESTART_NO_HANDLER
+        );
+        assert_eq!(
+            fk_signal_restart_decision(-4, handler, SA_RESTART, 0),
+            RESTART_NONE
+        );
+        assert_eq!(
+            fk_signal_ptrace_restart(0, 0, 0, -ERESTARTNOHAND, 0, 0, 0),
+            1
+        );
+        assert_eq!(
+            fk_signal_ptrace_restart(2, handler, SA_RESTART, -ERESTARTSYS, 0, 0, 0),
+            1
+        );
+        assert_eq!(
+            fk_signal_ptrace_restart(2, handler, SA_RESTART, -ERESTARTSYS, 1, 0, 0),
+            0
+        );
+        assert_eq!(
+            fk_signal_ptrace_restart(19, handler, SA_RESTART, -ERESTARTSYS, 0, 1, 1),
+            0
+        );
     }
 }

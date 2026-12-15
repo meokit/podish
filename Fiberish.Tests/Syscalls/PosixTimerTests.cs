@@ -264,9 +264,6 @@ public class PosixTimerTests
         Assert.Equal(0, setRc);
 
         env.Task.PendingSignals = 0;
-#if !FIBER_NATIVE_KERNEL
-        env.Task.PendingSignalQueue.Lock(q => q.Clear());
-#endif
 
         var timer = env.Process.PosixTimers[(int)timerId];
         timer.ActiveTimer!.Callback!();

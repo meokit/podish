@@ -49,7 +49,11 @@ public partial class KernelScheduler : IDisposable
         });
 
     // Process Management
+    private readonly NativeExitCoordinator _exit = new();
     private readonly NativeRegistry<Process> _processes = new();
+    // Scratch holds only integer candidate records. Selected tasks are looked
+    // up through the live registry so exits and retirement remain collectible.
+    private NativeSignalTarget[] _signalTargets = [];
 
     private readonly NativeReadyQueue _runQueue = new();
     // Before Run binds the owner, several producers may all observe
@@ -142,6 +146,7 @@ public partial class KernelScheduler : IDisposable
         _runQueue.Dispose();
         _preciseWait.Dispose();
         _wakeSignal.Dispose();
+        _exit.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -299,16 +304,56 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         p.BindScheduler(this);
+        if (p.LifecycleEpoch == 0 || !_exit.GroupValid(p.TGID, p.LifecycleEpoch))
+            p.LifecycleEpoch = _exit.RegisterGroup(p.TGID);
         _processes[p.TGID] = p;
     }
 
     public void RegisterTask(FiberTask t)
     {
         AssertSchedulerThread();
-        _tasks[t.TID] = t;
-
-        ScheduleLocal(t);
+        _ = TryRegisterTask(t);
     }
+
+    internal bool TryRegisterTask(FiberTask t)
+    {
+        AssertSchedulerThread();
+        var process = t.Process;
+        if (t.Exited || t.IsRetiring || t.Status == FiberTaskStatus.Terminated ||
+            process.TGID <= 0 || t.TID <= 0 || t.PID != process.TGID)
+            return false;
+        if (_tasks.TryGetValue(t.TID, out var existing) && !ReferenceEquals(existing, t))
+            return false;
+        var groupEpoch = process.LifecycleEpoch;
+        if (groupEpoch == 0)
+        {
+            // Unregistered test processes allocate or join a live group once.
+            groupEpoch = _exit.EnsureGroup(process.TGID);
+            if (groupEpoch == 0)
+                return false;
+        }
+        else if (!_exit.GroupValid(process.TGID, groupEpoch))
+        {
+            // Never rebind a stale process to a recycled group or reopen it.
+            return false;
+        }
+
+        var epoch = _exit.RegisterTask(t.TID, process.TGID, groupEpoch);
+        if (epoch == 0)
+            return false;
+
+        process.LifecycleEpoch = groupEpoch;
+        t.LifecycleEpoch = epoch;
+        _tasks[t.TID] = t;
+        ScheduleLocal(t);
+        return true;
+    }
+
+    internal bool ValidateProcessLifecycle(Process process) =>
+        process.LifecycleEpoch != 0 && _exit.GroupValid(process.TGID, process.LifecycleEpoch);
+
+    internal bool ValidateTaskLifecycle(FiberTask task) =>
+        task.LifecycleEpoch != 0 && _exit.TaskValid(task.TID, task.LifecycleEpoch);
 
     public Process? GetProcess(int pid)
     {
@@ -394,6 +439,12 @@ public partial class KernelScheduler : IDisposable
     public bool UnregisterProcess(int pid)
     {
         AssertSchedulerThread();
+        if (_processes.TryGetValue(pid, out var process))
+        {
+            if (process.LifecycleEpoch != 0)
+                _exit.CloseGroup(pid, process.LifecycleEpoch);
+            process.ClearPendingProcessSignals();
+        }
         return _processes.Remove(pid);
     }
 
@@ -461,9 +512,40 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         var tasksToRemove = _tasks.Values.Where(t => t.PID == pid).ToList();
-        foreach (var task in tasksToRemove) RemoveRegisteredTask(task.TID);
+        _processes.TryGetValue(pid, out var process);
+        if (process != null)
+        {
+            if (process.LifecycleEpoch != 0)
+                _exit.CloseGroup(pid, process.LifecycleEpoch);
+            process.ClearPendingProcessSignals();
+        }
+        foreach (var task in tasksToRemove)
+        {
+            task.Exited = true;
+            if (process != null && process.State is ProcessState.Zombie or ProcessState.Dead)
+                task.ExitStatus = process.ExitStatus;
+            task.DiscardPendingSignals();
+            RemoveRegisteredTask(task.TID);
+        }
 
         foreach (var task in tasksToRemove) ReleaseDetachedTask(task);
+    }
+
+    // Terminal guard for exit_group and fatal signals: close the whole group
+    // and every member before cleanup side effects can interleave with ingress.
+    internal void BeginThreadGroupExit(FiberTask task, int exitCode)
+    {
+        AssertSchedulerThread();
+        var process = task.Process;
+        if (process.LifecycleEpoch != 0)
+            _exit.CloseGroup(process.TGID, process.LifecycleEpoch);
+        process.ClearPendingProcessSignals();
+        foreach (var thread in process.Threads)
+        {
+            thread.Exited = true;
+            thread.ExitStatus = exitCode;
+            thread.DiscardPendingSignals();
+        }
     }
 
     /// <summary>
@@ -507,6 +589,10 @@ public partial class KernelScheduler : IDisposable
 
     private void ReleaseDetachedTask(FiberTask task)
     {
+        task.Exited = true;
+        if (task.LifecycleEpoch != 0)
+            _exit.CloseTask(task.TID, task.LifecycleEpoch);
+        task.DiscardPendingSignals();
         task.EndGuestCpuAccounting();
         var cpu = task.SnapshotThreadCpuTime();
         // The task's slices are already in the live bucket; move them to the exited bucket.
@@ -1801,19 +1887,55 @@ public partial class KernelScheduler : IDisposable
 
     public void SignalProcessGroupFromAnyThread(int pgid, int signal)
     {
-        RunSignalIngress(() => { _ = SignalProcessGroupWithCount(pgid, signal); }, signal);
+        // Capture group members and their process epochs at post time. A
+        // delayed ingress must not retarget a recycled process that later joins
+        // the same PGID.
+        var targets = new List<(Process Process, ulong Epoch)>();
+        foreach (var (_, process) in _processes.Snapshot())
+            if (process.PGID == pgid && process.LifecycleEpoch != 0)
+                targets.Add((process, process.LifecycleEpoch));
+        if (targets.Count == 0) return;
+
+        RunSignalIngress(() =>
+        {
+            foreach (var (process, epoch) in targets)
+            {
+                if (!_exit.GroupValid(process.TGID, epoch) ||
+                    process.LifecycleEpoch != epoch ||
+                    !_processes.TryGetValue(process.TGID, out var live) ||
+                    !ReferenceEquals(live, process))
+                    continue;
+                _ = PostProcessSignalInfo(process, new SigInfo { Signo = signal, Code = 0 });
+            }
+        }, signal);
     }
 
     // Host controllers may post before the scheduler thread is bound. Keep
-    // signal application on the owner even during the startup window.
+    // signal application on the owner even during the startup window. The
+    // captured epoch rejects a queued signal after its task or process exits
+    // and its TID/TGID is reused.
     public void QueueProcessSignal(int pid, int signal)
     {
-        EnqueueContinuation(() => { _ = SignalProcess(pid, signal); }, null, IsUrgentHostSignal(signal));
+        var epoch = _exit.GroupEpoch(pid);
+        if (epoch == 0) return;
+        EnqueueContinuation(() =>
+        {
+            if (!_exit.GroupValid(pid, epoch) ||
+                !_processes.TryGetValue(pid, out var process) || process.LifecycleEpoch != epoch)
+                return;
+            _ = SignalProcess(pid, signal);
+        }, null, IsUrgentHostSignal(signal));
     }
 
     public void QueueTaskSignal(FiberTask task, int signal)
     {
-        EnqueueContinuation(() => task.PostSignal(signal), task, IsUrgentHostSignal(signal));
+        var epoch = task.LifecycleEpoch;
+        if (epoch == 0) return;
+        EnqueueContinuation(() =>
+        {
+            if (task.Exited || task.IsRetiring || !_exit.TaskValid(task.TID, epoch)) return;
+            task.PostSignal(signal);
+        }, task, IsUrgentHostSignal(signal));
     }
 
     public int SignalProcessGroupWithCount(int pgid, int signal)
@@ -1832,6 +1954,7 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         if (!_processes.TryGetValue(pid, out var proc)) return false;
+        if (!ValidateProcessLifecycle(proc)) return false;
 
         if (EngineInitReaperEnabled && pid == InitPid && SelectSignalWakeTarget(proc, signal) == null)
             return ForwardSignalFromEngineInit(signal) > 0;
@@ -1850,6 +1973,7 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         if (!_processes.TryGetValue(pid, out var proc)) return false;
+        if (!ValidateProcessLifecycle(proc)) return false;
 
         if (EngineInitReaperEnabled && pid == InitPid && SelectSignalWakeTarget(proc, signal) == null)
             return ForwardSignalFromEngineInit(signal) > 0;
@@ -1866,6 +1990,9 @@ public partial class KernelScheduler : IDisposable
     {
         var signal = info.Signo;
         if (signal < 1 || signal > 64) return false;
+        if (!ValidateProcessLifecycle(process) ||
+            process.State is ProcessState.Zombie or ProcessState.Dead)
+            return false;
 
         if (signal != (int)Signal.SIGKILL && signal != (int)Signal.SIGSTOP)
         {
@@ -1876,7 +2003,7 @@ public partial class KernelScheduler : IDisposable
             }
             else
             {
-                ignored = signal is (int)Signal.SIGCHLD or (int)Signal.SIGURG or (int)Signal.SIGWINCH;
+                ignored = NativeSignalRules.DefaultAction(signal) == 0;
             }
 
             // A blocked ignored signal remains waitable through sigwaitinfo.
@@ -1893,40 +2020,48 @@ public partial class KernelScheduler : IDisposable
         return true;
     }
 
-    private static FiberTask? SelectSignalWakeTarget(Process process, int signal)
+    private FiberTask? SelectSignalWakeTarget(Process process, int signal)
     {
-        FiberTask? signalWaitLeader = null;
-        FiberTask? signalWaitEligible = null;
-        FiberTask? leader = null;
-        FiberTask? eligibleLeader = null;
-        FiberTask? eligible = null;
-        FiberTask? fallback = null;
-
+        var count = 0;
         foreach (var task in process.Threads)
         {
-            if (task.Status == FiberTaskStatus.Terminated || task.Exited) continue;
-
-            if (fallback == null) fallback = task;
-            if (task.TID == process.TGID) leader = task;
-
-            if (task.PrefersSignalWake(signal))
+            if (task.Status == FiberTaskStatus.Terminated || task.Exited ||
+                !ValidateTaskLifecycle(task))
+                continue;
+            if (_signalTargets.Length == count)
             {
-                if (task.TID == process.TGID)
-                    signalWaitLeader = task;
-                else if (signalWaitEligible == null)
-                    signalWaitEligible = task;
+                var size = Math.Max(8, count * 2);
+                Array.Resize(ref _signalTargets, size);
             }
-
-            if (!task.IsSignalIgnoredOrBlocked(signal))
+            var unmaskable = signal is (int)Signal.SIGKILL or (int)Signal.SIGSTOP;
+            var valid = signal is >= 1 and <= 64;
+            var blocked = valid && !unmaskable &&
+                          (task.SignalMask & (1UL << (signal - 1))) != 0;
+            _signalTargets[count] = new NativeSignalTarget
             {
-                if (task.TID == process.TGID)
-                    eligibleLeader ??= task;
-                else
-                    eligible ??= task;
-            }
+                Tid = task.TID,
+                Leader = task.TID == process.TGID ? 1 : 0,
+                Prefers = task.PrefersSignalWake(signal) ? 1 : 0,
+                Ignored = task.IsSignalIgnored(signal) ? 1 : 0,
+                Blocked = blocked ? 1 : 0,
+            };
+            count++;
         }
-
-        return signalWaitLeader ?? signalWaitEligible ?? eligibleLeader ?? eligible ?? leader ?? fallback;
+        if (count == 0) return null;
+        int index;
+        unsafe
+        {
+            fixed (NativeSignalTarget* candidates = _signalTargets)
+                index = NativeSignalRules.SelectTarget(candidates, count);
+        }
+        if (index < 0 || index >= count) return null;
+        var tid = _signalTargets[index].Tid;
+        var selected = GetTask(tid);
+        if (selected == null || !ReferenceEquals(selected.Process, process) ||
+            selected.TID != tid || selected.Exited ||
+            selected.Status == FiberTaskStatus.Terminated || !ValidateTaskLifecycle(selected))
+            return null;
+        return selected;
     }
 
     public int SignalAllProcesses(int signal, int? excludePid = null, bool skipInit = true)
@@ -1969,21 +2104,37 @@ public partial class KernelScheduler : IDisposable
 
     public void SignalTaskFromAnyThread(int tid, int signal)
     {
+        var epoch = _exit.TaskEpoch(tid);
+        if (epoch == 0) return;
         RunSignalIngress(() =>
         {
+            if (!_exit.TaskValid(tid, epoch)) return;
             var task = GetTask(tid);
-            task?.PostSignal(signal);
+            if (task == null || task.LifecycleEpoch != epoch || task.Exited || task.IsRetiring) return;
+            task.PostSignal(signal);
         }, signal);
     }
 
     public void SignalTaskFromAnyThread(FiberTask task, int signal)
     {
-        RunSignalIngress(() => task.PostSignal(signal), signal, task);
+        var epoch = task.LifecycleEpoch;
+        if (epoch == 0) return;
+        RunSignalIngress(() =>
+        {
+            if (!_exit.TaskValid(task.TID, epoch) || task.Exited) return;
+            task.PostSignal(signal);
+        }, signal, task);
     }
 
     internal void PostSignalInfoFromAnyThread(FiberTask task, SigInfo info)
     {
-        RunSignalIngress(() => task.PostSignalInfoCore(info), info.Signo, task);
+        var epoch = task.LifecycleEpoch;
+        if (epoch == 0) return;
+        RunSignalIngress(() =>
+        {
+            if (!_exit.TaskValid(task.TID, epoch) || task.Exited) return;
+            task.PostSignalInfoCore(info);
+        }, info.Signo, task);
     }
 
     private void RunSignalIngress(Action action, int signal, FiberTask? context = null)

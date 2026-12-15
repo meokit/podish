@@ -101,6 +101,7 @@ public partial class Process
     // Event signaled when process state changes (exit, stop, continue)
     // Used by parent's wait4() to avoid busy-polling
     private AsyncWaitQueue? _stateChangeEvent;
+    private KernelScheduler? _signalScheduler;
 
     public Process(int tgid, VMAManager mem, SyscallManager syscalls, UTSNamespace? uts = null)
     {
@@ -243,7 +244,7 @@ public partial class Process
                                               ?? throw new InvalidOperationException(
                                                   $"Process {TGID} state-change queue is not bound to a scheduler.");
 
-#if FIBER_NATIVE_KERNEL
+    internal ulong LifecycleEpoch { get; set; }
     public NativeSignalQueue.Actions SignalActions { get; } = new();
     public NativeSignalQueue PendingProcessSignalQueue => SignalActions.Queue;
     public ulong PendingProcessSignals
@@ -251,11 +252,6 @@ public partial class Process
         get => PendingProcessSignalQueue.Pending;
         set => PendingProcessSignalQueue.Pending = value;
     }
-#else
-    public Dictionary<int, SigAction> SignalActions { get; } = [];
-    public ulong PendingProcessSignals { get; set; }
-    public Locked<List<SigInfo>> PendingProcessSignalQueue { get; } = new(new List<SigInfo>());
-#endif
     public long ExitedThreadsUserCpuTimeNs { get; private set; }
     public long ExitedThreadsSystemCpuTimeNs { get; private set; }
     private long _accumulatedLiveUserCpuNs;
@@ -275,120 +271,39 @@ public partial class Process
     internal void BindScheduler(KernelScheduler scheduler)
     {
         _stateChangeEvent ??= new AsyncWaitQueue(scheduler);
+        _signalScheduler = scheduler;
     }
 
     public bool EnqueueProcessSignal(SigInfo info)
     {
         var sig = info.Signo;
         if (sig < 1 || sig > 64) return false;
+        if (State is ProcessState.Zombie or ProcessState.Dead) return false;
+        if (_signalScheduler != null && !_signalScheduler.ValidateProcessLifecycle(this)) return false;
 
-#if FIBER_NATIVE_KERNEL
         info.QueueOwnerUid = UID;
         PendingProcessSignalQueue.Enqueue(info);
-#else
-        var mask = 1UL << (sig - 1);
-        PendingProcessSignals |= mask;
-
-        // kill(2) must still set the pending bit when allocation is limited.
-        // Such notifications coalesce and carry no allocated siginfo record.
-        if (info.PendingWithoutInfo) return true;
-        info.QueueOwnerUid = UID;
-
-        PendingProcessSignalQueue.Lock(q =>
-        {
-            if (sig < 32)
-                foreach (var queued in q)
-                    if (queued.Signo == sig)
-                        return;
-
-            q.Add(info);
-        });
-
-#endif
         return true;
     }
 
-    public SigInfo? DequeueProcessSignalUnsafe(int sig)
-    {
-#if FIBER_NATIVE_KERNEL
-        return PendingProcessSignalQueue.Dequeue(sig);
-#else
-        return PendingProcessSignalQueue.Lock(list =>
-        {
-            for (var i = 0; i < list.Count; i++)
-                if (list[i].Signo == sig)
-                {
-                    var info = list[i];
-                    list.RemoveAt(i);
+    public SigInfo? DequeueProcessSignalUnsafe(int sig) => PendingProcessSignalQueue.Dequeue(sig);
 
-                    if (sig >= 32)
-                    {
-                        var stillPending = false;
-                        foreach (var queued in list)
-                            if (queued.Signo == sig)
-                            {
-                                stillPending = true;
-                                break;
-                            }
-
-                        if (!stillPending) PendingProcessSignals &= ~(1UL << (sig - 1));
-                    }
-                    else
-                    {
-                        PendingProcessSignals &= ~(1UL << (sig - 1));
-                    }
-
-                    return (SigInfo?)info;
-                }
-
-            var mask = 1UL << (sig - 1);
-            if ((PendingProcessSignals & mask) != 0)
-            {
-                PendingProcessSignals &= ~mask;
-                return new SigInfo { Signo = sig, Code = 0 };
-            }
-
-            return null;
-        });
-#endif
-    }
-
-    public void ClearPendingProcessSignals()
-    {
-        PendingProcessSignals = 0;
-#if !FIBER_NATIVE_KERNEL
-        PendingProcessSignalQueue.Lock(q => q.Clear());
-#endif
-    }
+    public void ClearPendingProcessSignals() => PendingProcessSignalQueue.Clear();
 
     public int GetPendingSignalCount()
     {
-#if FIBER_NATIVE_KERNEL
         var count = PendingProcessSignalQueue.Count();
         foreach (var task in Threads)
             count += task.PendingSignalQueue.Count();
         return count;
-#else
-        var count = PendingProcessSignalQueue.Lock(q => q.Count);
-        foreach (var task in Threads)
-            count += task.PendingSignalQueue.Lock(q => q.Count);
-        return count;
-#endif
     }
 
     internal long GetPendingSignalCount(int uid)
     {
-#if FIBER_NATIVE_KERNEL
         long count = PendingProcessSignalQueue.Count(uid);
         foreach (var task in Threads)
             count += task.PendingSignalQueue.Count(uid);
         return count;
-#else
-        long count = PendingProcessSignalQueue.Lock(q => q.Count(info => info.QueueOwnerUid == uid));
-        foreach (var task in Threads)
-            count += task.PendingSignalQueue.Lock(q => q.Count(info => info.QueueOwnerUid == uid));
-        return count;
-#endif
     }
 
     public CpuTimeSnapshot GetSelfCpuTimeSnapshot()
@@ -778,17 +693,7 @@ public partial class Process
     {
         // Linux clears the parent-death signal in execve; it must be re-armed explicitly.
         ParentDeathSignal = 0;
-#if FIBER_NATIVE_KERNEL
         SignalActions.ResetForExec();
-#else
-        if (SignalActions.Count == 0) return;
-
-        foreach (var (sig, action) in SignalActions)
-            // Keep SIG_IGN; reset user handlers to default.
-            // Dictionary.Remove does not invalidate enumeration on modern .NET.
-            if (action.Handler > 1)
-                SignalActions.Remove(sig);
-#endif
     }
 
     public void CopyImageFrom(Process src)

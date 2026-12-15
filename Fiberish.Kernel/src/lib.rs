@@ -14,6 +14,7 @@ mod directory;
 mod epoll;
 #[cfg(not(target_arch = "wasm32"))]
 mod event;
+mod exit;
 mod fd;
 mod file;
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,7 +66,6 @@ mod restore_vfs;
 mod rmap;
 mod scheduler;
 mod shmem;
-#[cfg(not(target_arch = "wasm32"))]
 mod signal;
 mod silk_db;
 mod silk_metadata;

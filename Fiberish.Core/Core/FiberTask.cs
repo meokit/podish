@@ -101,20 +101,23 @@ public partial class FiberTask
         Process = process;
         CommonKernel = kernel;
         kernel.AssertSchedulerThread();
+        CPU = cpu;
+        AsyncScope = new FiberTaskAsyncScope(this);
+
+        if (!kernel.TryRegisterTask(this))
+        {
+            NativeState.Dispose();
+            throw new InvalidOperationException(
+                $"Task TID={tid} PID={process.TGID} registration rejected: invalid or stale lifecycle.");
+        }
+
         Process.BindScheduler(kernel);
         Process.Threads.Add(this);
         Process.Syscalls?.PtyManager.BindScheduler(kernel);
-
-        CPU = cpu;
         Process.Mem?.AddressSpaceHandle?.AttachEngine(CPU);
         CPU.Owner = this;
-        AsyncScope = new FiberTaskAsyncScope(this);
-
         Logger = kernel.LoggerFactory.CreateLogger($"Fiberish.Task.{TID}");
         CPU.LogHandler = EngineLogHandler;
-
-        kernel.RegisterTask(this);
-
         CPU.PageFaultResolver = HandlePageFault;
 
         CPU.InstallTaskInterruptHandler(HandleInterrupt);
@@ -126,6 +129,7 @@ public partial class FiberTask
     }
 
     internal NativeTask NativeState { get; }
+    internal ulong LifecycleEpoch { get; set; }
     public int TID => NativeState[NativeProcess.Field.TID];
     public int PID => NativeState[NativeProcess.Field.PID];
 #if FIBER_NATIVE_KERNEL
@@ -164,15 +168,9 @@ public partial class FiberTask
     }
 
     // Signal System
-#if FIBER_NATIVE_KERNEL
     public NativeSignalQueue PendingSignalQueue { get; } = new();
     public ulong SignalMask { get => PendingSignalQueue.Mask; set => PendingSignalQueue.Mask = value; }
     public ulong PendingSignals { get => PendingSignalQueue.Pending; set => PendingSignalQueue.Pending = value; }
-#else
-    public ulong SignalMask { get; set; }
-    public ulong PendingSignals { get; set; } // Thread-directed bitmask - Access should be synchronized
-    public Locked<List<SigInfo>> PendingSignalQueue { get; } = new(new List<SigInfo>());
-#endif
     public ulong AltStackSp { get; set; }
     public ulong AltStackSize { get; set; }
     public int AltStackFlags { get; set; } = LinuxConstants.SS_DISABLE;
@@ -794,6 +792,8 @@ public partial class FiberTask
         kernel?.AssertSchedulerThread();
         var sig = info.Signo;
         if (sig < 1 || sig > 64) return;
+        if (Exited || Status == FiberTaskStatus.Terminated || IsRetiring) return;
+        if (kernel != null && !kernel.ValidateTaskLifecycle(this)) return;
 
         Logger.LogInformationDeferred("[PostSignalInfo] Posting signal {Sig}", $"{sig}");
 
@@ -826,34 +826,8 @@ public partial class FiberTask
             }
 
             Logger.LogDebugDeferred("[PostSignalInfo] Setting PendingSignals to {1} from {2}", $"{PendingSignals | mask}{PendingSignals}");
-#if FIBER_NATIVE_KERNEL
             info.QueueOwnerUid = Process.UID;
             PendingSignalQueue.Enqueue(info);
-#else
-            PendingSignals |= mask;
-
-            info.QueueOwnerUid = Process.UID;
-            PendingSignalQueue.Lock(q =>
-            {
-                if (info.PendingWithoutInfo) return;
-                if (sig < 32)
-                {
-                    var found = false;
-                    foreach (var s in q)
-                        if (s.Signo == sig)
-                        {
-                            found = true;
-                            break;
-                        }
-
-                    if (!found) q.Add(info);
-                }
-                else
-                {
-                    q.Add(info);
-                }
-            });
-#endif
             // Check if we should interrupt syscall (inside lock for atomicity with PendingSignals)
             // SIGKILL(9) and SIGSTOP(19) cannot be blocked
 
@@ -929,7 +903,6 @@ public partial class FiberTask
             }
         }
 
-#if FIBER_NATIVE_KERNEL
         if (PendingSignalQueue.TryTake(Process, SignalSelection.Deliver, ulong.MaxValue, out var next))
         {
             if (PtraceSignalStop(next)) return;
@@ -942,166 +915,30 @@ public partial class FiberTask
             DeliverSignal(sig, disposition, found, oldMask, next);
             return;
         }
-#else
-        if ((PendingSignals | Process.PendingProcessSignals) == 0)
-        {
-            PtraceResolveInterruptedSyscall();
-            return;
-        }
-
-        for (var i = 1; i <= 64; i++)
-        {
-            var mask = 1UL << (i - 1);
-            SigAction action = default;
-            var hasAction = false;
-            ulong oldMask = 0;
-            PendingSignalTarget pendingTarget = default;
-
-            SigInfo dequeuedInfo = default;
-
-            using (EnterTaskStateScope())
-            {
-                if (((PendingSignals | Process.PendingProcessSignals) & mask) == 0) continue;
-
-                // Check blocked
-                if ((SignalMask & mask) != 0 && i != 9 && i != 19)
-                {
-                    Logger.LogDebugDeferred(
-                        "[CheckPendingSignals] Signal {Sig} is currently blocked by SignalMask (0x{Mask:X})", $"{i}{SignalMask}");
-                    continue;
-                }
-
-                // POP SIGNAL
-                var target = ResolvePendingTargetUnsafe(i);
-                if (!target.HasValue) continue;
-
-                pendingTarget = target.Value;
-                var nullableInfo = pendingTarget == PendingSignalTarget.Thread
-                    ? DequeueSignalUnsafe(i)
-                    : Process.DequeueProcessSignalUnsafe(i);
-                if (nullableInfo.HasValue)
-                {
-                    dequeuedInfo = nullableInfo.Value;
-                }
-                else
-                {
-                    // Fallback if queue desynced
-                    dequeuedInfo = new SigInfo { Signo = i, Code = 0 };
-                    if (pendingTarget == PendingSignalTarget.Thread)
-                        PendingSignals &= ~mask;
-                    else
-                        Process.PendingProcessSignals &= ~mask;
-                }
-
-                if (PtraceSignalStop(dequeuedInfo)) return;
-
-                oldMask = SignalMask;
-                hasAction = Process.SignalActions.TryGetValue(i, out action);
-                PtraceResolveInterruptedSyscall(i, action);
-
-                // ATOMIC MASKING: Apply mask before delivering to guest.
-                // This prevents reentrancy if another signal arrives during stack setup,
-                // while still honoring SA_RESETHAND one-shot semantics.
-                if (hasAction)
-                    ApplySignalHandlerEntryStateUnsafe(i, action, mask, "ProcessPendingSignals");
-            }
-
-            DeliverSignal(i, action, hasAction, oldMask, dequeuedInfo);
-            return; // Only one per slice
-        }
-#endif
         PtraceResolveInterruptedSyscall();
     }
 
     private void ApplySignalHandlerEntryStateUnsafe(int sig, SigAction action, ulong signalBit, string source)
     {
-#if FIBER_NATIVE_KERNEL
         PendingSignalQueue.Enter(Process, sig, action);
-#else
-        if (action.Handler <= 1) return;
-
-        if ((action.Flags & LinuxConstants.SA_RESETHAND) != 0)
-        {
-            // Linux keeps the remaining action metadata (notably SA_SIGINFO) when
-            // it resets only the handler on SA_RESETHAND.
-            Process.SignalActions[sig] = new SigAction
-            {
-                Handler = 0,
-                Flags = action.Flags,
-                Restorer = action.Restorer,
-                Mask = action.Mask
-            };
-            Logger.LogDebugDeferred("[{Source}] Reset handler for signal {Sig} to SIG_DFL due to SA_RESETHAND",
-                $"{source}{sig}");
-        }
-
-        var handlerMask = action.Mask;
-        var autoBlockSelf = (action.Flags & LinuxConstants.SA_NODEFER) == 0;
-        if (autoBlockSelf)
-            handlerMask |= signalBit;
-
-        Logger.LogDebugDeferred("[{Source}] Setting SignalMask to {Mask} from {SignalMask}",
-            $"{source}{SignalMask}{SignalMask | handlerMask}");
-        SignalMask |= handlerMask;
-#endif
     }
 
     public bool HasUnblockedPendingSignal()
     {
         using var scope = EnterTaskStateScope();
-#if FIBER_NATIVE_KERNEL
         return PendingSignalQueue.Visible(Process, SignalSelection.Deliver) != 0;
-#else
-        // SIGKILL (9) and SIGSTOP (19) are never blocked
-        var pending = PendingSignals | Process.PendingProcessSignals;
-        var unblocked = pending & ~SignalMask;
-        var hasUnmaskable = (pending & (1UL << 8)) != 0 || (pending & (1UL << 18)) != 0;
-        return unblocked != 0 || hasUnmaskable;
-#endif
     }
 
     public bool HasInterruptingPendingSignal()
     {
         using var scope = EnterTaskStateScope();
-#if FIBER_NATIVE_KERNEL
         return PendingSignalQueue.Visible(Process, SignalSelection.Interrupt) != 0;
-#else
-        var pending = PendingSignals | Process.PendingProcessSignals;
-        var unblocked = pending & ~SignalMask;
-
-        // SIGKILL/SIGSTOP are unmaskable.
-        var unmaskable = (1UL << ((int)Signal.SIGKILL - 1)) | (1UL << ((int)Signal.SIGSTOP - 1));
-        unblocked |= pending & unmaskable;
-
-        if (unblocked == 0) return false;
-
-        for (var sig = 1; sig <= 64; sig++)
-        {
-            var mask = 1UL << (sig - 1);
-            if ((unblocked & mask) == 0) continue;
-
-            if (Process.SignalActions.TryGetValue(sig, out var action))
-            {
-                if (action.Handler == 1) continue; // SIG_IGN
-                if (action.Handler == 0 && IsDefaultIgnoredSignal(sig)) continue;
-                return true;
-            }
-
-            if (!IsDefaultIgnoredSignal(sig)) return true;
-        }
-
-        return false;
-#endif
     }
 
     public ulong GetVisiblePendingSignals()
     {
         using var scope = EnterTaskStateScope();
-#if FIBER_NATIVE_KERNEL
         return PendingSignalQueue.Visible(Process, SignalSelection.Visible);
-#else
-        return PendingSignals | Process.PendingProcessSignals;
-#endif
     }
 
     public void DeferSignalMaskRestore(ulong oldMask)
@@ -1151,60 +988,17 @@ public partial class FiberTask
         return (SignalMask & (1UL << (sig - 1))) != 0;
     }
 
-    private static bool IsDefaultIgnoredSignal(int sig)
-    {
-        return sig == (int)Signal.SIGCHLD ||
-               sig == (int)Signal.SIGURG ||
-               sig == (int)Signal.SIGWINCH;
-    }
-
     /// <summary>
     ///     Must be called within task state scope to maintain atomic mask sync.
     /// </summary>
-    public SigInfo? DequeueSignalUnsafe(int sig)
+    public SigInfo? DequeueSignalUnsafe(int sig) => PendingSignalQueue.Dequeue(sig);
+
+    internal void DiscardPendingSignals()
     {
-#if FIBER_NATIVE_KERNEL
-        return PendingSignalQueue.Dequeue(sig);
-#else
-        return PendingSignalQueue.Lock(list =>
-        {
-            for (var i = 0; i < list.Count; i++)
-                if (list[i].Signo == sig)
-                {
-                    var info = list[i];
-                    list.RemoveAt(i);
-
-                    // Update PendingSignals mask if no more RT signals of this type
-                    if (sig >= 32)
-                    {
-                        var stillPending = false;
-                        foreach (var s in list)
-                            if (s.Signo == sig)
-                            {
-                                stillPending = true;
-                                break;
-                            }
-
-                        if (!stillPending) PendingSignals &= ~(1UL << (sig - 1));
-                    }
-                    else
-                    {
-                        PendingSignals &= ~(1UL << (sig - 1));
-                    }
-
-                    return (SigInfo?)info;
-                }
-
-            var mask = 1UL << (sig - 1);
-            if ((PendingSignals & mask) != 0)
-            {
-                PendingSignals &= ~mask;
-                return new SigInfo { Signo = sig, Code = 0 };
-            }
-
-            return null;
-        });
-#endif
+        InterruptingSignal = null;
+        PendingSignalQueue.Clear();
+        _deferredSignalMaskRestore = 0;
+        _hasDeferredSignalMaskRestore = false;
     }
 
     internal PendingSignalTarget? ResolvePendingTargetUnsafe(int sig)
@@ -1218,48 +1012,13 @@ public partial class FiberTask
     public bool HasVisiblePendingSignalForSignalfd(ulong signalfdMask)
     {
         using var scope = EnterTaskStateScope();
-#if FIBER_NATIVE_KERNEL
         return PendingSignalQueue.Visible(Process, SignalSelection.SignalFd, signalfdMask) != 0;
-#else
-        var visible = PendingSignals | Process.PendingProcessSignals;
-        var eligible = visible & signalfdMask;
-        eligible &= ~((1UL << ((int)Signal.SIGKILL - 1)) | (1UL << ((int)Signal.SIGSTOP - 1)));
-        eligible &= ~((1UL << ((int)Signal.SIGBUS - 1)) |
-                      (1UL << ((int)Signal.SIGFPE - 1)) |
-                      (1UL << ((int)Signal.SIGILL - 1)) |
-                      (1UL << ((int)Signal.SIGSEGV - 1)));
-        return eligible != 0;
-#endif
     }
 
     public bool TryTakeVisibleSignalForSignalfd(ulong signalfdMask, out SigInfo info)
     {
         using var scope = EnterTaskStateScope();
-#if FIBER_NATIVE_KERNEL
         return PendingSignalQueue.TryTake(Process, SignalSelection.SignalFd, signalfdMask, out info);
-#else
-        for (var sig = 1; sig <= 64; sig++)
-        {
-            var mask = 1UL << (sig - 1);
-            if ((signalfdMask & mask) == 0) continue;
-            if (sig == (int)Signal.SIGKILL || sig == (int)Signal.SIGSTOP) continue;
-            if (IsSynchronousOnlySignal(sig)) continue;
-
-            var target = ResolvePendingTargetUnsafe(sig);
-            if (!target.HasValue) continue;
-
-            var dequeued = target == PendingSignalTarget.Thread
-                ? DequeueSignalUnsafe(sig)
-                : Process.DequeueProcessSignalUnsafe(sig);
-            if (!dequeued.HasValue) continue;
-
-            info = dequeued.Value;
-            return true;
-        }
-
-        info = default;
-        return false;
-#endif
     }
 
     // SS_ONSTACK is derived from the current user SP, not stored handler nesting state.
@@ -1432,29 +1191,8 @@ public partial class FiberTask
     // Note: I renamed HandleSignal to DeliverSignal and made it private.
     // I added Signal(sig) as the public API.
 
-    private static DefaultSignalAction GetDefaultSignalAction(int sig)
-    {
-        return sig switch
-        {
-            (int)Signal.SIGCHLD or (int)Signal.SIGURG or (int)Signal.SIGWINCH => DefaultSignalAction.Ignore,
-            (int)Signal.SIGSTOP or (int)Signal.SIGTSTP or (int)Signal.SIGTTIN or (int)Signal.SIGTTOU =>
-                DefaultSignalAction.Stop,
-            (int)Signal.SIGCONT => DefaultSignalAction.Continue,
-            (int)Signal.SIGQUIT or (int)Signal.SIGILL or (int)Signal.SIGTRAP or
-                (int)Signal.SIGABRT or (int)Signal.SIGBUS or (int)Signal.SIGFPE or
-                (int)Signal.SIGSEGV or (int)Signal.SIGXCPU or (int)Signal.SIGXFSZ or
-                (int)Signal.SIGSYS => DefaultSignalAction.Core,
-            _ => DefaultSignalAction.Terminate
-        };
-    }
-
-    private static bool IsSynchronousOnlySignal(int sig)
-    {
-        return sig == (int)Signal.SIGBUS ||
-               sig == (int)Signal.SIGFPE ||
-               sig == (int)Signal.SIGILL ||
-               sig == (int)Signal.SIGSEGV;
-    }
+    private static DefaultSignalAction GetDefaultSignalAction(int sig) =>
+        (DefaultSignalAction)NativeSignalRules.DefaultAction(sig);
 
     private void ApplyDefaultSignalAction(int sig, DefaultSignalAction action)
     {
@@ -1495,6 +1233,7 @@ public partial class FiberTask
         ExitStatus = 128 + (int)Signal.SIGSEGV;
         Status = FiberTaskStatus.Terminated;
         ExecutionMode = TaskExecutionMode.Terminated;
+        CommonKernel.BeginThreadGroupExit(this, ExitStatus);
         SignalVforkDone();
         try
         {
@@ -1564,6 +1303,7 @@ public partial class FiberTask
         ExitStatus = 128 + sig;
         Status = FiberTaskStatus.Terminated;
         ExecutionMode = TaskExecutionMode.Terminated;
+        CommonKernel.BeginThreadGroupExit(this, ExitStatus);
         SyscallManager.FinalizeProcessExit(this, ExitStatus, true, sig, coreDumped);
     }
 
@@ -2433,6 +2173,15 @@ public partial class FiberTask
         return false;
     }
 
+    internal bool IsSignalIgnored(int sig)
+    {
+        if (sig is < 1 or > 64) return false;
+        if (sig == (int)Signal.SIGKILL || sig == (int)Signal.SIGSTOP) return false;
+        if (Process.SignalActions.TryGetValue(sig, out var action))
+            return action.Handler == 1;
+        return NativeSignalRules.DefaultAction(sig) == (int)DefaultSignalAction.Ignore;
+    }
+
     internal void LogGuestExecutionDiagnostics(string reason, ulong? focusAddr = null)
     {
         var depth = Interlocked.Increment(ref _faultDiagnosticsDepth);
@@ -2744,11 +2493,7 @@ public partial class FiberTask
                 CredentialService.CopyCredentials(Process, newProc);
 
                 // Inherit signal dispositions
-#if FIBER_NATIVE_KERNEL
                 newProc.SignalActions.Inherit(Process.SignalActions);
-#else
-                foreach (var kv in Process.SignalActions) newProc.SignalActions[kv.Key] = kv.Value;
-#endif
 
                 CommonKernel.RegisterProcess(newProc);
             }
@@ -3114,9 +2859,7 @@ public partial class FiberTask
                 if (!sig.HasValue)
                     using (EnterTaskStateScope())
                     {
-                        var unblocked = (PendingSignals | Process.PendingProcessSignals) & ~SignalMask;
-                        // SIGKILL/SIGSTOP are never blocked
-                        unblocked |= (PendingSignals | Process.PendingProcessSignals) & ((1UL << 8) | (1UL << 18));
+                        var unblocked = PendingSignalQueue.Visible(Process, SignalSelection.Deliver);
                         if (unblocked != 0)
                             for (var i = 0; i < 64; i++)
                                 if ((unblocked & (1UL << i)) != 0)
@@ -3146,18 +2889,9 @@ public partial class FiberTask
                     if (action.Handler > 1) // Real handler
                     {
                         executeHandler = true;
-
-                        if (result == -(int)Errno.ERESTARTNOINTR)
-                            hasRestart = true;
-                        else if (result == -(int)Errno.ERESTARTNOHAND || result == -(int)Errno.ERESTART_RESTARTBLOCK)
-                            hasRestart = false;
-                        else // ERESTARTSYS
-                            hasRestart = (action.Flags & LinuxConstants.SA_RESTART) != 0;
-
-                        // According to Linux signal(7), certain syscalls are NEVER restarted
-                        // regardless of SA_RESTART. FUTEX_WAIT* operations are on this list.
-                        if (IsSyscallNeverRestart(this, SyscallNr, SyscallArg1, SyscallArg2))
-                            hasRestart = false;
+                        var neverRestart = IsSyscallNeverRestart(this, SyscallNr, SyscallArg1, SyscallArg2);
+                        hasRestart = NativeSignalRules.RestartDecision((int)result, action.Handler, action.Flags,
+                            neverRestart) == 1;
                     }
 
                 if (executeHandler)
@@ -3254,85 +2988,13 @@ public partial class FiberTask
     ///     - wait*() variants: typically return EINTR
     ///     See: man 7 signal, "Interruption of system calls and library functions by signal handlers"
     /// </summary>
-    private static bool IsSyscallNeverRestart(FiberTask task, uint syscallNr, uint syscallArg1, uint syscallArg2)
-    {
-        // pause syscall (x86 32-bit: 29) - always returns EINTR
-        if (syscallNr == X86SyscallNumbers.pause)
-            return true;
+    private static bool IsSyscallNeverRestart(FiberTask task, uint syscallNr, uint syscallArg1, uint syscallArg2) =>
+        NativeSignalRules.NeverRestart(syscallNr, syscallArg1, syscallArg2,
+            HasSocketTimeoutForCurrentSyscall(task, syscallNr, syscallArg1));
 
-        if (syscallNr == X86SyscallNumbers.rt_sigsuspend)
-            return true;
-
-        // nanosleep syscall (x86 32-bit: 162) - always returns EINTR with remaining time
-        if (syscallNr == X86SyscallNumbers.nanosleep)
-            return true;
-
-        // clock_nanosleep syscall (x86 32-bit: 267)
-        if (syscallNr == X86SyscallNumbers.clock_nanosleep)
-            return true;
-
-        // Linux signal(7) and FUTEX_WAIT(2const): FUTEX_WAIT-style sleeps are not restarted.
-        if (syscallNr == X86SyscallNumbers.futex || syscallNr == X86SyscallNumbers.futex_time64)
-        {
-            var futexOp = (int)syscallArg2 & 0x7F;
-            if (futexOp == LinuxConstants.FUTEX_WAIT ||
-                futexOp == LinuxConstants.FUTEX_WAIT_BITSET ||
-                futexOp == LinuxConstants.FUTEX_WAIT_REQUEUE_PI)
-                return true;
-        }
-
-        // epoll_wait (x86 32-bit: 256), epoll_pwait (319), epoll_pwait2 (441)
-        if (syscallNr == X86SyscallNumbers.epoll_wait ||
-            syscallNr == X86SyscallNumbers.epoll_pwait ||
-            syscallNr == X86SyscallNumbers.epoll_pwait2)
-            return true;
-
-        // ppoll (x86 32-bit: 309), ppoll_time64 (414)
-        if (syscallNr == X86SyscallNumbers.ppoll ||
-            syscallNr == X86SyscallNumbers.ppoll_time64)
-            return true;
-
-        // pselect6 (x86 32-bit: 308), pselect6_time64 (413)
-        if (syscallNr == X86SyscallNumbers.pselect6 ||
-            syscallNr == X86SyscallNumbers.pselect6_time64)
-            return true;
-
-        // poll (168)
-        if (syscallNr == X86SyscallNumbers.poll)
-            return true;
-
-        // select (82), _newselect (142)
-        if (syscallNr == X86SyscallNumbers.select ||
-            syscallNr == X86SyscallNumbers._newselect)
-            return true;
-
-        // semop(2) and semtimedop(2) waits are never automatically restarted.
-        if (IsSemaphoreWait(syscallNr, syscallArg1))
-            return true;
-
-        if (HasSocketTimeoutForCurrentSyscall(task, syscallNr, syscallArg1))
-            return true;
-
-        return false;
-    }
-
-    private static bool IsSyscallInterruptedByStopSignal(FiberTask task, uint syscallNr, uint syscallArg1)
-    {
-        if (syscallNr == X86SyscallNumbers.epoll_wait ||
-            syscallNr == X86SyscallNumbers.epoll_pwait ||
-            syscallNr == X86SyscallNumbers.epoll_pwait2 ||
-            IsSemaphoreWait(syscallNr, syscallArg1))
-            return true;
-
-        return HasSocketTimeoutForCurrentSyscall(task, syscallNr, syscallArg1);
-    }
-
-    private static bool IsSemaphoreWait(uint syscallNr, uint syscallArg1)
-    {
-        return syscallNr == X86SyscallNumbers.semtimedop_time64 ||
-               syscallNr == X86SyscallNumbers.ipc &&
-               (syscallArg1 & 0xffff) is LinuxConstants.SEMOP or LinuxConstants.SEMTIMEDOP;
-    }
+    private static bool IsSyscallInterruptedByStopSignal(FiberTask task, uint syscallNr, uint syscallArg1) =>
+        NativeSignalRules.StopInterrupts(syscallNr, syscallArg1,
+            HasSocketTimeoutForCurrentSyscall(task, syscallNr, syscallArg1));
 
     private static bool HasSocketTimeoutForCurrentSyscall(FiberTask task, uint syscallNr, uint syscallArg1)
     {

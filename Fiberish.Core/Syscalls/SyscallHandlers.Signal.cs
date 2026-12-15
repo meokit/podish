@@ -668,52 +668,8 @@ public partial class SyscallManager
     /// <summary>
     ///     Try to consume a pending signal from the wait set.
     /// </summary>
-    private static bool TryConsumePendingSignal(FiberTask task, ulong waitSet, out SigInfo info)
-    {
-#if FIBER_NATIVE_KERNEL
-        return task.PendingSignalQueue.TryTake(task.Process, SignalSelection.Visible, waitSet, out info);
-#else
-        var pending = task.GetVisiblePendingSignals();
-        var available = pending & waitSet;
-
-        if (available == 0)
-        {
-            info = default;
-            return false;
-        }
-
-        // Find the first matching signal
-        for (var sig = 1; sig <= 64; sig++)
-        {
-            var mask = 1UL << (sig - 1);
-            if ((available & mask) == 0) continue;
-
-            // Try to dequeue from thread or process pending queue
-            var target = task.ResolvePendingTargetUnsafe(sig);
-            if (target == PendingSignalTarget.Thread)
-            {
-                var dequeued = task.DequeueSignalUnsafe(sig);
-                if (dequeued.HasValue)
-                {
-                    info = dequeued.Value;
-                    return true;
-                }
-            }
-            else if (target == PendingSignalTarget.Process)
-            {
-                var dequeued = task.Process.DequeueProcessSignalUnsafe(sig);
-                if (dequeued.HasValue)
-                {
-                    info = dequeued.Value;
-                    return true;
-                }
-            }
-        }
-
-        info = default;
-        return false;
-#endif
-    }
+    private static bool TryConsumePendingSignal(FiberTask task, ulong waitSet, out SigInfo info) =>
+        task.PendingSignalQueue.TryTake(task.Process, SignalSelection.Visible, waitSet, out info);
 
     /// <summary>
     ///     Awaitable for rt_sigtimedwait operation.
