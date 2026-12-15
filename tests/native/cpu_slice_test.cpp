@@ -326,18 +326,23 @@ void TestAArch64CooperativeBudgetStepAndEcho() {
     assert(result.stop_requested == 0);
     assert(result.consumed_work == 1);
 
-    // Straight-line work reports the exact retired instruction count.
+    // Straight-line work reports the exact retired instruction count up to
+    // an observable terminating control flow (the deferred SVC), independent
+    // of where the cooperative block budget would otherwise cut a block.
     for (size_t i = 0; i < 4; ++i)
         fixture.code[i] = 0x91000400u;
-    fixture.code[4] = 0x14000000u; // b .
+    fixture.code[4] = 0xd4000001u; // svc #0
     fixture.SyncCode();
     AArch64_RegWrite(fixture.state, 0, 0);
     fixture.Begin(ArmCode);
     request.flags = 0;
-    request.budget = 5;
+    request.budget = 32;
     result = fixture.Run(request);
-    assert(result.exit == FIBER_CPU_SLICE_EXIT_BUDGET);
+    assert(result.exit == FIBER_CPU_SLICE_EXIT_SERVICE);
+    assert(result.interrupt_vector == 0x80);
+    assert(result.pc == ArmCode + 20 && result.interrupt_pc == ArmCode + 20);
     assert(AArch64_RegRead(fixture.state, 0) == 4);
+    assert(result.deferred_interrupts == 1);
     assert(result.consumed_work == 5);
 }
 
