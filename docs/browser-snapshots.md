@@ -6,7 +6,7 @@
 
 | 阶段 | 支持范围 | 完成条件 |
 | --- | --- | --- |
-| 1 | Chromium、单 vCPU AArch64 Linux 测试实例、临时 overlay、无交互 TTY | 在真实浏览器中写入 OPFS，结束源 Worker，在新 Worker 恢复进程、文件、内存映射和等待。测试接口也覆盖文件下载、导入与恢复。 |
+| 1 | Chromium、1、2、4 vCPU 的 AArch64 Linux 测试实例、临时 overlay、无交互 TTY | 在真实浏览器中写入 OPFS，结束源 Worker，在新 Worker 恢复进程、文件、内存映射和等待。测试接口也覆盖文件下载、导入与恢复。 |
 | 2 | 临时存储的 Android 13、软件 Wayland、私有网络且无外部连接 | 保存启动完成的 Android，恢复后校验 Binder、SurfaceFlinger、前台应用、新帧和触摸。验收通过后在该配置开放 UI。 |
 | 3 | Android 持久化 SilkFS `/data` | 快照固定保存时的数据视图。同一快照重复恢复得到独立可写数据卷，并验证 SQLite、mmap 和跨标签页租约。 |
 | 4 | Android ANGLE/WebGPU 硬件路径 | Guest 收到图形丢失通知，实测 Android 重新出帧并可交互后，对该配置开放功能。 |
@@ -15,7 +15,7 @@ Chromium 是首轮验收对象。其他浏览器按现有运行能力和快照�
 
 ### 当前实现
 
-Linux 测试入口通过 `startSnapshotLinux` 启动单 vCPU AArch64 临时 overlay 实例。`waitSnapshotReady` 在挂载和恢复完成后确认启动，`saveSnapshot` 请求调度器在安全点暂停，OPFS 提交后结束源会话。此配置支持无交互终端 EOF，无外部网络传输，状态文件上限为 512 MiB。存储 Worker 提供独立的快照列表、下载、导入和删除，Android 产品入口随 Android 验收开放。
+Linux 测试入口通过 `startSnapshotLinux` 启动 AArch64 临时 overlay 实例。SMP 构建在启动和恢复时都读取 URL 的 `vcpus` 参数，支持 1 到 4，默认值为 1。`waitSnapshotReady` 在挂载和恢复完成后确认启动，`saveSnapshot` 请求调度器在安全点暂停，OPFS 提交后结束源会话。此配置支持无交互终端 EOF，无外部网络传输，状态文件上限为 512 MiB。存储 Worker 提供独立的快照列表、下载、导入和删除，Android 产品入口随 Android 验收开放。
 
 真实 Chromium 测试先终止源 Worker，再刷新页面，在新 Worker 继续运行，检查 futex、休眠、终端 EOF、描述符偏移、共享映射和 CoW 数据。测试随后下载同一份快照，在空的 Chromium 配置中导入并再次恢复。独立存储测试覆盖写入未提交时终止 Worker，以及文件下载、兼容性检查和删除。
 
@@ -23,7 +23,11 @@ Linux 测试入口通过 `startSnapshotLinux` 启动单 vCPU AArch64 临时 over
 python3 tests/snapshots/test_browser_snapshot_storage.py
 python3 tests/snapshots/test_browser_live_checkpoint.py \
   --wwwroot artifacts/browser/wwwroot --podish-cli /path/to/Podish.Cli
+python3 tests/snapshots/test_browser_smp_live_checkpoint.py \
+  --wwwroot artifacts/browser/wwwroot --podish-cli /path/to/Podish.Cli
 ```
+
+[多核快照测试](../tests/snapshots/test_browser_smp_live_checkpoint.py) 默认分别启动 2 和 4 个 vCPU。[测试客户机](../tests/snapshots/browser-smp-guest.c) 在计算进行中保存快照，随后在新的 Chromium 上下文导入。测试核对恢复后的计算进度、最终校验值和 futex 等待任务的完成标记。它还检查客户机实际看到的 CPU 数量，避免多核请求静默降为单核。
 
 ## 运行时边界
 
@@ -44,7 +48,7 @@ python3 tests/snapshots/test_browser_live_checkpoint.py \
 
 | 模块 | 保存与重建 |
 | --- | --- |
-| Scheduler、Binder、进程 | 复用进程图、CPU 寄存器、队列、Guest 时钟、信号、Binder 和受支持等待的编解码。恢复前完成挂载、进程、文件和等待的关联。Host Promise、SAB 位置和 CLR continuation 随 Worker 重建。单 vCPU 是当前 Browser 构建能力。CPU 执行选项由恢复运行决定。 |
+| Scheduler、Binder、进程 | 复用进程图、CPU 寄存器、队列、Guest 时钟、信号、Binder 和受支持等待的编解码。恢复前完成挂载、进程、文件和等待的关联。Host Promise、SAB 位置和 CLR continuation 随 Worker 重建。多核测试在源会话和恢复会话使用相同的 vCPU 数量。CPU 执行选项由恢复运行决定。 |
 | VFS、Guest 内存 | 临时 rootfs 使用 Browser overlay 和挂载快照。只读镜像及 clean file-backed 页引用固定镜像内容。文件支持写回时先同步 dirty shared 页。私有 CoW 页按 backing 身份复用，零页使用标记。保留 FD offset 和 mmap 关系。目录查找、已打开文件、VMA 的缺失分别交给各自的文件系统和故障语义。 |
 | 文件缺失和 `/sys` | `/sys` 的路径变化按正常 VFS 处理。缺少整份镜像或快照依赖在恢复前报错；可追踪的单个文件按现有身份解析和失效规则处理。新查找不存在时返回 `ENOENT`。已打开的 Hostfs 类失效描述符沿用适用的 I/O 错误，访问失效的文件映射按 Guest VMA 语义递送 `SIGBUS`。普通无映射或保护错误继续走 `SIGSEGV`。 |
 | Browser HTTP、网络 | 分开处理启动所需的只读镜像 HTTP 和 Guest 外部连接。等待已进入 Guest 语义的 RPC 完成或到达可重建状态。首期仅允许能够重建的本地 socket 和无外部连接的私有网络；活跃 Tailnet、远端 TCP/WebSocket 等提供可定位的阻止原因。 |
