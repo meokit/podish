@@ -37,8 +37,9 @@ completion, VFS drivers and address-space changes.
 | 16a | [Rust SQLite store](browser-rust-syscalls.md#silkfs-和-rusqlite) owns connections, schema checks, migration, cached statements and complete metadata transactions | The managed adapter sends typed operations and decodes owned results. Batch 19 isolates SQLite and its OPFS handles |
 | 16b | [Shared host I/O](../Fiberish.Kernel/src/io_queue.rs) bounds requests and bytes, preserves per-file barriers and delivers keyed completions | Browser OPFS and Native SilkFS software-cache misses use the queue. Batch 18 supplies dedicated Native workers |
 | 17 | [Queued OPFS mutations](browser-rust-syscalls.md#silkfs-外置文件异步写回) cover guest opens, writes, truncation, flush, explicit close and unlink. Rust orders barriers and retries redirtied pages | The scheduler submits requests and publishes state. Synchronous metadata requests, volume recovery and teardown can still block it |
-| 18 | [Dedicated Native workers](native-rust-kernel.md#dedicated-native-io-workers) run SilkFS Software payload I/O and Hostfs cold vector reads and durability barriers | Native Auto and HostMapped retain mapped I/O. Hostfs opens, writes and faults can still occupy the owner |
+| 18 | [Dedicated Native workers](native-rust-kernel.md#dedicated-native-io-workers) run SilkFS Software payload I/O and Hostfs cold vector reads and durability barriers | Native Auto and HostMapped retain mapped I/O. Hostfs opens and writes can still occupy the owner. Batch 20 queues eligible cold faults |
 | 19 | [Native connection threads](../Fiberish.Kernel/src/silk_db/executor.rs) and [Browser volume workers](../Podish.Browser/frontend/public/podish-silk-worker.mjs) own SQLite from open to close. Queued flush and orphan removal submit whole transactions | Synchronous reads, namespace edits, inline transitions and shutdown wait for the same FIFO. Direct vCPU submission is pending |
+| 20 | [Shared file mapping policy](../Fiberish.Kernel/src/mapped_io.rs) covers restartable page reads, msync and writeback ranges. [SilkFS](browser-rust-syscalls.md#共享文件映射和-msync) tracks dirty generations and queues range barriers. Native Unix Hostfs workers prefetch eligible mapped pages | The scheduler snapshots dirty mappings and installs pages. Hostfs writable shared faults, synchronous unmap and teardown can still occupy it |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -91,8 +92,7 @@ processes requests in order, so a stalled operation can delay another OPFS file.
 Batch 18 shares four [Native workers](../Fiberish.Core/Core/NativeHostIoTransport.cs)
 between volumes. [Hostfs tests](../Fiberish.Tests/VFS/HostfsPageCacheWritebackTests.cs)
 block the first file's flush and complete I/O on a second file after descriptor
-reuse. Keep the shared Rust queue's per-inode ordering when extending Hostfs
-writeback and file-backed faults in batch 20.
+reuse. Hostfs retains the original file handle while the guest waits.
 
 Batch 19 separates SQLite execution from the payload queue. Run the
 [three-boot guest](../tests/browser/opfs_mutation.py) with `--stall-metadata`
@@ -105,6 +105,16 @@ captured during an uncommitted write. The [Browser smoke test](../tests/browser-
 kills the worker with a partial WAL frame. Both check the last committed state.
 Keep testing [SilkFS recovery](browser-rust-syscalls.md#silkfs-元数据和持久化)
 against a volume populated by the previous release.
+
+Batch 20 retains the file mapping for every selected fragment before
+releasing the MM gate. The [Browser msync guest](../tests/browser/opfs_msync.py)
+holds an OPFS write while the parent updates the same page after fork.
+The guest closes the fd before faulting and checks the bytes on a new boot.
+The [Native tests](../Fiberish.Tests/Syscalls/AsyncMappingReadTests.cs)
+retire the caller between two mapped ranges and deliver a late completion.
+Batch 21 must preserve these lifetimes when a vCPU submits the request.
+Keep host page installation and guest copyout on the owner until a grant
+covers the exact mapping generation, page and file.
 
 ## Native delivery sequence
 

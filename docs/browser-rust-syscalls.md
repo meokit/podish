@@ -264,6 +264,25 @@ python3 -B tests/browser/opfs_mutation.py "$I386_OUT/wwwroot" --arch i386 --chro
 
 第 17 批在 Chrome 中验证了 AArch64 的 1、2、4 个 vCPU 和 i386 单核。四组配置都通过了三次启动测试和上面的卷恢复测试。延迟注入用于验证其他任务能继续运行，未测量吞吐量。
 
+## 共享文件映射和 msync
+
+第 20 批让 Browser 和 Native 共用 [Rust 映射策略](../Fiberish.Kernel/src/mapped_io.rs)，检查访问权限、文件偏移、页号和 EOF。对于使用软件页缓存的 SilkFS 文件，直接建立的 `MAP_SHARED` 映射即便具有 `PROT_WRITE` 权限，冷缺页也能通过队列读取。返回后仍需复验映射和 inode 版本。Overlay 需要先复制到上层，继续单独处理。
+
+`msync(MS_SYNC)` 在地址空间锁内采集脏页并保留原映射文件，释放锁后才等待写回。范围之外的脏页保留，旧写回完成时要核对宿主页槽位、脏页代次和提交时的字节。未请求 `MS_SYNC` 时只检查范围和标志。含空洞的范围先刷新有效片段，再返回 `ENOMEM`。存储错误优先返回。取消等待会释放剩余引用，迟到的回复不能启动下一个片段。
+
+[测试](../tests/browser/opfs_msync.py)在三次启动中检查建卷、并发写回和重新读取。[Guest](../tests/browser/opfs_msync_guest.c)关闭 fd 后通过共享可写映射读入目标页。子进程写脏两页，只同步第二页。测试在 Worker 中暂停写入至少 500 毫秒，父进程此时必须完成 tmpfs 读写，并经 fork 别名改写目标页首尾。放行后再暂停刷盘，检查调用者仍在等待。加上 `--fail-first` 时首次刷盘返回 `EIO`，之后必须能重试。两种模式都检查写入偏移和重启后的完整文件。
+
+```sh
+for n in 1 2 4; do
+  python3 -B tests/browser/opfs_msync.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME"
+  python3 -B tests/browser/opfs_msync.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME" --fail-first
+done
+python3 -B tests/browser/opfs_msync.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME"
+python3 -B tests/browser/opfs_msync.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME" --fail-first
+```
+
+调度线程仍负责采集脏页、发起请求和安装页面。同步解除映射、关闭卷和内部同步写回仍可能阻塞它。延迟测试只验证执行顺序和其他任务的进展。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -293,7 +312,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 20 批，统一文件映射缺页、脏页跟踪和写回。验证截断、解除映射、fork、msync 和最后一次关闭期间的并发修改。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 21 批，让 vCPU Worker 在已获得文件和页面访问权时直接提交 I/O。验证描述符复用、映射失效、信号重启、任务退出和检查点。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

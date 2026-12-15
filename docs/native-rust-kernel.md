@@ -67,7 +67,7 @@ or calls into the Rust ticket table.
   and runs page writeback before a worker flushes the mapped windows and
   the open handle. Unix retains the handle across unlink. Windows retains
   shared state and verifies file identity on the transient handle.
-* Hostfs opens, writes, file-backed faults and metadata can still run on
+* Hostfs opens, writes, metadata and some file faults can still run on
   the scheduler. Synchronous metadata calls and lifecycle operations
   remain potential stalls. The worker count bounds concurrency, so four
   stalled host calls can delay new work on any volume.
@@ -78,6 +78,34 @@ exercise saturation, detached writes, cancellation and cross-file progress.
 flush open while reusing its fd for a different file, reading a short prefix
 and flushing the second file. [SilkFS tests](../Fiberish.Tests/VFS/NativeSilkPayloadReaderTests.cs)
 exercise promotion, resize, remount and worker errors.
+
+### File mapping faults and range writeback
+
+The [Rust mapping policy](../Fiberish.Kernel/src/mapped_io.rs) checks access,
+page indices, EOF and the byte count for restartable file reads on both targets.
+A writable shared mapping can use this path for direct SilkFS software-cache
+files. Overlay copy-up and parallel vCPU fault handling keep their own constraints.
+For private or read-only shared Unix Hostfs mappings with host window support,
+a worker reads through the retained handle. After revalidation the scheduler
+binds a live host window to preserve aliases. Window creation and stat still
+run on the owner. Windows, non-restartable faults and shared writable Hostfs
+faults keep synchronous handling.
+
+For `MS_SYNC`, [the MM owner](../Fiberish.Core/Memory/VMAManager.MappedIo.cs)
+collects dirty bits and retains the original file for each shared fragment.
+It releases the engine snapshot and MM gate before awaiting storage.
+A locked invalidate fails before any transfer. A hole reports ENOMEM after
+valid fragments complete, with storage errors taking precedence. Requests
+without `MS_SYNC` validate the range without forcing a durability barrier.
+Retirement drops outstanding mapping references. Late replies cannot start
+another fragment. A Hostfs flush can still cover an entire host window or fd,
+even when only the selected guest pages have their dirty flags cleared.
+
+SilkFS snapshots the page slot, dirty generation and submitted bytes. Write
+completion checks all three before clearing dirty state. Dirty pages outside
+the requested range stay pending and defer inode-wide metadata publication.
+The [SilkFS range tests](../Fiberish.Tests/VFS/SilkAsyncMutationTests.cs)
+also cover identical-byte rewrites and a synchronous unmap during a queued write.
 
 The [LayerFS index](../Fiberish.Kernel/src/layer_index.rs) assigns stable
 slots to normalized paths and indexes raw child names in insertion order.
@@ -149,7 +177,7 @@ See the [migration plan](native-rust-roadmap.md) for the scope and verification 
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
 | [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, tickets, same-slice park and resume, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
 | [vma](../Fiberish.Kernel/src/vma.rs) and [edit plans](../Fiberish.Kernel/src/vma/) | Ordered regions, labels, gap search, mapping generation, split/merge, permission and advice transactions, fork, growth, fault and COW decisions, pin plans, sparse page transfers, writeback windows | Host attachments, engine rendezvous, page acquisition, copying bytes, PTE and JIT effects |
-| [mm_syscall](../Fiberish.Kernel/src/mm_syscall.rs) | Mapping arguments, heap and remap actions, lock limits, advice and sync windows | ABI decoding, resource queries and executing requested effects |
+| [mm_syscall](../Fiberish.Kernel/src/mm_syscall.rs), [mapped_io](../Fiberish.Kernel/src/mapped_io.rs) | Mapping arguments, heap and remap actions, lock limits, advice, file reads and sync windows | ABI decoding, resource queries and executing requested effects |
 | [mm_object](../Fiberish.Kernel/src/mm_object.rs), [owner_pages](../Fiberish.Kernel/src/owner_pages.rs), [page_index](../Fiberish.Kernel/src/page_index.rs) | Anonymous object lineage, attachment slots, resident transfer, backing visibility, sparse and dense PTE directories | Payload roots, per-owner gates and mapping effects |
 | [rmap](../Fiberish.Kernel/src/rmap.rs), [window_cache](../Fiberish.Kernel/src/window_cache.rs) | Reverse-map aliases, host window identity, page leases, lock runs and retirement | Root arrays, mapped handles and OS lock calls |
 | [shmem](../Fiberish.Kernel/src/shmem.rs) | Shared tmpfs and memfd file length, growth reservations, sparse transfers, mount accounting and seals | Inode gate, mapping page acquisition, timestamps, memfd display name and writable mapping census |
@@ -577,7 +605,8 @@ mprotect, fork, COW, wait and resource limit isolation in one process tree.
 The [VFS and MM guest](../tests/aarch64/native-vfs-mm.c) runs on tmpfs,
 the Hostfs root and a fresh SilkFS volume at `/data`. It checks shared offsets after dup, rename,
 unlink before mmap, private and shared faults after close, fork, COW,
-writeback and a partial unmap. After the CLI exits, the runner reopens the
+partial-page msync after the last close and a hole after partial unmap.
+After the CLI exits, the runner reopens the
 SilkFS database read-only with Python's sqlite3 module and verifies database
 integrity, foreign keys and that only the root inode remains.
 The [Hostfs guest](../tests/aarch64/native-host-io.c) reuses the pathname
