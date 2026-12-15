@@ -122,16 +122,23 @@ public class PosixTimerTests
         env.Engine.CopyFromUser(0x10000, idBuf);
         var timerId = (uint)BitConverter.ToInt32(idBuf);
 
-        var targetMs = MonotonicClock.Milliseconds + 50;
+        var targetMs = env.Scheduler.GuestMonotonicMilliseconds + 50;
         WriteItimerSpec64(env, 0x11000, 0, 0, targetMs / 1000, targetMs % 1000 * 1_000_000);
         Assert.Equal(0, await CallSysTimerSetTime64(env, timerId, 1, 0x11000, 0));
 
+        // Anchor the readback to guest monotonic time around the syscall. A
+        // preempted test thread can consume the whole interval; zero is then
+        // correct, while a non-zero value must still match the deadline.
+        var beforeReadNs = env.Scheduler.GuestMonotonicNanoseconds;
         Assert.Equal(0, await CallSysTimerGetTime64(env, timerId, 0x12000));
+        var afterReadNs = env.Scheduler.GuestMonotonicNanoseconds;
         var current = new byte[32];
         Assert.True(env.Engine.CopyFromUser(0x12000, current));
         var remainingMs = BinaryPrimitives.ReadInt64LittleEndian(current.AsSpan(16, 8)) * 1000L +
                           BinaryPrimitives.ReadInt64LittleEndian(current.AsSpan(24, 8)) / 1_000_000L;
-        Assert.InRange(remainingMs, 1, 60);
+        var earliestRemainingMs = Math.Max(0L, targetMs - afterReadNs / 1_000_000L - 2);
+        var latestRemainingMs = Math.Max(0L, targetMs - beforeReadNs / 1_000_000L + 2);
+        Assert.InRange(remainingMs, earliestRemainingMs, latestRemainingMs);
     }
 
     [Fact]

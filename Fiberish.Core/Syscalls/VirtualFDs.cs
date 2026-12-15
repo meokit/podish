@@ -480,26 +480,8 @@ public class TimerFdInode : TmpfsInode
     private readonly int _clockId;
     private KernelScheduler? _scheduler;
     private Timer? _timer;
-#if FIBER_NATIVE_KERNEL
     private readonly NativeTimerCounter _native = new();
     private TimerFdState SnapshotLocked() => _native.Snapshot();
-#else
-    private long _timerGeneration;
-    private ulong _expirations;
-    private long _intervalTicks;
-    private bool _absoluteTimer;
-    private bool _cancelOnSetRequested;
-    private long _absoluteDeadlineMs;
-    private int _lastSetPid;
-    private long _valueTicks; // Absolute expiration tick in the scheduler's real-time domain
-
-    private TimerFdState SnapshotLocked() => new()
-    {
-        Generation = _timerGeneration, Interval = _intervalTicks, Deadline = _valueTicks,
-        Absolute = _absoluteTimer ? _absoluteDeadlineMs : 0, Expirations = _expirations,
-        Owner = _lastSetPid, CancelOnSet = _cancelOnSetRequested ? 1 : 0
-    };
-#endif
     internal static bool IsAlarmClock(int clockId) =>
         clockId is LinuxConstants.CLOCK_REALTIME_ALARM or LinuxConstants.CLOCK_BOOTTIME_ALARM;
 
@@ -534,22 +516,10 @@ public class TimerFdInode : TmpfsInode
 
     private void RetireTimerLocked()
     {
-#if FIBER_NATIVE_KERNEL
         _native.Retire();
         _timer?.Cancel();
         _timer = null;
         _scheduler = null;
-#else
-        _timerGeneration++;
-        _timer?.Cancel();
-        _timer = null;
-        _scheduler = null;
-        _valueTicks = 0;
-        _intervalTicks = 0;
-        _absoluteTimer = false;
-        _absoluteDeadlineMs = 0;
-        _cancelOnSetRequested = false;
-#endif
         _waiters.Clear();
     }
 
@@ -612,12 +582,8 @@ public class TimerFdInode : TmpfsInode
                 throw new InvalidDataException("Invalid restored timerfd timer.");
             _scheduler = scheduler;
             _timer = timer;
-#if FIBER_NATIVE_KERNEL
             current.Deadline = checked(scheduler.CurrentRealTick + delay);
             _native.Restore(current);
-#else
-            _valueTicks = checked(scheduler.CurrentRealTick + delay);
-#endif
         }
     }
 
@@ -630,7 +596,6 @@ public class TimerFdInode : TmpfsInode
         }
     }
 
-#if FIBER_NATIVE_KERNEL
     internal static TimerFdInode RestoreCheckpoint(SuperBlock superBlock, TimerFdFileCheckpoint snapshot)
     {
         var inode = new TimerFdInode(0, superBlock, snapshot.ClockId);
@@ -641,49 +606,19 @@ public class TimerFdInode : TmpfsInode
         });
         return inode;
     }
-#else
-    internal static TimerFdInode RestoreCheckpoint(SuperBlock superBlock, TimerFdFileCheckpoint snapshot) =>
-        new(0, superBlock, snapshot.ClockId) { _intervalTicks = snapshot.IntervalMs, _expirations = snapshot.Expirations,
-            _absoluteTimer = snapshot.MonotonicDeadlineMs != null, _absoluteDeadlineMs = snapshot.MonotonicDeadlineMs ?? 0,
-            _cancelOnSetRequested = snapshot.CancelOnSetRequested };
 
-#endif
     public void SetTime(FiberTask task, long intervalTicks, long valueTicks, bool isAbsolute, bool cancelOnSetRequested = false)
     {
         lock (_lock)
         {
             _timer?.Cancel();
             _timer = null;
-#if FIBER_NATIVE_KERNEL
             var scheduler = task.CommonKernel;
             _scheduler = scheduler;
             var delay = _native.Arm(intervalTicks, valueTicks, isAbsolute ? AbsoluteNowMs() : -1,
                 scheduler.CurrentRealTick, task.PID, cancelOnSetRequested, out var generation);
             if (delay >= 0)
                 _timer = scheduler.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
-#else
-            var generation = ++_timerGeneration;
-            var scheduler = task.CommonKernel;
-            _scheduler = scheduler;
-            _intervalTicks = intervalTicks;
-            _absoluteTimer = isAbsolute && valueTicks > 0;
-            _cancelOnSetRequested = cancelOnSetRequested;
-            _absoluteDeadlineMs = _absoluteTimer ? valueTicks : 0;
-            _lastSetPid = task.PID;
-
-            if (valueTicks > 0)
-            {
-                var delay = isAbsolute
-                    ? Math.Max(0, valueTicks - AbsoluteNowMs())
-                    : valueTicks;
-                _valueTicks = scheduler.CurrentRealTick + delay;
-                _timer = scheduler.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
-            }
-            else
-            {
-                _valueTicks = 0;
-            }
-#endif
         }
     }
 
@@ -722,36 +657,9 @@ public class TimerFdInode : TmpfsInode
         List<TimerFdWaiter> toWake;
         lock (_lock)
         {
-#if FIBER_NATIVE_KERNEL
             var delay = _native.Fire(generation, _scheduler?.CurrentRealTick ?? 0);
             if (delay == -2) return; // Callback of a canceled timer.
             _timer = delay < 0 ? null : _scheduler?.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
-#else
-            if (generation != _timerGeneration) return;
-            _expirations++;
-
-            if (_intervalTicks > 0)
-            {
-                _valueTicks += _intervalTicks;
-                if (_absoluteTimer)
-                    _absoluteDeadlineMs = _absoluteDeadlineMs > long.MaxValue - _intervalTicks
-                        ? long.MaxValue : _absoluteDeadlineMs + _intervalTicks;
-                var scheduler = _scheduler;
-                if (scheduler != null)
-                {
-                    var delay = Math.Max(0, _valueTicks - scheduler.CurrentRealTick);
-                    _timer = scheduler.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
-                }
-            }
-            else
-            {
-                _valueTicks = 0;
-                _timer = null;
-                _absoluteTimer = false;
-                _absoluteDeadlineMs = 0;
-            }
-
-#endif
             toWake = [.._waiters];
             _waiters.Clear();
         }
@@ -766,19 +674,9 @@ public class TimerFdInode : TmpfsInode
 
         lock (_lock)
         {
-#if FIBER_NATIVE_KERNEL
             var count = _native.Read();
             if (count == 0) return -(int)Errno.EAGAIN;
             BinaryPrimitives.WriteUInt64LittleEndian(buffer[..8], count);
-#else
-            if (_expirations == 0)
-                // Linux timerfd_create(2): blocking reads wait until one or more expirations occur.
-                // Return EAGAIN here so the generic VFS read path can invoke WaitForRead().
-                return -(int)Errno.EAGAIN;
-
-            BinaryPrimitives.WriteUInt64LittleEndian(buffer[..8], _expirations);
-            _expirations = 0;
-#endif
             return 8;
         }
     }
@@ -804,18 +702,7 @@ public class TimerFdInode : TmpfsInode
 
     public override short Poll(LinuxFile file, short events)
     {
-#if FIBER_NATIVE_KERNEL
         return (short)(_native.Poll() & events);
-#else
-        short revents = 0;
-        lock (_lock)
-        {
-            if ((events & LinuxConstants.POLLIN) != 0 && _expirations > 0)
-                revents |= LinuxConstants.POLLIN;
-        }
-
-        return revents;
-#endif
     }
 
     public override bool RegisterWait(LinuxFile file, Action callback, short events)

@@ -32,6 +32,7 @@ internal sealed partial class NativeEventCounter : SafeHandleZeroOrMinusOneIsInv
         return new(value, mode != 0);
     }
 }
+#endif
 
 internal sealed partial class NativeTimerCounter : SafeHandleZeroOrMinusOneIsInvalid
 {
@@ -46,4 +47,3 @@ internal sealed partial class NativeTimerCounter : SafeHandleZeroOrMinusOneIsInv
     internal long Arm(long interval, long value, long absoluteNow, long now, int owner, bool cancel, out long generation) =>
         fk_timerfd_set(this, interval, value, absoluteNow, now, owner, cancel ? 1 : 0, out generation);
 }
-#endif

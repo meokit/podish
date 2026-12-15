@@ -21,6 +21,18 @@ public partial class SyscallManager
         return delay < 0 ? 0 : delay;
     }
 
+    // The scheduler timer wheel is millisecond based. Round deadlines and
+    // intervals up so nanosecond requests can never expire early.
+    private static bool TryTimespecToCeilMilliseconds(long sec, long nsec, out long ms)
+    {
+        ms = 0;
+        if (sec < 0 || nsec is < 0 or >= 1_000_000_000) return false;
+        var subMs = (nsec + 999_999L) / 1_000_000L;
+        if (sec > (long.MaxValue - subMs) / 1000) return false;
+        ms = checked(sec * 1000 + subMs);
+        return true;
+    }
+
     private static long GetProcessCpuMs(Process proc, bool userOnly, bool roundUp = false)
     {
         var snap = proc.GetSelfCpuTimeSnapshot();
@@ -458,12 +470,9 @@ public partial class SyscallManager
         var valueSec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(8, 4));
         var valueNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(12, 4));
 
-        if (intervalSec < 0 || valueSec < 0 ||
-            intervalNsec is < 0 or >= 1_000_000_000 || valueNsec is < 0 or >= 1_000_000_000)
+        if (!TryTimespecToCeilMilliseconds(intervalSec, intervalNsec, out var intervalMs) ||
+            !TryTimespecToCeilMilliseconds(valueSec, valueNsec, out var valueMs))
             return -(int)Errno.EINVAL;
-
-        var intervalMs = (ulong)(intervalSec * 1000L + intervalNsec / 1000000L);
-        var valueMs = (ulong)(valueSec * 1000L + valueNsec / 1000000L);
 
         // Fetch old after validation; a rejected value must not clobber old_value.
         if (oldPtr != 0) await SysTimerGetTime32(engine, timerId, oldPtr, 0, 0, 0, 0);
@@ -472,8 +481,8 @@ public partial class SyscallManager
         timer.ActiveTimer?.Cancel();
         timer.ActiveTimer = null;
         timer.OverrunCount = 0;
-        timer.IntervalMs = intervalMs;
-        timer.ValueMs = valueMs;
+        timer.IntervalMs = (ulong)intervalMs;
+        timer.ValueMs = (ulong)valueMs;
 
         if (valueMs > 0)
         {
@@ -488,9 +497,9 @@ public partial class SyscallManager
                 }
             }
 
-            var targetDelayMs = (long)valueMs;
+            var targetDelayMs = valueMs;
             if ((flags & 1) != 0) // TIMER_ABSTIME
-                targetDelayMs = AbsoluteClockDelayMs(scheduler, timer.ClockId, (long)valueMs);
+                targetDelayMs = AbsoluteClockDelayMs(scheduler, timer.ClockId, valueMs);
 
             if (targetDelayMs == 0 && valueMs > 0) targetDelayMs = 1; // Fire ASAP
 
@@ -520,13 +529,9 @@ public partial class SyscallManager
         var valueSec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(16, 8));
         var valueNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(24, 8));
 
-        if (intervalSec < 0 || valueSec < 0 ||
-            intervalNsec is < 0 or >= 1_000_000_000 || valueNsec is < 0 or >= 1_000_000_000 ||
-            intervalSec > long.MaxValue / 1000 || valueSec > long.MaxValue / 1000)
+        if (!TryTimespecToCeilMilliseconds(intervalSec, intervalNsec, out var intervalMs) ||
+            !TryTimespecToCeilMilliseconds(valueSec, valueNsec, out var valueMs))
             return -(int)Errno.EINVAL;
-
-        var intervalMs = (ulong)(intervalSec * 1000 + intervalNsec / 1000000);
-        var valueMs = (ulong)(valueSec * 1000 + valueNsec / 1000000);
 
         // Fetch old after validation; a rejected value must not clobber old_value.
         if (oldPtr != 0) await SysTimerGetTime64(engine, timerId, oldPtr, 0, 0, 0, 0);
@@ -535,8 +540,8 @@ public partial class SyscallManager
         timer.ActiveTimer?.Cancel();
         timer.ActiveTimer = null;
         timer.OverrunCount = 0;
-        timer.IntervalMs = intervalMs;
-        timer.ValueMs = valueMs;
+        timer.IntervalMs = (ulong)intervalMs;
+        timer.ValueMs = (ulong)valueMs;
 
         if (valueMs > 0)
         {
@@ -552,9 +557,9 @@ public partial class SyscallManager
             }
 
             // TIMER_ABSTIME (1): valueMs is an absolute CLOCK_REALTIME/MONOTONIC value.
-            var targetDelayMs = (long)valueMs;
+            var targetDelayMs = valueMs;
             if ((flags & 1) != 0)
-                targetDelayMs = AbsoluteClockDelayMs(scheduler, timer.ClockId, (long)valueMs);
+                targetDelayMs = AbsoluteClockDelayMs(scheduler, timer.ClockId, valueMs);
 
             if (targetDelayMs == 0 && valueMs > 0) targetDelayMs = 1; // Fire ASAP
 
@@ -674,9 +679,8 @@ public partial class SyscallManager
         var valueSec = BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(16, 8));
         var valueNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(24, 8));
 
-        if (intervalSec < 0 || valueSec < 0 ||
-            intervalNsec is < 0 or >= 1_000_000_000 || valueNsec is < 0 or >= 1_000_000_000 ||
-            intervalSec > long.MaxValue / 1000 || valueSec > long.MaxValue / 1000)
+        if (!TryTimespecToCeilMilliseconds(intervalSec, intervalNsec, out var intervalMs) ||
+            !TryTimespecToCeilMilliseconds(valueSec, valueNsec, out var valueMs))
             return -(int)Errno.EINVAL;
 
         if (timerFd.IsAlarm && !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm))
@@ -690,10 +694,7 @@ public partial class SyscallManager
 
         var isAbsolute = (flags & LinuxConstants.TFD_TIMER_ABSTIME) != 0;
 
-        var intervalMs = (ulong)(intervalSec * 1000 + intervalNsec / 1000000);
-        var valueMs = (ulong)(valueSec * 1000 + valueNsec / 1000000);
-
-        timerFd.SetTime(task, (long)intervalMs, (long)valueMs, isAbsolute,
+        timerFd.SetTime(task, intervalMs, valueMs, isAbsolute,
             (flags & LinuxConstants.TFD_TIMER_CANCEL_ON_SET) != 0);
 
         return 0;

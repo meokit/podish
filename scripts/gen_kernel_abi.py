@@ -144,7 +144,7 @@ def bindings(functions):
             f'        [DllImport(NativeKernel.Library)]\n        {access} static extern {ret} {name}({params});')
     text = BANNER + 'using System.Runtime.InteropServices;\nusing Fiberish.Core;\n'
     for (namespace, owner), methods in groups.items():
-        shared = owner in ('NativeProcess', 'NativeTask', 'RegistryHandle')
+        shared = owner in ('NativeProcess', 'NativeTask', 'RegistryHandle', 'NativeTimerCounter')
         if not shared:
             text += '#if FIBER_NATIVE_KERNEL\n'
         text += f'\nnamespace Fiberish.{namespace}\n{{\n    internal sealed unsafe partial class {owner}\n    {{\n'

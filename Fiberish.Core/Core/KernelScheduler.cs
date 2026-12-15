@@ -78,7 +78,9 @@ public partial class KernelScheduler : IDisposable
     private int _cooperativeHostOperations;
     private int _nextTaskId { get => _tasks.LastId; set => _tasks.LastId = value; }
     private int _ownerThreadId;
-    private long _runStartTick;
+    // Maps scheduler wall elapsed milliseconds onto the timer wheel tick axis.
+    // Rebased only when an external/manual advance puts the wheel ahead of wall time.
+    private long _timerTickOffset;
     private int _waitingForWake;
 
     private long _foregroundLatencyGraceUntilTick;
@@ -1146,7 +1148,7 @@ public partial class KernelScheduler : IDisposable
         // when it moves the clock past T, so the tick that wakes at ceil(deadline) is one less.
         // This never fires before the requested delay and does not lose a whole millisecond.
         var elapsedMs = _sw.Elapsed.TotalMilliseconds;
-        var targetTick = _runStartTick + (long)Math.Ceiling(elapsedMs + delayMs) - 1;
+        var targetTick = _timerTickOffset + (long)Math.Ceiling(elapsedMs + delayMs) - 1;
         // Keep the wheel's own tick axis authoritative too: a test or a caller may advance
         // the timer wheel ahead of wall time, and the delay must still be honoured there.
         var wheelTick = _timerSystem.CurrentTick + delayMs;
@@ -1231,10 +1233,12 @@ public partial class KernelScheduler : IDisposable
 #endif
         if (!resuming)
         {
-            _runStartTick = _timerSystem.CurrentTick;
+            var mappedNow = _timerTickOffset + _sw.ElapsedMilliseconds;
+            if (_timerSystem.CurrentTick > mappedNow)
+                _timerTickOffset = _timerSystem.CurrentTick - _sw.ElapsedMilliseconds;
             Logger.LogInformation("KernelScheduler started.");
         }
-        var startTick = _runStartTick;
+        var startTick = _timerTickOffset;
         var deadline = sliced ? _sw.Elapsed.TotalMilliseconds + sliceMs : 0;
         var result = SliceResult.Completed;
         var exitReason = "running=false";
@@ -1382,13 +1386,13 @@ public partial class KernelScheduler : IDisposable
                     if (nextTick.HasValue)
                     {
                         // Advance processes the timer while moving past its tick.
-                        waitTimeMs = nextTick.Value - (double)_runStartTick + 1 - elapsedMs;
+                        waitTimeMs = nextTick.Value - (double)_timerTickOffset + 1 - elapsedMs;
                         if (waitTimeMs <= 0)
                             waitTimeMs = Math.Max(0.05, Math.Floor(elapsedMs) + 1 - elapsedMs);
                     }
                     if (maxTicks > 0)
                     {
-                        var remainingLimitMs = Math.Max(0, maxTicks - (double)_runStartTick - elapsedMs);
+                        var remainingLimitMs = Math.Max(0, maxTicks - (double)_timerTickOffset - elapsedMs);
                         if (infiniteWait || remainingLimitMs < waitTimeMs)
                         {
                             infiniteWait = false;

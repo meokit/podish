@@ -24,7 +24,6 @@ namespace Fiberish.Syscalls
     }
 }
 #endif
-#if FIBER_NATIVE_KERNEL
 
 namespace Fiberish.Syscalls
 {
@@ -50,7 +49,6 @@ namespace Fiberish.Syscalls
         private static extern short fk_timerfd_poll(NativeTimerCounter @timer);
     }
 }
-#endif
 #if FIBER_NATIVE_KERNEL
 
 namespace Fiberish.VFS

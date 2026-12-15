@@ -84,8 +84,8 @@ public partial class SyscallManager
         var valueSec = BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(8, 4));
         var valueNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(12, 4));
 
-        if (intervalSec < 0 || valueSec < 0 ||
-            (uint)intervalNsec >= 1_000_000_000 || (uint)valueNsec >= 1_000_000_000)
+        if (!TryTimespecToCeilMilliseconds(intervalSec, intervalNsec, out var intervalMs) ||
+            !TryTimespecToCeilMilliseconds(valueSec, valueNsec, out var valueMs))
             return -(int)Errno.EINVAL;
         if (timerFd.IsAlarm && !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm))
             return -(int)Errno.EPERM;
@@ -98,12 +98,7 @@ public partial class SyscallManager
 
         var isAbsolute = (flags & LinuxConstants.TFD_TIMER_ABSTIME) != 0;
 
-        var intervalMs = (ulong)((long)intervalSec * 1000 + intervalNsec / 1_000_000);
-        var valueMs = (ulong)((long)valueSec * 1000 + valueNsec / 1_000_000);
-        if (intervalMs > long.MaxValue || valueMs > long.MaxValue)
-            return -(int)Errno.EINVAL;
-
-        timerFd.SetTime(task, (long)intervalMs, (long)valueMs, isAbsolute,
+        timerFd.SetTime(task, intervalMs, valueMs, isAbsolute,
             (flags & LinuxConstants.TFD_TIMER_CANCEL_ON_SET) != 0);
 
         return 0;

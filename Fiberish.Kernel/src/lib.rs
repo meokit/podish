@@ -12,7 +12,6 @@ mod dcache;
 mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 mod epoll;
-#[cfg(not(target_arch = "wasm32"))]
 mod event;
 mod exit;
 mod fd;

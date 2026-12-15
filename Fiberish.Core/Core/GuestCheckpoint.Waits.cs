@@ -293,6 +293,14 @@ internal static class GuestCheckpointWaits
                 if (timedFiles.TryGetValue(order, out var fileTimer))
                 {
                     var delay = fileTimer.State.TimerDelay!.Value;
+                    // Restored guest monotonic time starts at the captured epoch.
+                    // Keep an absolute timerfd at least until its guest deadline
+                    // when wheel ticks and sub-millisecond epochs round apart.
+                    if (fileTimer.State.MonotonicDeadlineMs is long deadlineMs)
+                    {
+                        var remaining = deadlineMs - scheduler.GuestMonotonicMilliseconds;
+                        if (remaining > delay) delay = remaining;
+                    }
                     var timer = scheduler.RestoreCheckpointTimer(checked(timerBase + delay), fileTimer.Inode.CreateCheckpointTimerCallback());
                     restoredTimers.Add(timer);
                     fileTimer.Inode.RestoreCheckpointTimer(scheduler, timer, delay);

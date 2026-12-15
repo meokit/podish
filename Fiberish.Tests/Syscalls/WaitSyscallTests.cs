@@ -312,10 +312,15 @@ public class WaitSyscallTests
         using var env = new TestEnv();
         const uint ptr = 0x43000;
         env.MapUserPage(ptr);
-        var now = await ReadClockNs(env, clock, ptr);
         var sw = Stopwatch.StartNew();
-        WriteDeadline64(env, ptr, now + 50_000_000);
-        Assert.Equal(0, await env.Invoke("SysClockNanosleepTime64", clock, 1, ptr, 0, 0, 0));
+        var now = await ReadClockNs(env, clock, ptr);
+        var deadline = now + 50_000_000;
+        WriteDeadline64(env, ptr, deadline);
+        var (rc, finished) = await env.InvokeThenReadClockNs("SysClockNanosleepTime64", clock, 1, ptr, 0, 0, 0,
+            clock, ptr);
+        Assert.Equal(0, rc);
+        Assert.True(finished >= deadline,
+            $"Clock nanosleep returned at guest time {finished} before deadline {deadline}.");
         Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
     }
 
@@ -330,13 +335,16 @@ public class WaitSyscallTests
         env.MapUserPage(ptr);
         env.Write(futex, BitConverter.GetBytes(1u));
         var clock = realtime ? LinuxConstants.CLOCK_REALTIME : LinuxConstants.CLOCK_MONOTONIC;
-        var now = await ReadClockNs(env, (uint)clock, ptr);
         var sw = Stopwatch.StartNew();
-        WriteDeadline64(env, ptr, now + 50_000_000);
+        var now = await ReadClockNs(env, (uint)clock, ptr);
+        var deadline = now + 50_000_000;
+        WriteDeadline64(env, ptr, deadline);
         var op = (uint)(LinuxConstants.FUTEX_WAIT_BITSET | (realtime ? LinuxConstants.FUTEX_CLOCK_REALTIME : 0));
-        var rc = await env.Invoke("SysFutexTime64", futex, op, 1, ptr, 0,
-            LinuxConstants.FUTEX_BITSET_MATCH_ANY);
+        var (rc, finished) = await env.InvokeThenReadClockNs("SysFutexTime64", futex, op, 1, ptr, 0,
+            LinuxConstants.FUTEX_BITSET_MATCH_ANY, (uint)clock, ptr);
         Assert.Equal(-(int)Errno.ETIMEDOUT, rc);
+        Assert.True(finished >= deadline,
+            $"Futex wait returned at guest time {finished} before deadline {deadline}.");
         Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
     }
 
@@ -347,20 +355,24 @@ public class WaitSyscallTests
     public async Task GuestClocks_AbsoluteTimerFdExpiresAtGuestDeadline(uint clock)
     {
         using var env = new TestEnv();
-        const uint ptr = 0x43000;
+        const uint ptr = 0x43000, clockPtr = 0x43100;
         env.MapUserPage(ptr);
         var fd = await env.Invoke("SysTimerFdCreate", clock, 0, 0, 0, 0, 0);
         Assert.True(fd >= 0);
-        var now = await ReadClockNs(env, clock, ptr);
         var sw = Stopwatch.StartNew();
+        var now = await ReadClockNs(env, clock, ptr);
         var deadline = now + 50_000_000;
         var it = new byte[16];
         BinaryPrimitives.WriteInt32LittleEndian(it.AsSpan(8, 4), checked((int)(deadline / 1_000_000_000L)));
         BinaryPrimitives.WriteInt32LittleEndian(it.AsSpan(12, 4), (int)(deadline % 1_000_000_000L));
         env.Write(ptr, it);
         Assert.Equal(0, await env.Invoke("SysTimerFdSetTime", (uint)fd, LinuxConstants.TFD_TIMER_ABSTIME, ptr, 0, 0, 0));
-        Assert.Equal(8, await env.Invoke("SysRead", (uint)fd, ptr, 8, 0, 0, 0));
+        var (readRc, finished) = await env.InvokeThenReadClockNs("SysRead", (uint)fd, ptr, 8, 0, 0, 0,
+            clock, clockPtr);
+        Assert.Equal(8, readRc);
         Assert.Equal(1UL, BinaryPrimitives.ReadUInt64LittleEndian(env.Read(ptr, 8)));
+        Assert.True(finished >= deadline,
+            $"timerfd read returned at guest time {finished} before deadline {deadline}.");
         Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
     }
 
@@ -1351,6 +1363,31 @@ public class WaitSyscallTests
             return Scheduler.IsSchedulerThread && Scheduler.CurrentTask == Task
                 ? Call()
                 : new ValueTask<int>(RunOnScheduler(Call));
+        }
+
+        public Task<(int Result, long GuestClockNs)> InvokeThenReadClockNs(
+            string methodName, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6,
+            uint clock, uint clockPtr)
+        {
+            var method = typeof(SyscallManager).GetMethod(methodName, BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(method);
+            var clockMethod = typeof(SyscallManager).GetMethod("SysClockGetTime64",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(clockMethod);
+
+            return RunOnScheduler(async () =>
+            {
+                var result = await (ValueTask<int>)method!.Invoke(SyscallManager,
+                    [Engine, a1, a2, a3, a4, a5, a6])!;
+                var clockRc = await (ValueTask<int>)clockMethod!.Invoke(SyscallManager,
+                    [Engine, clock, clockPtr, 0u, 0u, 0u, 0u])!;
+                Assert.Equal(0, clockRc);
+                var ts = new byte[16];
+                Assert.True(Engine.CopyFromUser(clockPtr, ts));
+                var guestClockNs = BinaryPrimitives.ReadInt64LittleEndian(ts.AsSpan(0, 8)) * 1_000_000_000L +
+                                   BinaryPrimitives.ReadInt64LittleEndian(ts.AsSpan(8, 8));
+                return (result, guestClockNs);
+            });
         }
 
         private Task<T> RunOnScheduler<T>(Func<ValueTask<T>> action)
