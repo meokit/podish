@@ -1441,39 +1441,83 @@ mod tests {
         pool.shutdown().unwrap();
     }
 
+    #[test]
+    fn pool_stop_cancels_pending_and_drains_running_tracked_once() {
+        let pool = pooled(2);
+        let running = pool.submit_tracked(0, 0x31).unwrap();
+        let pending = pool.submit_tracked(1, 0x52).unwrap();
+        let WorkerStep::Run(step) = pool.claim_step(0).unwrap() else {
+            panic!("expected running tracked step");
+        };
+        assert_eq!(step.payload, 0x31);
+        pool.stop();
+
+        let cancelled = pool.try_take(pending).expect("pending cancellation");
+        assert_eq!(cancelled.ticket, pending);
+        assert_eq!(cancelled.payload, 0x52);
+        assert_eq!(cancelled.phase, CompletionPhase::Stopped);
+        assert!(pool.try_take(pending).is_none());
+        assert!(pool.try_take(running).is_none());
+        assert_eq!(pool.lane_phase(0).unwrap(), WorkerPhase::Stopping);
+        assert_eq!(pool.lane_phase(1).unwrap(), WorkerPhase::Stopped);
+
+        assert_eq!(
+            pool.finish_step(0, step, StepOutcome::Complete).unwrap(),
+            PoolFinish::Stopped
+        );
+        let drained = pool.try_take(running).expect("running drain completion");
+        assert_eq!(drained.ticket, running);
+        assert_eq!(drained.payload, 0x31);
+        assert_eq!(drained.phase, CompletionPhase::Stopped);
+        assert!(pool.try_take(running).is_none());
+        assert!(pool.try_take(pending).is_none());
+        assert_eq!(pool.state(), PoolState::Stopped);
+        pool.wait_stopped();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn native_pool_shutdown_drains_tracked_running_and_cancels_pending() {
+    fn native_pool_shutdown_drains_held_running_tracked_once() {
         use crate::resident::{NativePool, StepHandler};
-        use std::sync::Barrier;
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
 
-        let entered = std::sync::Arc::new(Barrier::new(2));
-        let release = std::sync::Arc::new(Barrier::new(2));
-        let handler: std::sync::Arc<StepHandler> = {
-            let entered = std::sync::Arc::clone(&entered);
-            let release = std::sync::Arc::clone(&release);
-            std::sync::Arc::new(move |lane, _step| {
-                if lane == 0 {
-                    entered.wait();
-                    release.wait();
-                }
-                StepOutcome::Complete
-            })
-        };
-        let pool = NativePool::start(2, 0, "shutdown vCPU", handler).unwrap();
-        let running = pool.pool().submit_tracked(0, 1).unwrap();
-        entered.wait();
-        let pending = pool.pool().submit_tracked(1, 2).unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let release_rx = Mutex::new(release_rx);
+        let handler: Arc<StepHandler> = Arc::new(move |_lane, _step| {
+            entered_tx.try_send(()).expect("handler entry signal");
+            match release_rx
+                .lock()
+                .expect("release receiver lock")
+                .recv_timeout(Duration::from_secs(2))
+            {
+                Ok(()) => StepOutcome::Complete,
+                Err(_) => StepOutcome::Failed,
+            }
+        });
+        let pool = NativePool::start(1, 0, "shutdown vCPU", handler).unwrap();
+        let release = release_tx;
+        let ticket = pool.pool().submit_tracked(0, 0xabc).unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("handler did not enter");
+        assert_eq!(pool.pool().lane_phase(0).unwrap(), WorkerPhase::Running);
         pool.request_stop();
-        let cancelled = pool.pool().try_take(pending).expect("pending cancellation");
-        assert_eq!(cancelled.phase, CompletionPhase::Stopped);
-        assert!(pool.pool().try_take(running).is_none());
-        release.wait();
-        let shared = std::sync::Arc::clone(pool.pool());
+        assert_eq!(pool.pool().lane_phase(0).unwrap(), WorkerPhase::Stopping);
+        assert!(pool.pool().try_take(ticket).is_none());
+
+        release.try_send(()).expect("release handler");
+        let shared = Arc::clone(pool.pool());
         pool.shutdown().unwrap();
-        let drained = shared.try_take(running).expect("running drain completion");
-        assert_eq!(drained.phase, CompletionPhase::Stopped);
-        assert_eq!(drained.payload, 1);
+        let completion = shared.try_take(ticket).expect("shutdown completion");
+        assert_eq!(completion.ticket, ticket);
+        assert_eq!(completion.payload, 0xabc);
+        assert_eq!(completion.phase, CompletionPhase::Stopped);
+        assert!(shared.try_take(ticket).is_none());
+        assert_eq!(shared.lane_phase(0).unwrap(), WorkerPhase::Stopped);
+        assert_eq!(shared.state(), PoolState::Stopped);
     }
 
     #[test]
