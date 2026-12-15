@@ -131,6 +131,12 @@ try {
     b31_marker = "[b31] browser directed interrupt ok lanes=2,4 target=held reasons=debug+preempt receipts=ascending retired=after_exit own_sets=empty"
     require(sum(mark == b31_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust directed interrupt evidence: {b31_marker}; log={rust_thread_marks}")
+    b31_idle_marker = (
+        "[b31] browser idle ok lanes=0,1 unrelated=unnotified park=wake_once "
+        "exit=wake_rejected calls=2 recheck=release"
+    )
+    require(sum(mark == b31_idle_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust idle marker evidence: {b31_idle_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

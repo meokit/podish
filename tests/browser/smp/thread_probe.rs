@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 #[path = "dispatch_probe.rs"]
 mod dispatch_probe;
+#[cfg(target_arch = "wasm32")]
+#[path = "idle_probe.rs"]
+mod idle_probe;
 
 const PEERS: usize = 3;
 const POOL_WORKERS: usize = 4;
@@ -746,6 +749,7 @@ struct ResumeSlot {
     timeout_ms: u32,
     target: u32,
     words: Arc<ResumeWords>,
+    probe: Option<idle_probe::ProbeHandle>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -801,9 +805,7 @@ unsafe extern "C" fn resume_start(arg: *mut c_void) -> *mut c_void {
 pub extern "C" fn fiber_smp_probe_resume(handle: u32) {
     let lane = (handle & 3) as usize;
     let generation = handle >> 2;
-    let mut rearm: Option<(u32, u32, u32, Arc<ResumeWords>)> = None;
-    let mut finish_lane = false;
-    {
+    let prepared = {
         let mut slots = match RESUME_SLOTS.lock() {
             Ok(slots) => slots,
             Err(_) => {
@@ -828,33 +830,53 @@ pub extern "C" fn fiber_smp_probe_resume(handle: u32) {
         let words = Arc::clone(&slot.words);
         let reason = words.reason.load(Ordering::Acquire);
         let module = words.module.load(Ordering::Acquire);
-        let resumes = words.resumes.fetch_add(1, Ordering::AcqRel) + 1;
-        words.last_reason.store(reason, Ordering::Release);
-        words.last_module.store(module, Ordering::Release);
-        let tls_ok = RESUME_TLS.with(|cell| {
-            let lane = cell.borrow();
-            match lane.as_ref() {
-                Some(value) => u32::from(
-                    value.id == handle
-                        && value.owner == resume_lane_address()
-                        && value.owner as u32 == words.tls_addr.load(Ordering::Acquire)
-                        && value.id == words.tls_id.load(Ordering::Acquire),
-                ),
-                None => 0,
+        let round = words.resumes.load(Ordering::Acquire).wrapping_add(1);
+        (
+            words,
+            slot.token,
+            slot.timeout_ms,
+            slot.target,
+            reason,
+            module,
+            round,
+            slot.probe.clone(),
+        )
+    };
+    let (words, token, timeout_ms, target, reason, module, round, probe) = prepared;
+    let tls_ok = RESUME_TLS.with(|cell| {
+        let lane = cell.borrow();
+        match lane.as_ref() {
+            Some(value) => u32::from(
+                value.id == handle
+                    && value.owner == resume_lane_address()
+                    && value.owner as u32 == words.tls_addr.load(Ordering::Acquire)
+                    && value.id == words.tls_id.load(Ordering::Acquire),
+            ),
+            None => 0,
+        }
+    });
+    if let (1, Some(probe)) = (reason, probe) {
+        idle_probe::on_resume(&probe, round);
+    }
+    let keep = tls_ok == 1 && reason == 1 && round < target;
+    if !keep {
+        if let Ok(mut slots) = RESUME_SLOTS.lock() {
+            if let Some(slot) = slots.get_mut(lane).and_then(|slot| slot.as_mut()) {
+                if slot.handle == handle {
+                    slot.active = false;
+                }
             }
-        });
-        words.tls_match.store(tls_ok, Ordering::Release);
-        let keep = tls_ok == 1 && reason == 1 && resumes < slot.target;
-        if keep {
-            words.reason.store(0, Ordering::Release);
-            words.module.store(0, Ordering::Release);
-            rearm = Some((slot.token, slot.timeout_ms, handle, Arc::clone(&words)));
-        } else {
-            slot.active = false;
-            finish_lane = true;
         }
     }
-    if let Some((token, timeout_ms, handle, words)) = rearm {
+    if keep {
+        words.reason.store(0, Ordering::Release);
+        words.module.store(0, Ordering::Release);
+    }
+    words.last_reason.store(reason, Ordering::Release);
+    words.last_module.store(module, Ordering::Release);
+    words.tls_match.store(tls_ok, Ordering::Release);
+    words.resumes.fetch_add(1, Ordering::AcqRel);
+    if keep {
         let word_ptr = words.as_ref() as *const ResumeWords as *mut u32;
         let armed =
             unsafe { wasm_ffi::SmpProbeResumeArm(token, timeout_ms as i32, word_ptr, handle) };
@@ -867,8 +889,7 @@ pub extern "C" fn fiber_smp_probe_resume(handle: u32) {
                 }
             }
         }
-    }
-    if finish_lane {
+    } else {
         destroy_resume_lane();
     }
 }
@@ -912,6 +933,7 @@ fn register_resume(
         timeout_ms,
         target,
         words: Arc::clone(&words),
+        probe: None,
     });
     Ok((handle, words))
 }
@@ -923,6 +945,30 @@ fn unregister_resume(lane: u32) {
             *slot = None;
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn attach_resume_probe(
+    lane: u32,
+    handle: u32,
+    probe: idle_probe::ProbeHandle,
+) -> Result<(), String> {
+    let mut slots = RESUME_SLOTS
+        .lock()
+        .map_err(|_| "resume slot lock poisoned".to_string())?;
+    let Some(slot) = slots.get_mut(lane as usize).and_then(|slot| slot.as_mut()) else {
+        return Err(format!("resume lane {lane} unavailable for idle probe"));
+    };
+    if !slot.active || slot.handle != handle {
+        return Err(format!(
+            "resume lane {lane} handle {handle:#x} mismatch for idle probe"
+        ));
+    }
+    if slot.probe.is_some() {
+        return Err(format!("resume lane {lane} already has an idle probe"));
+    }
+    slot.probe = Some(probe);
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -985,54 +1031,82 @@ fn join_resume(run: &ResumeRun) -> Result<(), String> {
 fn test_resume_boundary() -> Result<(), String> {
     assert_eq!(std::mem::size_of::<ResumeWords>(), 40);
     let module_token = 0x7001u32;
+    let mut idle = idle_probe::Owner::start()?;
     let run = spawn_resume(1, module_token, 2000, 3)?;
-    for round in 1..=3u32 {
-        if round > 1 {
+    let exchange = (|| -> Result<(), String> {
+        attach_resume_probe(run.lane, run.handle, idle.probe())?;
+        for round in 1..=3u32 {
+            if round > 1 {
+                wait_until(
+                    || run.words.armed.load(Ordering::Acquire) >= round,
+                    2000,
+                    "resume rearm",
+                )?;
+            }
+            let thread = run.words.pthread.load(Ordering::Acquire);
+            let posted = unsafe { wasm_ffi::SmpProbePostResumeModule(thread, module_token) };
+            if posted != 1 {
+                return Err(format!(
+                    "could not post module round {round} to resume worker"
+                ));
+            }
             wait_until(
-                || run.words.armed.load(Ordering::Acquire) >= round,
-                2000,
-                "resume rearm",
+                || run.words.resumes.load(Ordering::Acquire) >= round,
+                3000,
+                "resume message delivery",
             )?;
+            if run.words.last_reason.load(Ordering::Acquire) != 1
+                || run.words.last_module.load(Ordering::Acquire) != 42
+            {
+                return Err(format!(
+                    "resume round {round} wrong result: reason={} module={}",
+                    run.words.last_reason.load(Ordering::Acquire),
+                    run.words.last_module.load(Ordering::Acquire)
+                ));
+            }
+            idle.after_round(round)?;
         }
+        Ok(())
+    })();
+    if exchange.is_err() {
         let thread = run.words.pthread.load(Ordering::Acquire);
-        let posted = unsafe { wasm_ffi::SmpProbePostResumeModule(thread, module_token) };
-        if posted != 1 {
-            return Err(format!(
-                "could not post module round {round} to resume worker"
-            ));
-        }
-        wait_until(
-            || run.words.resumes.load(Ordering::Acquire) >= round,
-            3000,
-            "resume message delivery",
-        )?;
-        if run.words.last_reason.load(Ordering::Acquire) != 1
-            || run.words.last_module.load(Ordering::Acquire) != 42
-        {
-            return Err(format!(
-                "resume round {round} wrong result: reason={} module={}",
-                run.words.last_reason.load(Ordering::Acquire),
-                run.words.last_module.load(Ordering::Acquire)
-            ));
+        if thread != 0 {
+            let _ = unsafe { wasm_ffi::SmpProbePostResumeStop(thread, module_token) };
         }
     }
-    join_resume(&run)?;
-    if run.words.tls_match.load(Ordering::Acquire) != 1 {
-        return Err("resume boundary did not preserve thread-local ownership".to_string());
+    if let Err(join_error) = join_resume(&run) {
+        std::mem::forget(idle);
+        return Err(match exchange {
+            Ok(()) => join_error,
+            Err(error) => format!("{error}; {join_error}"),
+        });
     }
-    if run.words.resumes.load(Ordering::Acquire) != 3 {
-        return Err("resume boundary delivered duplicate callbacks".to_string());
-    }
-    let stale_before = RESUME_STALE.load(Ordering::Acquire);
-    fiber_smp_probe_resume(run.handle);
-    fiber_smp_probe_resume((run.handle & !3) | 2);
-    if RESUME_STALE.load(Ordering::Acquire) < stale_before + 2 {
-        return Err("stale or wrong-lane resume callbacks were accepted".to_string());
-    }
-    if run.words.resumes.load(Ordering::Acquire) != 3 {
-        return Err("stale resume callback changed live state".to_string());
-    }
+    let validation = (|| -> Result<(), String> {
+        exchange?;
+        if run.words.tls_match.load(Ordering::Acquire) != 1 {
+            return Err("resume boundary did not preserve thread-local ownership".to_string());
+        }
+        if run.words.resumes.load(Ordering::Acquire) != 3 {
+            return Err("resume boundary delivered duplicate callbacks".to_string());
+        }
+        let stale_before = RESUME_STALE.load(Ordering::Acquire);
+        fiber_smp_probe_resume(run.handle);
+        fiber_smp_probe_resume((run.handle & !3) | 2);
+        if RESUME_STALE.load(Ordering::Acquire) < stale_before + 2 {
+            return Err("stale or wrong-lane resume callbacks were accepted".to_string());
+        }
+        if run.words.resumes.load(Ordering::Acquire) != 3 {
+            return Err("stale resume callback changed live state".to_string());
+        }
+        Ok(())
+    })();
     unregister_resume(run.lane);
+    let finished = idle.finish();
+    validation?;
+    finished?;
+    println!(
+        "[b31] browser idle ok lanes=0,1 unrelated=unnotified park=wake_once exit=wake_rejected calls=2 recheck=release"
+    );
 
     let timeout_token = 0x7002u32;
     let started = Instant::now();

@@ -205,6 +205,8 @@ NetstackRustToolchain=1.99.1 python3 -B tests/browser/smp/run.py --root "$HOME/.
 
 [Chrome 测试](../tests/browser/smp/dispatch_probe.rs)中，lane 0 在第一次回调向最高编号的 lane 依次发送调试、抢占和调试请求，第二次回调检查目标仍在执行。目标在其他 lane 完成后读取合并的原因。线程结束后，测试检查执行已结束且旧票据不再接受请求。该测试沿用上面的 B30 命令。生产 guest 仍使用共享轮次停止字。
 
+[空闲唤醒测试](../tests/browser/smp/idle_probe.rs)在同一条 Browser pthread 上经历三次事件循环回调。lane 1 先登记空闲并返回事件循环。任务入队后，第二次回调检查通知、释放登记、执行任务并将其挂起，再次登记空闲。第一次唤醒成功，紧随其后的重复唤醒被拒绝。第三次回调核对任务代次不变、执行票据已更新，随后让任务退出。整个过程中 lane 0 保持空闲且未收到通知。测试由 JS 消息触发回调，生产调度器自动投递唤醒消息仍待接入。
+
 ### B32a 按地址空间暂停任务派发
 
 在受控 Rust 会话中，`DispatchGroup::pause_memory()` 在会话锁内校验线程组代次，按 [MemoryLifetime](../Fiberish.Kernel/src/mm_lifetime.rs) 实例暂停新派发。它向使用该实例的所有在途执行票据追加 `Invalidate`，包括已取得执行权但尚未进入内存保护区的任务，以及正在关闭的任务。调用方立即获得 [MemoryPause](../Fiberish.Kernel/src/exit/dispatch/mm_pause.rs)，无需等待其他 worker。
