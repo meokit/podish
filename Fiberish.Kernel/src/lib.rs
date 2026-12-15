@@ -2,7 +2,8 @@
 mod browser;
 
 // Browser workers borrow a round snapshot and stable futex and descriptor tables.
-// Tasks and ready queues are shared. Resident dispatch remains Native-only.
+// Tasks and ready queues are shared. The resident worker state machine is
+// shared with Browser; local futex dispatch remains Native-only.
 #[cfg(not(target_arch = "wasm32"))]
 mod coherence;
 #[cfg(not(target_arch = "wasm32"))]
@@ -55,8 +56,7 @@ mod pipe;
 #[cfg(not(target_arch = "wasm32"))]
 mod pressure;
 mod registry;
-#[cfg(not(target_arch = "wasm32"))]
-mod resident;
+pub mod resident;
 #[cfg(not(target_arch = "wasm32"))]
 mod restore_mm;
 #[cfg(not(target_arch = "wasm32"))]
