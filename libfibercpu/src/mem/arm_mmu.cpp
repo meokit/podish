@@ -7,6 +7,7 @@
 
 #include "logger.h"
 #include "state.h"
+#include "worker_defer.h"
 
 namespace fiberish::mem {
 
@@ -483,10 +484,12 @@ EmuStatus Mmu::signal_arm_fault(uint64_t address, Property permission) {
     auto& runtime = arm_runtime();
 #if FIBERCPU_BROWSER_SMP
     if (browser_lane) {
+        const bool write = has_property(permission, Property::Write);
+        const bool execute = has_property(permission, Property::Exec);
 #if FIBERCPU_BROWSER_BOOT_PROFILE
-        if (has_property(permission, Property::Exec))
+        if (execute)
             ++browser_lane->exec_faults;
-        else if (has_property(permission, Property::Write))
+        else if (write)
             ++browser_lane->write_faults;
         else
             ++browser_lane->read_faults;
@@ -494,9 +497,25 @@ EmuStatus Mmu::signal_arm_fault(uint64_t address, Property permission) {
         BrowserDefer(2);
         state->arm_fault_address = address;
         state->fault_vector = 14;
+        if (WorkerDeferActive(state)) {
+            const uint32_t access = (write ? 1u : 0u) | (execute ? 2u : 0u) |
+                                    ((execute || (state->can_restart_memory_fault && !has_arm_mem_hook())) ? 4u : 0u);
+            WorkerDeferFault(state, access, address);
+            return state->status;
+        }
         return state->status = EmuStatus::Fault;
     }
 #endif
+    if (WorkerDeferActive(state)) {
+        const bool write = has_property(permission, Property::Write);
+        const bool execute = has_property(permission, Property::Exec);
+        const uint32_t access = (write ? 1u : 0u) | (execute ? 2u : 0u) |
+                                ((execute || (state->can_restart_memory_fault && !has_arm_mem_hook())) ? 4u : 0u);
+        state->arm_fault_address = address;
+        state->fault_vector = 14;
+        WorkerDeferFault(state, access, address);
+        return state->status;
+    }
     if (runtime.fault_handler) {
         const auto previous_vector = state->fault_vector;
         const auto previous_fault = state->arm_fault_address;
@@ -535,13 +554,15 @@ EmuStatus Mmu::signal_arm_fault(uint64_t address, Property permission) {
 void Mmu::call_arm_mem_hook(uint64_t address, const void* value, size_t size, bool write) {
     const auto& runtime = arm_runtime();
     const auto* bytes = static_cast<const std::byte*>(value);
+    auto* state = get_state();
     for (size_t offset = 0; offset < size; offset += sizeof(uint64_t)) {
         uint64_t bits = 0;
         const auto count = std::min(sizeof bits, size - offset);
         std::memcpy(&bits, bytes + offset, count);
-        if (runtime.mem_hook) {
-            runtime.mem_hook(get_state(), address + offset, static_cast<uint32_t>(count), write, bits,
-                             runtime.mem_userdata);
+        if (WorkerDeferActive(state)) {
+            WorkerDeferMemHook(state);
+        } else if (runtime.mem_hook) {
+            runtime.mem_hook(state, address + offset, static_cast<uint32_t>(count), write, bits, runtime.mem_userdata);
         } else if (mem_hook && address + offset <= UINT32_MAX) {
             mem_hook(mem_hook_opaque, static_cast<uint32_t>(address + offset), static_cast<uint32_t>(count), write,
                      bits);

@@ -11,6 +11,7 @@
 #include "i386/ops.h"
 #include "i386/ops/builder_data_native.h"
 #include "state.h"
+#include "worker_defer.h"
 
 namespace fiberish {
 
@@ -45,6 +46,7 @@ FORCE_INLINE LogicFlow OpCmovWidth(LogicFuncParams) {
 inline void RaiseInterrupt(EmuState* state, GprCache& gpr, uint8_t vector, DecodedOp* op) {
     // Sync EIP
     state->ctx.eip = GetNextEip(state, op);
+    if (WorkerDeferInterrupt(state, vector)) return;
 
     // Check if hook handles it
     bool handled = false;

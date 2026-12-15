@@ -3,6 +3,7 @@
 #include <cstdio>
 #include "browser_smp.h"
 #include "state.h"
+#include "worker_defer.h"
 
 static LogCallback g_LogCallback = nullptr;
 static void* g_LogUserdata = nullptr;
@@ -16,6 +17,7 @@ void LogMsg(int level, const char* fmt, ...) {
 #if FIBERCPU_BROWSER_SMP
     if (fiberish::browser_lane) return;  // Log callbacks can re-enter CoreCLR.
 #endif
+    if (fiberish::WorkerDeferGlobalLog()) return;
     if (!g_LogCallback) return;
 
     char buffer[2048];
@@ -31,6 +33,10 @@ void LogMsgState(EmuState* state, int level, const char* fmt, ...) {
 #if FIBERCPU_BROWSER_SMP
     if (fiberish::browser_lane) return;  // Log callbacks can re-enter CoreCLR.
 #endif
+    if (fiberish::WorkerDeferActive(state)) {
+        fiberish::WorkerDeferLog(state);
+        return;
+    }
     if (state && state->log_callback) {
         char buffer[2048];
         va_list args;

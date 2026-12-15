@@ -93,10 +93,37 @@ enum class PendingMemOp : uint8_t {
     Write = 2,
 };
 
+// Per-execution deferral for the versioned worker slice ABI. Managed C
+// callbacks installed on the state are never invoked while active; the
+// deferred outcome is reported in the slice result and the fields restore
+// when the execution scope exits.
+struct WorkerCallbackDeferral {
+    bool active = false;
+    bool aarch64 = false;
+    bool tracking_work = false;
+    bool local_futex_resume = false;
+    bool browser_service_pending = false;
+    bool browser_stop_pending = false;
+    bool interrupt_pending = false;
+    uint8_t interrupt_vector = 0;
+    uint64_t interrupt_pc = 0;
+    bool fault_pending = false;
+    uint32_t fault_vector = 0;
+    uint32_t fault_access = 0;
+    uint64_t fault_address = 0;
+    uint64_t fault_pc = 0;
+    uint64_t deferred_interrupts = 0;
+    uint64_t deferred_faults = 0;
+    uint64_t deferred_mem_hooks = 0;
+    uint64_t deferred_logs = 0;
+    uint64_t consumed_work = 0;
+};
+
 struct EmuState {
     Context ctx;
     mem::Mmu mmu;
     HookManager hooks;
+    WorkerCallbackDeferral worker_deferral;
     EmuStatus status = EmuStatus::Stopped;
 
     // Fault Info

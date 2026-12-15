@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu_slice.h"
 #include "kernel_dispatch.h"
 #include "syscall_frame.h"
 

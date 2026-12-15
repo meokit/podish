@@ -16,6 +16,7 @@
 #include "mem/mmu_impl.h"
 #include "runtime_options.h"
 #include "state.h"
+#include "worker_defer.h"
 #if FIBERCPU_AARCH64_JIT
 #include "jit/arm_direct_jit.h"
 #if !FIBERCPU_AARCH64_WASM_JIT
@@ -276,7 +277,10 @@ struct ArmRoundPoll {
     [[nodiscard]] bool StopRequested() const {
 #if FIBERCPU_BROWSER_SMP
         // Only the owner drains IRQ bits, after the barrier.
-        if (irq_sequence != BrowserInterruptSequence()) return true;
+        if (irq_sequence != BrowserInterruptSequence()) {
+            if (WorkerDeferActive(&engine)) engine.worker_deferral.browser_stop_pending = true;
+            return true;
+        }
 #endif
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         if (jit && jit->FlushRequested()) return true;
@@ -332,6 +336,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
         ArmWasmJitPoll();
 #endif
     auto& cpu = *engine.arm;
+    if (engine.worker_deferral.local_futex_resume) cpu.x[0] = 0;
     engine.status = EmuStatus::Running;
     engine.fault_vector = 0xff;
     engine.arm_fault_address = 0;
@@ -516,6 +521,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if FIBERCPU_AARCH64_HOT_PROFILE
         if (memory.hot_profile) memory.hot_profile->retired += result.executed;
 #endif
+        WorkerAddConsumedWork(&engine, result.executed);
         remaining -= std::min(remaining, result.executed);
 #if FIBERCPU_AARCH64_SMP
         if constexpr (Cooperative) {
@@ -538,6 +544,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if FIBERCPU_AARCH64_HOT_PROFILE
             if (memory.hot_profile) memory.hot_profile->retired += result.executed;
 #endif
+            WorkerAddConsumedWork(&engine, result.executed);
             remaining -= result.executed;
         }
         if (engine.status != EmuStatus::Running) break;
@@ -555,6 +562,10 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                     // A handoff has already mutated the futex table. Never replay its SVC.
                     BrowserDefer(action == ARM_KERNEL_PARK || action == ARM_KERNEL_WAKE ? 3 : 1);
                     engine.status = EmuStatus::Yield;
+                    if (WorkerDeferActive(&engine)) {
+                        engine.worker_deferral.browser_service_pending = true;
+                        if (action == ARM_KERNEL_FALLBACK) WorkerDeferInterrupt(&engine, 0x80);
+                    }
                     break;
                 }
 #endif
@@ -577,6 +588,12 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                     }
                 }
 #endif
+                if (WorkerDeferActive(&engine)) {
+                    // The consumed SVC has already advanced PC. Do not call
+                    // managed syscall-frame or interrupt handlers on a worker.
+                    WorkerDeferInterrupt(&engine, 0x80);
+                    break;
+                }
                 if (engine.syscall_frame_handler) {
                     X86_SyscallFrame frame{};
                     frame.pc_after = cpu.pc;
@@ -602,6 +619,14 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                                       : result.reason == aarch64::Stop::Breakpoint ? 3
                                                                                    : 6;
                 engine.status = EmuStatus::Fault;
+                if (WorkerDeferActive(&engine) && !engine.worker_deferral.fault_pending) {
+                    const bool write = result.access == aarch64::Access::Write;
+                    const bool execute = result.access == aarch64::Access::Execute;
+                    const uint32_t access =
+                        (write ? 1u : 0u) | (execute ? 2u : 0u) |
+                        ((execute || (engine.can_restart_memory_fault && !engine.mmu.has_arm_mem_hook())) ? 4u : 0u);
+                    WorkerDeferFault(&engine, access, result.address);
+                }
                 break;
         }
         if (cache_pressure && engine.status == EmuStatus::Running && (!end_pc || cpu.pc != end_pc))

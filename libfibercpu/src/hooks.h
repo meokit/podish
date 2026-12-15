@@ -18,13 +18,8 @@ public:
     void set_interrupt_hook(uint8_t vector, InterruptHook handler) { handlers_[vector] = handler; }
 
     // Trigger an interrupt. Returns true if handled, false if emulator should
-    // fault.
-    bool on_interrupt(EmuState* state, uint8_t vector) {
-        if (handlers_[vector]) {
-            return handlers_[vector](state, vector);
-        }
-        return false;  // No hook -> Unhandled Interrupt -> Fault
-    }
+    // fault. Defined out of line so the worker-deferral scope stays internal.
+    bool on_interrupt(EmuState* state, uint8_t vector);
 
     // Standard #UD (Undefined Opcode) - Vector 6
     bool on_invalid_opcode(EmuState* state) { return on_interrupt(state, 6); }

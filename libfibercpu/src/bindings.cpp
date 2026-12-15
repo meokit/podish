@@ -18,6 +18,7 @@
 #include "guest_round_stop.h"
 #include "i386/decoder.h"
 #include "i386/dispatch.h"
+#include "worker_defer.h"
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
@@ -80,12 +81,6 @@ struct X86_MmuHandle {
 };
 
 #if FIBERCPU_I386_SMP || FIBERCPU_AARCH64_SMP
-struct AArch64_RoundStop {
-    std::atomic<unsigned> requested{0};
-    std::atomic<unsigned> initial_lanes{0};
-    std::atomic<uint64_t> continuation_limit{0};
-};
-
 GuestSmp_RoundStop* GuestSmp_CreateRoundStop() { return new (std::nothrow) GuestSmp_RoundStop; }
 
 void GuestSmp_DestroyRoundStop(GuestSmp_RoundStop* stop) { delete stop; }
@@ -249,6 +244,13 @@ static int InternalFaultBridge(void* opaque, uint32_t addr, int requested) {
     state->fault_addr = addr;
     const auto property = static_cast<mem::Property>(requested);
     const bool write = mem::has_property(property, mem::Property::Write);
+    if (WorkerDeferActive(state)) {
+        const bool exec = mem::has_property(property, mem::Property::Exec);
+        const uint32_t access = (write ? 1u : 0u) | (exec ? 2u : 0u) |
+                                ((exec || (state->can_restart_memory_fault && !state->mem_hook)) ? 4u : 0u);
+        WorkerDeferFault(state, access, addr);
+        return 0;
+    }
     if (FaultTraceEnabled()) {
         fprintf(stderr, "[Bridge] Fault addr=0x%x write=%d\n", addr, write);
     }
@@ -278,6 +280,10 @@ static int InternalFaultBridge(void* opaque, uint32_t addr, int requested) {
 
 static void InternalMemHookBridge(void* opaque, uint32_t addr, uint32_t size, int is_write, uint64_t val) {
     auto* state = static_cast<EmuState*>(opaque);
+    if (WorkerDeferActive(state)) {
+        WorkerDeferMemHook(state);
+        return;
+    }
     if (state->mem_hook) {
         state->mem_hook(state, addr, size, is_write, val, state->mem_userdata);
     }
@@ -1246,6 +1252,7 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 #if FIBERCPU_WASM_JIT
     WasmJitRecordExecutedInsts(total_run_insts);
 #endif
+    WorkerAddConsumedWork(state, total_run_insts);
     return 1;
 }
 
@@ -1794,7 +1801,11 @@ int X86_Step(EmuState* state) {
     state->rep_allowance = std::numeric_limits<uint32_t>::max();
 #endif
     state->rep_iterations = 0;
-    (void)ExecuteSingleInstructionOnStack(state);
+    const bool executed = ExecuteSingleInstructionOnStack(state);
+    if (executed) {
+        const uint64_t rep_charge = state->rep_iterations == 0 ? 0 : state->rep_iterations - 1;
+        WorkerAddConsumedWork(state, 1 + rep_charge);
+    }
     state->allow_write_exec_page = prev_allow_write_exec_page;
     state->intercept_exec_write_for_smc = prev_intercept_exec_write_for_smc;
 
@@ -1847,6 +1858,8 @@ void X86_SetSyscallFrameHook(EmuState* state, fiberish::SyscallFrameHandler hook
     state->syscall_frame_handler = hook;
     state->syscall_frame_userdata = hook ? userdata : nullptr;
 }
+// The worker slice entry checks the deferral scope before every direct
+// syscall_frame_handler call; the installed pointer itself stays intact.
 
 void X86_SetInterruptHook(EmuState* state, uint8_t vector, fiberish::InterruptHandler hook, void* userdata) {
     if (vector == 0x80) X86_SetSyscallFrameHook(state, nullptr, nullptr);
@@ -1854,6 +1867,7 @@ void X86_SetInterruptHook(EmuState* state, uint8_t vector, fiberish::InterruptHa
     state->interrupt_userdata[vector] = userdata;
 
     state->hooks.set_interrupt_hook(vector, [vector](EmuState* s, uint8_t v) {
+        if (WorkerDeferInterrupt(s, v)) return true;
         if (s->interrupt_handlers[vector]) {
             bool handled = s->interrupt_handlers[vector](s, (uint32_t)v, s->interrupt_userdata[vector]) != 0;
             return handled;
