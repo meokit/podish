@@ -699,10 +699,6 @@ mod native {
         }
     }
 
-    struct ReadyDispatchContext {
-        slot: i32,
-    }
-
     #[derive(Default)]
     struct ValidationScratch {
         tasks: Vec<u64>,
@@ -1705,36 +1701,33 @@ mod native {
         if pinned_cpu >= 64 {
             return Ok(None);
         }
-        let ctx = ReadyDispatchContext { slot: -1 };
-        let context = &ctx as *const ReadyDispatchContext as usize;
-        // SAFETY: dispatch callback only records the claimed slot.
-        let claimed = unsafe {
-            let leases = &*(plan.source as usize as *const crate::leases::Leases);
-            crate::leases::fk_leases_dispatch(
-                leases,
-                plan.leases_generation,
-                pinned_cpu,
-                1,
-                ready_claim_callback,
-                context,
-            )
-        };
-        let ctx = unsafe { &*(context as *const ReadyDispatchContext) };
-        if claimed == 0 {
+        // SAFETY: READY_LEASE plan validation guarantees a live Leases handle
+        // in `source`; selection holds only its own mutex (no coordinator lock).
+        let leases = unsafe { &*(plan.source as usize as *const crate::leases::Leases) };
+        let claimed = leases.claim_filtered(plan.leases_generation, pinned_cpu, |slot, binding| {
+            let Some(binding) = binding else {
+                // Anonymous callbacks keep post-claim corrupt-index errors.
+                return true;
+            };
+            // Reject owned out-of-bounds without consuming so the next best
+            // candidate can run, and bound-check before reading plan.requests.
+            if slot < 0 || slot as u32 >= plan.candidate_count {
+                return false;
+            }
+            // SAFETY: slot is within the validated candidate_count, so the
+            // borrowed request buffer (validated nonzero for candidates) is live.
+            let request = unsafe { &*plan.requests.add(slot as usize) };
+            request.task == binding.task
+                && request.cpu == binding.state
+                && (request.kernel_task == 0 || request.kernel_task == binding.task)
+        });
+        let Some(slot) = claimed else {
             return Ok(None);
-        }
-        if ctx.slot < 0 || ctx.slot as u32 >= plan.candidate_count {
+        };
+        if slot < 0 || slot as u32 >= plan.candidate_count {
             return Err(());
         }
-        Ok(Some(ctx.slot as u32))
-    }
-
-    unsafe extern "C" fn ready_claim_callback(context: usize, slot: i32) -> i32 {
-        unsafe {
-            let ctx = &mut *(context as *mut ReadyDispatchContext);
-            ctx.slot = slot;
-        }
-        0
+        Ok(Some(slot as u32))
     }
 
     fn take_local_candidate(pool: &CpuPool, pinned_cpu: u32) -> Result<Option<(u32, u64)>, ()> {
@@ -8818,4 +8811,6 @@ mod tests {
         assert_eq!(trace.observed_lane, STOP_LANE_NONE);
         assert_eq!(trace.logical_tid, STOP_TID_NONE);
     }
+
+    mod owned_leases;
 }

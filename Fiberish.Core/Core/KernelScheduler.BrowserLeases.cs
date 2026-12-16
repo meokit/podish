@@ -22,16 +22,14 @@ public partial class KernelScheduler
     // the owner reconciles the sorted claimed positions after the join.
     private sealed unsafe class BrowserLeases : IDisposable
     {
-        [StructLayout(LayoutKind.Sequential)]
-        private readonly record struct Route(ulong Allowed, int Slot, int Rank);
-
         private const int MaxCandidates = AArch64Native.BrowserLeasePlan.MaxLanes;
         private const int SwitchSamplesPerLane = 2;
 
         [DllImport(NativeKernel.Library)] private static extern nint fk_leases_new();
         [DllImport(NativeKernel.Library)] private static extern void fk_leases_drop(nint handle);
         [DllImport(NativeKernel.Library)]
-        private static extern ulong fk_leases_begin(nint handle, Route* routes, nuint count, ulong active);
+        private static extern ulong fk_leases_begin_owned(nint handle, NativeExitCoordinator coord,
+            OwnedRoute* routes, nuint count, ulong active);
         [DllImport(NativeKernel.Library)] private static extern int fk_leases_end(nint handle, ulong generation);
 
         private readonly bool _trace;
@@ -51,8 +49,8 @@ public partial class KernelScheduler
 
         internal BrowserLeases(bool trace)
         {
-            if (Unsafe.SizeOf<Route>() != 16)
-                throw new InvalidOperationException("Unexpected Browser ready lease route layout.");
+            if (Unsafe.SizeOf<OwnedRoute>() != 48)
+                throw new InvalidOperationException("Unexpected Browser owned ready lease route layout.");
             _trace = trace;
         }
 
@@ -147,13 +145,12 @@ public partial class KernelScheduler
                 if (active == 0) return false;
             }
 
-            var routes = stackalloc Route[MaxCandidates];
-            var offered = 0;
+            var routes = stackalloc OwnedRoute[MaxCandidates];
             try
             {
                 foreach (var task in owner._runQueue)
                 {
-                    if (offered == count) break;
+                    if (_count == count) break;
                     var eligible = task.AllowedCpus & active;
                     if (eligible == 0 || !ReferenceEquals(task.Process, process) ||
                         !ReferenceEquals(task.CommonKernel, owner) ||
@@ -184,7 +181,7 @@ public partial class KernelScheduler
                         }
                     }
                     if (!conflicts)
-                        for (var slot = 0; slot < offered; ++slot)
+                        for (var slot = 0; slot < _count; ++slot)
                         {
                             var earlier = _roots[slot]!;
                             if (ReferenceEquals(earlier, task) || ReferenceEquals(earlier.CPU, task.CPU) ||
@@ -207,15 +204,15 @@ public partial class KernelScheduler
                         AllowedCpus = task.AllowedCpus,
                         Cpu = (uint)task.LastVirtualCpu
                     };
-                    candidates[offered] = new AArch64Native.BrowserSlice
+                    candidates[_count] = new AArch64Native.BrowserSlice
                     {
                         State = task.CPU.State,
                         Kernel = kernel,
                         ContinuationLimit = AArch64Native.BrowserBudgetContinuationLimit
                     };
-                    _roots[offered] = task;
-                    routes[offered] = new Route(eligible, offered, task.DispatchRank);
-                    ++offered;
+                    routes[_count] = new OwnedRoute(task, eligible, _count, task.DispatchRank);
+                    _roots[_count] = task;
+                    ++_count;
                 }
             }
             catch
@@ -224,13 +221,12 @@ public partial class KernelScheduler
                 throw;
             }
 
-            if (offered == 0)
+            if (_count == 0)
             {
                 ClearRootsOnly();
                 return false;
             }
 
-            _count = offered;
             try
             {
                 if (_handle == 0)
@@ -239,10 +235,10 @@ public partial class KernelScheduler
                     if (_handle == 0)
                         throw new InvalidOperationException("Could not allocate Browser ready lease state.");
                 }
-                _generation = fk_leases_begin(_handle, routes, (nuint)offered, active);
+                _generation = fk_leases_begin_owned(_handle, owner._exit, routes, (nuint)_count, active);
                 if (_generation == 0)
                     throw new InvalidOperationException("Invalid Browser ready lease plan.");
-                plan->Reset(candidates, _handle, (uint)offered, _generation);
+                plan->Reset(candidates, _handle, (uint)_count, _generation);
                 ValidatePlan(candidates, plan);
                 _currentSubmission = NextSubmission();
                 _active = true;

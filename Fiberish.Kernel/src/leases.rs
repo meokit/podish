@@ -1,6 +1,8 @@
+use crate::exit::{ExitCoordinator, ReadyLeasePin};
 use std::sync::Mutex;
 
 const MAX_ROUTES: usize = 256;
+const REJECTED_WORDS: usize = MAX_ROUTES.div_ceil(64);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -10,9 +12,54 @@ pub struct Route {
     pub rank: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedRoute {
+    pub allowed: u64,
+    pub slot: i32,
+    pub rank: i32,
+    pub epoch: u64,
+    pub task: u64,
+    pub state: u64,
+    pub tid: i32,
+    pub ready_slot: i32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Route>() == 16);
+    assert!(std::mem::offset_of!(Route, allowed) == 0);
+    assert!(std::mem::offset_of!(Route, slot) == 8);
+    assert!(std::mem::offset_of!(Route, rank) == 12);
+    assert!(std::mem::size_of::<OwnedRoute>() == 48);
+    assert!(std::mem::offset_of!(OwnedRoute, allowed) == 0);
+    assert!(std::mem::offset_of!(OwnedRoute, slot) == 8);
+    assert!(std::mem::offset_of!(OwnedRoute, rank) == 12);
+    assert!(std::mem::offset_of!(OwnedRoute, epoch) == 16);
+    assert!(std::mem::offset_of!(OwnedRoute, task) == 24);
+    assert!(std::mem::offset_of!(OwnedRoute, state) == 32);
+    assert!(std::mem::offset_of!(OwnedRoute, tid) == 40);
+    assert!(std::mem::offset_of!(OwnedRoute, ready_slot) == 44);
+};
+
+// Opaque task/state numbers snapshotted from the plan. Never dereferenced or
+// retained as borrowed CPU data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedBinding {
+    // Native predicates compare the task identity; Browser compares the TID.
+    pub(crate) task: u64,
+    pub(crate) state: u64,
+    pub(crate) tid: i32,
+}
+
+struct OwnedEntry {
+    binding: OwnedBinding,
+    pin: ReadyLeasePin,
+}
+
 struct Entry {
     route: Route,
     claimed: bool,
+    owned: Option<OwnedEntry>,
 }
 
 struct State {
@@ -23,53 +70,88 @@ struct State {
     entries: Vec<Entry>,
 }
 
-pub struct Leases {
-    state: Mutex<State>,
-}
-
-impl Leases {
-    /// Claim one route for `cpu` whose slot is accepted by `accept`.
-    /// Rejected routes stay unclaimed and are skipped for this call; the
-    /// highest ranked remaining accepted route wins. Used by the Browser
-    /// coordinator to skip aliases/stale candidates without consuming a lease.
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn claim_filtered(
-        &self,
+impl State {
+    // Shared rank/mask/claim algorithm under the held state lock. Generation,
+    // active mask and the anonymous-only homogeneous guard are checked once.
+    fn claim_next(
+        &mut self,
         generation: u64,
-        cpu: u32,
-        mut accept: impl FnMut(i32) -> bool,
+        mask: u64,
+        anonymous_only: bool,
+        accept: &mut impl FnMut(i32, Option<OwnedBinding>) -> bool,
     ) -> Option<i32> {
-        if cpu >= 64 || generation == 0 {
+        if !self.open || self.generation != generation || self.active & mask == 0 {
             return None;
         }
-        let mask = 1u64 << cpu;
-        let mut state = self.state.lock().unwrap();
-        if !state.open || state.generation != generation || state.active & mask == 0 {
+        if anonymous_only
+            && self
+                .entries
+                .first()
+                .is_some_and(|entry| entry.owned.is_some())
+        {
             return None;
         }
-        let mut rejected = [0u64; MAX_ROUTES.div_ceil(64)];
+        let mut rejected = [0u64; REJECTED_WORDS];
         loop {
             let mut best: Option<usize> = None;
-            for (index, entry) in state.entries.iter().enumerate() {
+            for (index, entry) in self.entries.iter().enumerate() {
                 if entry.claimed || entry.route.allowed & mask == 0 {
                     continue;
                 }
                 if rejected[index / 64] & (1u64 << (index % 64)) != 0 {
                     continue;
                 }
-                if best.is_none_or(|best| entry.route.rank > state.entries[best].route.rank) {
+                if best.is_none_or(|best| entry.route.rank > self.entries[best].route.rank) {
                     best = Some(index);
                 }
             }
             let index = best?;
-            let slot = state.entries[index].route.slot;
-            if accept(slot) {
-                state.entries[index].claimed = true;
-                state.claimed += 1;
-                return Some(slot);
+            let entry = &self.entries[index];
+            let slot = entry.route.slot;
+            let owned = entry.owned.as_ref();
+            // Run the pure predicate before the final lock-free eligibility
+            // check. That check linearizes selection against task close: a
+            // close before it rejects, a later close is already in flight.
+            if !accept(slot, owned.map(|owned| owned.binding))
+                || owned.is_some_and(|owned| !owned.pin.eligible())
+            {
+                rejected[index / 64] |= 1u64 << (index % 64);
+                continue;
             }
-            rejected[index / 64] |= 1u64 << (index % 64);
+            self.entries[index].claimed = true;
+            self.claimed += 1;
+            return Some(slot);
         }
+    }
+}
+
+// Lock order: Leases::state, then ExitCoordinator only while pinning owned
+// routes at begin. Selection never takes the coordinator lock: the final
+// ReadyLeasePin::eligible check is lock-free, and the coordinator never takes
+// this lock. Only the pure selection predicate runs under the mutex;
+// fk_leases_dispatch invokes its callback outside it.
+pub struct Leases {
+    state: Mutex<State>,
+}
+
+impl Leases {
+    /// Claim one route for `cpu` accepted by `accept(slot, binding)`, where
+    /// `binding` is present for owned routes and absent for anonymous ones.
+    /// Rejected/stale routes stay unclaimed and are skipped for this call; the
+    /// highest ranked remaining route is considered next. Used by Native and
+    /// Browser selection gates without consuming a lease on a mismatch.
+    pub(crate) fn claim_filtered(
+        &self,
+        generation: u64,
+        cpu: u32,
+        mut accept: impl FnMut(i32, Option<OwnedBinding>) -> bool,
+    ) -> Option<i32> {
+        if cpu >= 64 || generation == 0 {
+            return None;
+        }
+        let mask = 1u64 << cpu;
+        let mut state = self.state.lock().unwrap();
+        state.claim_next(generation, mask, false, &mut accept)
     }
 }
 
@@ -127,7 +209,85 @@ pub unsafe extern "C" fn fk_leases_begin(
         .extend(routes.iter().copied().map(|route| Entry {
             route,
             claimed: false,
+            owned: None,
         }));
+    state.generation
+}
+
+/// # Safety
+/// `routes` may be null, which is rejected with `0`. Otherwise, when `count`
+/// is within `1..=256`, `routes` must point to a valid, aligned, immutable,
+/// readable array of `count` `OwnedRoute` values for the duration of this
+/// call. The borrow never escapes: retained pins own only the validated task
+/// allocation, never this slice or borrowed CPU data. `slot` is the dense plan
+/// index (`0..count`), while `ready_slot` is the task's ready-queue token
+/// index.
+#[no_mangle]
+pub unsafe extern "C" fn fk_leases_begin_owned(
+    leases: &Leases,
+    coord: &ExitCoordinator,
+    routes: *const OwnedRoute,
+    count: usize,
+    active: u64,
+) -> u64 {
+    if count == 0 || count > MAX_ROUTES || routes.is_null() || active == 0 {
+        return 0;
+    }
+    // SAFETY: the checks above rejected null/out-of-range counts, and the
+    // caller guarantees a valid aligned immutable readable slice of `count`
+    // OwnedRoute values for this call; the borrow does not escape.
+    let routes = unsafe { std::slice::from_raw_parts(routes, count) };
+    for (i, route) in routes.iter().enumerate() {
+        if route.slot != i as i32
+            || route.allowed & active == 0
+            || route.tid <= 0
+            || route.task == 0
+            || route.state == 0
+            || route.epoch == 0
+            || route.ready_slot < 0
+            || routes[..i].iter().any(|other| {
+                other.tid == route.tid
+                    || other.task == route.task
+                    || other.state == route.state
+                    || other.ready_slot == route.ready_slot
+            })
+        {
+            return 0;
+        }
+    }
+    let mut state = leases.state.lock().unwrap();
+    // Closed/generation preflight before any pin is acquired.
+    if state.open || state.generation == u64::MAX {
+        return 0;
+    }
+    state.entries.clear();
+    for route in routes {
+        let Some(pin) = coord.pin_ready_lease(route.tid, route.epoch, route.task, route.ready_slot)
+        else {
+            state.entries.clear();
+            return 0;
+        };
+        state.entries.push(Entry {
+            route: Route {
+                allowed: route.allowed,
+                slot: route.slot,
+                rank: route.rank,
+            },
+            claimed: false,
+            owned: Some(OwnedEntry {
+                binding: OwnedBinding {
+                    task: route.task,
+                    state: route.state,
+                    tid: route.tid,
+                },
+                pin,
+            }),
+        });
+    }
+    state.generation += 1;
+    state.active = active;
+    state.open = true;
+    state.claimed = 0;
     state.generation
 }
 
@@ -145,30 +305,15 @@ pub unsafe extern "C" fn fk_leases_dispatch(
     }
     let mask = 1u64 << cpu;
     let mut claimed = 0;
+    // Anonymous callbacks only; owned homogeneous batches stop before scanning.
+    let mut accept = |_: i32, binding: Option<OwnedBinding>| binding.is_none();
     while claimed < limit {
         let slot = {
             let mut state = leases.state.lock().unwrap();
-            if !state.open || state.generation != generation || state.active & mask == 0 {
+            let Some(slot) = state.claim_next(generation, mask, true, &mut accept) else {
                 break;
-            }
-            let mut best: Option<usize> = None;
-            for (index, entry) in state.entries.iter().enumerate() {
-                if !entry.claimed
-                    && entry.route.allowed & mask != 0
-                    && best.is_none_or(|best| entry.route.rank > state.entries[best].route.rank)
-                {
-                    best = Some(index);
-                }
-            }
-            match best {
-                Some(index) => {
-                    state.entries[index].claimed = true;
-                    let slot = state.entries[index].route.slot;
-                    state.claimed += 1;
-                    slot
-                }
-                None => break,
-            }
+            };
+            slot
         };
         claimed += 1;
         if callback(context, slot) == 0 {
@@ -185,8 +330,14 @@ pub extern "C" fn fk_leases_end(leases: &Leases, generation: u64) -> i32 {
         return -1;
     }
     state.open = false;
-    state.claimed
+    let claimed = state.claimed;
+    // Release owned pins and their retained Task references immediately.
+    state.entries.clear();
+    claimed
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod owned_acceptance;
 
 #[cfg(test)]
 mod tests {
@@ -269,11 +420,17 @@ mod tests {
         ];
         let generation = unsafe { fk_leases_begin(&leases, routes.as_ptr(), 2, 1) };
         assert!(generation != 0);
-        let first = leases.claim_filtered(generation, 0, |slot| slot != 0);
+        let first = leases.claim_filtered(generation, 0, |slot, binding| {
+            assert!(binding.is_none());
+            slot != 0
+        });
         assert_eq!(first, Some(1));
-        let second = leases.claim_filtered(generation, 0, |_| true);
+        let second = leases.claim_filtered(generation, 0, |_, binding| {
+            assert!(binding.is_none());
+            true
+        });
         assert_eq!(second, Some(0));
-        assert_eq!(leases.claim_filtered(generation, 0, |_| true), None);
+        assert_eq!(leases.claim_filtered(generation, 0, |_, _| true), None);
         assert_eq!(fk_leases_end(&leases, generation), 2);
     }
 

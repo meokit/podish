@@ -1807,8 +1807,18 @@ fn process_completion(
             let leases = unsafe { &*(leases_ptr as *const Leases) };
             let running_snapshot = round.running;
             let round_ref: &BrowserRound = round;
-            let claimed = leases.claim_filtered(generation, cpu, |slot| {
-                candidate_valid_at(round_ref, running_snapshot, slot, cpu)
+            // Selection runs this pure snapshot predicate before the final
+            // lock-free owned-pin eligibility check under the Leases mutex.
+            let claimed = leases.claim_filtered(generation, cpu, |slot, binding| {
+                if !candidate_valid_at(round_ref, running_snapshot, slot, cpu) {
+                    return false;
+                }
+                let Some(binding) = binding else {
+                    return true;
+                };
+                let slot = slot as usize;
+                round_ref.candidate_tids[slot] == binding.tid
+                    && round_ref.candidate_states[slot] as usize as u64 == binding.state
             });
             if let Some(slot) = claimed {
                 if slot < 0 || slot as u32 >= round.candidate_count {

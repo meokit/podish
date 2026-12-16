@@ -877,6 +877,20 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 [原生测试](../Fiberish.Kernel/src/exit/claim_ready.rs)覆盖重复领取、关闭竞争和编号复用。若关闭先完成，旧任务即使处于 `Ready` 也无法领取。若领取先完成，后续关闭撤销登记，已获得执行权的任务按现有流程收尾。[托管测试](../Fiberish.Tests/Core/KernelSchedulerTests.cs)还构造两套编号和代次相同的调度器，验证交换任务句柄时两边均拒绝领取且状态不变。
 
+### 校验仍在就绪队列中的批量候选
+
+[Native](../Fiberish.Core/Core/KernelScheduler.ReadyLeases.cs) 和 [Browser](../Fiberish.Core/Core/KernelScheduler.BrowserLeases.cs) 提交同一种 [48 字节候选记录](../Fiberish.Core/Core/KernelScheduler.LeaseRoute.cs)。其中 `slot` 是本轮计划的下标，`ready_slot` 是任务在就绪队列中的槽位。调度器在整轮中保持队列成员和槽位稳定，并持有任务及 CPU 的引用。槽位可以在轮次之间复用，单凭下标无法区分同一任务的两次入队。
+
+[Rust 租约表](../Fiberish.Kernel/src/leases.rs) 在开始时通过[退出协调器](../Fiberish.Kernel/src/exit.rs)核对每个任务的代次、组成员关系、实例地址、队列槽位和就绪状态。全部通过才打开新一代计划。每个候选持有一份来自登记槽的任务强引用。任务或组关闭、协调器销毁时，登记槽撤销[任务实例的资格](../Fiberish.Kernel/src/task.rs)。旧引用可以让对象存活，无法让已关闭的实例再次获得执行资格。
+
+选择时，[Native 执行池](../Fiberish.Kernel/src/resident/cpu.rs)核对请求里的任务和 CPU 地址，[Browser 协调器](../Fiberish.Kernel/src/resident/browser.rs)核对候选的线程编号和 CPU 地址。Rust 再检查就绪槽位、状态和登记标记。已撤销的候选不占用领取名额，其他符合条件的候选可以继续参与选择。最后一次读取登记标记时，若资格仍有效，选择即生效。此后发生的关闭按已有的在途工作流程收尾。
+
+这一步保留现有的轮次边界。C# 仍负责准备候选、推进和回收轮次。Native 的后续状态领取、Browser 在汇合后的状态结算和本地 futex 的 `Waiting` 恢复路径保持原有分工。
+
+[任务引用测试](../Fiberish.Kernel/src/exit/lease_pin.rs)检查关闭、编号复用和引用释放。[租约表测试](../Fiberish.Kernel/src/leases/owned_acceptance.rs)验证整批登记失败时没有遗留引用，并让多个线程同时领取候选、关闭登记。[执行池测试](../Fiberish.Kernel/src/resident/cpu/tests/owned_leases.rs)覆盖高优先级候选已经关闭，或其计划下标超出请求数组范围的情况。两种情况下，执行池都应跳过这一项，只执行一次有效候选。
+
+验证真实执行路径时，用[切换测试](../tests/browser/smp/lease_switch.py)在 Native CLI 和 Browser 中运行同一个 AArch64 ELF。单核检查线程身份、绑核和校验和，2 至 4 核还要求主通道以外的执行通道在同一次提交中为两个不同线程完成实际工作。每条通道最多记录两个样本，日志中的样本数不能用作总切换次数。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

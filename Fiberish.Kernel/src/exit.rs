@@ -4,7 +4,9 @@
 //! scheduler applies the queued work, so a recycled TID or TGID never receives
 //! an older task's signal. Closing is terminal: a closed epoch can never be
 //! reopened, and registration always allocates a fresh epoch.
-use crate::task::{fk_task_claim_ready, fk_task_identity, Task};
+use crate::task::{
+    fk_task_claim_ready, fk_task_identity, fk_task_ready_slot, fk_task_status, Task,
+};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,6 +17,21 @@ pub(crate) mod controlled;
 pub(crate) mod dispatch;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ffi_ownership;
+#[cfg(test)]
+mod lease_pin;
+
+// Match LaneStatus::READY.
+const TASK_STATUS_READY: i32 = 0;
+
+// Shared eligibility reads: exact queued slot, READY status, then the final
+// Acquire binding observation. Owner keeps queue and status stable during
+// selection; an earlier revocation rejects, a later close leaves selection in
+// flight.
+fn ready_lease_eligible(task: &Task, ready_slot: i32) -> bool {
+    fk_task_ready_slot(task) == ready_slot
+        && fk_task_status(task) == TASK_STATUS_READY
+        && task.dispatch_binding_live()
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TaskKey {
@@ -28,6 +45,30 @@ struct TaskSlot {
     // Present when the production owned entry registered this task; holds one
     // strong reference for the slot lifetime. Controlled entries leave it None.
     task: Option<Arc<Task>>,
+}
+
+impl Drop for TaskSlot {
+    fn drop(&mut self) {
+        // Only owned slots revoke; Rust drops the Arc immediately afterwards.
+        if let Some(task) = &self.task {
+            task.revoke_dispatch_binding();
+        }
+    }
+}
+
+/// A lock-free lease eligibility proof for one exact queued owned task.
+/// Holds its own Task Arc and the original queued ready slot. It exposes no
+/// bare Task and no mutable state.
+pub(crate) struct ReadyLeasePin {
+    task: Arc<Task>,
+    ready_slot: i32,
+}
+
+impl ReadyLeasePin {
+    /// Lock-free selection check for this pinned queued task.
+    pub(crate) fn eligible(&self) -> bool {
+        ready_lease_eligible(&self.task, self.ready_slot)
+    }
 }
 
 struct GroupSlot {
@@ -51,14 +92,21 @@ impl State {
         })
     }
 
+    fn live_slot(&self, key: TaskKey) -> Option<&TaskSlot> {
+        let task = self.tasks.get(&key.tid)?;
+        if task.epoch != key.epoch
+            || !self
+                .groups
+                .get(&task.tgid)
+                .is_some_and(|group| group.members.contains(&key.tid))
+        {
+            return None;
+        }
+        Some(task)
+    }
+
     fn is_live(&self, key: TaskKey) -> bool {
-        self.tasks.get(&key.tid).is_some_and(|task| {
-            task.epoch == key.epoch
-                && self
-                    .groups
-                    .get(&task.tgid)
-                    .is_some_and(|group| group.members.contains(&key.tid))
-        })
+        self.live_slot(key).is_some()
     }
 
     fn remove_task(&mut self, tid: i32) -> Option<TaskKey> {
@@ -145,6 +193,33 @@ pub struct ExitCoordinator(Mutex<State>);
 impl ExitCoordinator {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap()
+    }
+
+    /// Pin one live owned, queued READY task for route selection. `task` is
+    /// the opaque numeric identity of the exact retained Task allocation
+    /// (never dereferenced), and `ready_slot` is the original queued token
+    /// index. The coordinator lock validates the live TaskSlot, owned Arc
+    /// identity, queued slot and READY status before cloning the retained Arc.
+    pub(crate) fn pin_ready_lease(
+        &self,
+        tid: i32,
+        epoch: u64,
+        task: u64,
+        ready_slot: i32,
+    ) -> Option<ReadyLeasePin> {
+        if epoch == 0 || ready_slot < 0 || task == 0 {
+            return None;
+        }
+        let state = self.lock();
+        let slot = state.live_slot(TaskKey { tid, epoch })?;
+        let owned = slot.task.as_ref()?;
+        if Arc::as_ptr(owned) as usize as u64 != task || !ready_lease_eligible(owned, ready_slot) {
+            return None;
+        }
+        Some(ReadyLeasePin {
+            task: Arc::clone(owned),
+            ready_slot,
+        })
     }
 }
 
@@ -363,18 +438,13 @@ pub extern "C" fn fk_exit_task_claim_ready(
     }
     let tid = fk_task_identity(task, 14);
     let state = coord.lock();
-    let Some(slot) = state.tasks.get(&tid) else {
+    let Some(slot) = state.live_slot(TaskKey { tid, epoch }) else {
         return 0;
     };
-    if slot.epoch != epoch
-        || !state
-            .groups
-            .get(&slot.tgid)
-            .is_some_and(|group| group.members.contains(&tid))
-        || !slot
-            .task
-            .as_deref()
-            .is_some_and(|owned| std::ptr::eq(owned, task))
+    if !slot
+        .task
+        .as_deref()
+        .is_some_and(|owned| std::ptr::eq(owned, task))
     {
         return 0;
     }

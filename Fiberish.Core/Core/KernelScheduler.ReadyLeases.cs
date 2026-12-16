@@ -1,4 +1,5 @@
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Fiberish.Memory;
@@ -25,19 +26,23 @@ public partial class KernelScheduler
     // immutable during worker execution. Only the owner can retire tokens.
     private sealed unsafe class ReadyLeases : IDisposable
     {
-        [StructLayout(LayoutKind.Sequential)]
-        private readonly record struct Route(ulong Allowed, int Slot, int Rank);
-
         private sealed class Handle : SafeHandleZeroOrMinusOneIsInvalid
         {
             internal Handle() : base(true) => SetHandle(fk_leases_new());
             protected override bool ReleaseHandle() { fk_leases_drop(handle); return true; }
         }
 
+        internal ReadyLeases()
+        {
+            if (Unsafe.SizeOf<OwnedRoute>() != 48)
+                throw new InvalidOperationException("Unexpected native owned ready lease route layout.");
+        }
+
         [DllImport(NativeKernel.Library)] private static extern nint fk_leases_new();
         [DllImport(NativeKernel.Library)] private static extern void fk_leases_drop(nint handle);
         [DllImport(NativeKernel.Library)]
-        private static extern ulong fk_leases_begin(Handle handle, Route* routes, nuint count, ulong active);
+        private static extern ulong fk_leases_begin_owned(Handle handle, NativeExitCoordinator coord,
+            OwnedRoute* routes, nuint count, ulong active);
         [DllImport(NativeKernel.Library)]
         private static extern int fk_leases_end(Handle handle, ulong generation);
 
@@ -78,6 +83,7 @@ public partial class KernelScheduler
 
         public void Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
+            if (Active) throw new InvalidOperationException("A ready lease plan is already active.");
             if (owner._runQueue.Count == 0 ||
                 owner._deferredFutexWaker != null || owner._dependencies.Count != 0 ||
                 owner._events.Reader.TryPeek(out _) || owner._urgentEvents.Reader.TryPeek(out _) ||
@@ -104,27 +110,36 @@ public partial class KernelScheduler
 
             // Lend at most the next cohort. A stale, interactive, higher
             // priority or unrelated head must go through normal admission.
-            Span<Route> routes = stackalloc Route[limit];
+            Span<OwnedRoute> routes = stackalloc OwnedRoute[limit];
             var memory = process.Mem;
             if (_roots.Length < limit) _roots = new FiberTask?[slices.Length];
-            foreach (var task in owner._runQueue)
+            try
             {
-                var eligible = task.AllowedCpus & active;
-                if (eligible == 0 || !ReferenceEquals(task.Process, process) ||
-                    !ReferenceEquals(task.CommonKernel, owner) || !task.CanLeaseReadySlice ||
-                    task.DispatchRank != first.EffectiveRank || task.EffectiveRank != first.EffectiveRank ||
-                    task.CPU.CurrentMmuIdentityInternal != memory.AddressSpaceIdentity)
-                    break;
-                ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
-                _roots[_count] = task;
-                routes[_count] = new Route(eligible, _count, task.DispatchRank);
-                if (++_count == limit) break;
+                foreach (var task in owner._runQueue)
+                {
+                    var eligible = task.AllowedCpus & active;
+                    if (eligible == 0 || !ReferenceEquals(task.Process, process) ||
+                        !ReferenceEquals(task.CommonKernel, owner) || !task.CanLeaseReadySlice ||
+                        task.DispatchRank != first.EffectiveRank || task.EffectiveRank != first.EffectiveRank ||
+                        task.CPU.CurrentMmuIdentityInternal != memory.AddressSpaceIdentity)
+                        break;
+                    ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
+                    routes[_count] = new OwnedRoute(task, eligible, _count, task.DispatchRank);
+                    _roots[_count] = task;
+                    if (++_count == limit) break;
+                }
+                if (_count == 0) return;
+                _handle ??= new Handle();
+                fixed (OwnedRoute* ptr = routes)
+                    _generation = fk_leases_begin_owned(_handle, owner._exit, ptr, (nuint)_count, active);
+                if (!Active) throw new InvalidOperationException("Invalid ready lease plan.");
             }
-            if (_count == 0) return;
-            _handle ??= new Handle();
-            fixed (Route* ptr = routes)
-                _generation = fk_leases_begin(_handle, ptr, (nuint)_count, active);
-            if (!Active) throw new InvalidOperationException("Invalid ready lease plan.");
+            catch
+            {
+                Array.Clear(_roots, 0, _count);
+                _count = 0;
+                throw;
+            }
         }
 
         public FiberTask Claim(int slot) => _roots[slot]!;

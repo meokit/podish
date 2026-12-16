@@ -4,7 +4,7 @@ mod async_op;
 use crate::lane_status::LaneStatus;
 pub(crate) use async_op::{PHASE_PARKED, PHASE_PUBLISHED};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, Ordering},
+    atomic::{AtomicI32, AtomicU8, Ordering},
     Arc, Mutex, RwLock,
 };
 
@@ -52,6 +52,12 @@ struct Wait {
     reason: i32,
 }
 
+const BINDING_FREE: u8 = 0;
+const BINDING_BOUND: u8 = 1;
+// Terminal for this allocation: an owned TaskSlot drop revokes the lifetime
+// binding so a later registration or dispatch can never resurrect it.
+const BINDING_REVOKED: u8 = 2;
+
 pub struct Task {
     process: Process,
     tid: i32,
@@ -62,10 +68,11 @@ pub struct Task {
     pub(crate) ready_slot: Arc<AtomicI32>,
     wait: Mutex<Wait>,
     async_op: Mutex<async_op::AsyncOperationState>,
-    // One logical registration or scheduler binding claim for this task
-    // handle's whole lifetime, including after the task leaves the ready queue,
-    // its session closes or its owned slot closes.
-    dispatch_bound: AtomicBool,
+    // One logical registration or scheduler binding lifetime marker for this
+    // task allocation. FREE until bound, BOUND while an owned slot or
+    // controlled dispatch holds it, REVOKED permanently when an owned slot
+    // closes. Never reset to FREE once revoked.
+    binding: AtomicU8,
 }
 
 // Non-null references at the ABI are borrowed only for the SafeHandle call.
@@ -88,20 +95,42 @@ impl Task {
             ready_slot: Arc::new(AtomicI32::new(-1)),
             wait: Mutex::default(),
             async_op: Mutex::default(),
-            dispatch_bound: AtomicBool::new(false),
+            binding: AtomicU8::new(BINDING_FREE),
         }
     }
 
     pub(crate) fn claim_dispatch_binding(&self) -> bool {
-        self.dispatch_bound
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.binding
+            .compare_exchange(
+                BINDING_FREE,
+                BINDING_BOUND,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    // Only a failed bind, before assignment state is installed, releases the bit.
+    // Only a failed bind, before assignment state is installed, releases the
+    // marker. A revoked or already bound allocation is never released.
     pub(crate) fn rollback_dispatch_binding(&self) {
-        debug_assert!(self.dispatch_bound.load(Ordering::Acquire));
-        self.dispatch_bound.store(false, Ordering::Release);
+        let rolled = self.binding.compare_exchange(
+            BINDING_BOUND,
+            BINDING_FREE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+        debug_assert!(rolled.is_ok());
+    }
+
+    // Called once by an owned TaskSlot before it releases its Arc reference.
+    // Release publishes revocation to the Acquire eligibility read.
+    pub(crate) fn revoke_dispatch_binding(&self) {
+        self.binding.store(BINDING_REVOKED, Ordering::Release);
+    }
+
+    // Final lock-free eligibility read: Acquire observation of a live binding.
+    pub(crate) fn dispatch_binding_live(&self) -> bool {
+        self.binding.load(Ordering::Acquire) == BINDING_BOUND
     }
 }
 
