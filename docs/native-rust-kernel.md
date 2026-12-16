@@ -643,6 +643,20 @@ candidate's private futex wake through the bucket epoch before calling
 cover draining before and after the claim. Draining blocks new claims and
 keeps both sets of buffers live until the in-flight job completes.
 
+A local futex plan can also use this one switch. The worker can take a
+published wake after a clean budget exit, or after the primary directly
+wakes a waiter on the plan's futex table. A service exit alone is
+insufficient. The worker checks the [kernel record](../Fiberish.Kernel/src/vcpu.rs)
+for a wake with no parked ticket before allowing the service stop bit.
+An urgent stop or drain closes admission. The [local queue](../Fiberish.Kernel/src/lanes.rs)
+checks the exact parked operation before the resumed slice runs. The
+ordinary completion stays in the futex table for the owner to drain.
+
+The [guest test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs) starts with
+an enrolled waiter. The primary wakes it and the resumed guest executes
+a second wake on the same address. The bucket epoch advances twice before
+the owner calls `Advance` once to collect both results.
+
 The owner can submit another job on a completed lane while other lanes
 are still busy. A ready lease or a local futex wake
 takes precedence over another slice of the current task. For shared

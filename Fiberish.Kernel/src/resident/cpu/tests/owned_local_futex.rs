@@ -13,8 +13,9 @@ use crate::task::{
     fk_task_async_retire, fk_task_async_wake, fk_task_new, fk_task_ready_slot, fk_task_set_status,
     fk_task_status, Process, Task, PHASE_CLAIMED, PHASE_NONE, PHASE_PARKED, PHASE_READY,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 const TGID: i32 = 0x5100;
 const FIRST_TID: i32 = 0x5101;
@@ -143,6 +144,7 @@ impl Fixture {
 struct Outcome {
     run_counts: [u32; 2],
     runs: [FkCpuBorrowedRunV1; 16],
+    max_runs: u32,
 }
 
 fn candidate_request(
@@ -212,7 +214,11 @@ fn run_local(
     let completed = primary.context.completed.load(Ordering::SeqCst);
     assert_eq!(completed & 0b10, 0b10);
     assert!(!primary.context.timed_out.load(Ordering::Acquire));
-    Outcome { run_counts, runs }
+    Outcome {
+        run_counts,
+        runs,
+        max_runs: 8,
+    }
 }
 
 fn assert_local_run(
@@ -225,11 +231,12 @@ fn assert_local_run(
     ticket: u64,
 ) {
     assert_eq!(outcome.run_counts, [0, 1]);
-    assert_eq!(outcome.runs[8].lane, 1);
-    assert_eq!(outcome.runs[8].slot, slot as u32);
-    assert_eq!(outcome.runs[8].kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
-    assert_eq!(outcome.runs[8].ticket, ticket);
-    assert_eq!(outcome.runs[9].size, 0);
+    let used = outcome.max_runs as usize;
+    assert_eq!(outcome.runs[used].lane, 1);
+    assert_eq!(outcome.runs[used].slot, slot as u32);
+    assert_eq!(outcome.runs[used].kind, FK_CPU_FOLLOWUP_LOCAL_FUTEX);
+    assert_eq!(outcome.runs[used].ticket, ticket);
+    assert_eq!(outcome.runs[used + 1].size, 0);
     assert_eq!(results[slot].pc, 0x1001);
     assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0b10);
     let observed = candidate.context.observed.lock().unwrap().clone();
@@ -267,6 +274,19 @@ fn assert_no_run(
         );
     }
     fixture.drain_ready(drained);
+}
+
+fn assert_claimed_and_cancel(fixture: &Fixture, index: usize) {
+    let task = &fixture.tasks[index];
+    let task_ref = fixture.task(index);
+    assert_eq!(fk_task_status(task_ref), 1);
+    assert_eq!(fk_task_ready_slot(task_ref), -1);
+    assert_eq!(fk_task_async_phase(task_ref, task.operation), PHASE_CLAIMED);
+    assert_eq!(fk_task_async_wake(task_ref, task.operation), 0);
+    assert_eq!(fk_task_async_cancel(task_ref, task.operation), 1);
+    assert_eq!(fk_task_async_phase(task_ref, task.operation), PHASE_NONE);
+    assert_eq!(fk_task_status(task_ref), 1);
+    assert_eq!(fk_task_async_cancel(task_ref, task.operation), 0);
 }
 
 type TwoCandidates = (
@@ -318,15 +338,7 @@ fn owned_local_futex_claims_waiting_once_and_keeps_ready_until_owner_cancel() {
             tickets[0],
         );
         fixture.drain_ready(1);
-        let task_ref = fixture.task(0);
-        assert_eq!(fk_task_status(task_ref), 1);
-        assert_eq!(fk_task_ready_slot(task_ref), -1);
-        assert_eq!(fk_task_async_phase(task_ref, task.operation), PHASE_CLAIMED);
-        assert_eq!(fk_task_async_wake(task_ref, task.operation), 0);
-        assert_eq!(fk_task_async_cancel(task_ref, task.operation), 1);
-        assert_eq!(fk_task_async_phase(task_ref, task.operation), PHASE_NONE);
-        assert_eq!(fk_task_status(task_ref), 1);
-        assert_eq!(fk_task_async_cancel(task_ref, task.operation), 0);
+        assert_claimed_and_cancel(&fixture, 0);
     }
 }
 
@@ -480,4 +492,236 @@ fn owned_local_futex_higher_rank_stale_falls_through_to_eligible() {
         PHASE_CLAIMED
     );
     fixture.drain_ready(2);
+}
+
+const EARLY_DONE: &str = "owned local futex candidate did not execute before owner Advance";
+
+struct OpenGate<'a>(&'a AtomicBool);
+impl Drop for OpenGate<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct LanesEnd<'a>(&'a Fixture);
+impl Drop for LanesEnd<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Early {
+    Normal,
+    Higher,
+    Mode2,
+    Stepping,
+    Service,
+}
+
+fn run_early(fixture: &Fixture, candidate: &TestSetup, requests: &mut [SliceRequest], case: Early) {
+    let expect_slot = usize::from(matches!(case, Early::Higher));
+    let stop = AtomicU32::new(0);
+    let stop_handle = &stop as *const AtomicU32 as usize as u64;
+    for request in requests.iter_mut() {
+        request.stop = stop_handle;
+    }
+    let mut routes = [fixture.route(0, &requests[0], 0); 2];
+    for (slot, request) in requests.iter().enumerate() {
+        routes[slot] = fixture.route(slot, request, 0);
+    }
+    if matches!(case, Early::Higher) {
+        routes[0].rank = 5;
+        routes[1].rank = 0;
+    }
+    let routes = &routes[..requests.len()];
+    let tickets = [
+        fixture.tasks[0].ticket,
+        fixture.tasks.get(1).map_or(0, |t| t.ticket),
+    ];
+
+    let primary = TestSetup::new(LANES as usize);
+    let primary_task = TestTask::new(1);
+    let primary_ctx = &primary.context;
+    let candidate_ctx = &candidate.context;
+    primary_ctx.gate_lane.store(1, Ordering::Relaxed);
+    primary_ctx.gate_open.store(false, Ordering::Release);
+    primary_ctx.consumed_work.store(29, Ordering::Relaxed);
+    candidate_ctx.consumed_work.store(13, Ordering::Relaxed);
+    if matches!(case, Early::Service) {
+        let exit = &primary_ctx.exit_override;
+        exit.store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+        primary_ctx.status_override.store(3, Ordering::Relaxed);
+    }
+    let mut primary_request = primary.request(1, LANES);
+    primary_request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+    primary_request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+    if matches!(case, Early::Stepping) {
+        primary_request.flags |= CPU_SLICE_FLAG_STEPPING;
+    }
+    primary_request.pinned_cpu = 1;
+    primary_request.dispatch_generation = DISPATCH_GENERATION;
+    primary_request.stop = stop_handle;
+    primary_request.kernel_task = primary_task.handle();
+    let primary_requests = [SliceRequest::default(), primary_request];
+
+    assert_eq!(fixture.begin(routes, LANES), 1);
+    let lanes = LanesEnd(fixture);
+    let mut cand_out = [SliceResult::default(); 2];
+    let mut runs = [FkCpuBorrowedRunV1::default(); 16];
+    let mut run_counts = [0u32; 2];
+    let plan = followup_plan!(
+        FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+        requests,
+        &mut cand_out,
+        1,
+        16,
+        &mut runs,
+        &mut run_counts,
+        LANES,
+        stop_handle,
+        &fixture.table as *const Table as usize as u64,
+        tickets.as_ptr() as usize as u64,
+        0,
+    );
+    let mut results = [SliceResult::default(); 2];
+    let mut timings = [FkCpuLaneTimingV1::default(); 2];
+    let pool = new_pool(LANES);
+    let mut guard = ActivePoolGuard::with_gate(pool, &primary_ctx.gate_open);
+    let generation = begin_split(pool, &primary_requests, &mut results, &mut timings, &plan);
+    guard.activate(generation);
+    assert_ne!(generation, 0);
+    bounded_wait(
+        || primary_ctx.entered.load(Ordering::SeqCst) & 0b10 != 0,
+        "gated primary did not enter",
+    );
+    if matches!(case, Early::Higher) {
+        let task = &fixture.tasks[0];
+        assert_eq!(fk_task_async_cancel(fixture.task(0), task.operation), 1);
+    }
+    fixture.wake(requests.len());
+
+    let terminal = match case {
+        Early::Normal | Early::Higher => {
+            primary_ctx.gate_open.store(true, Ordering::Release);
+            bounded_wait(
+                || {
+                    candidate_ctx.entered.load(Ordering::SeqCst) & 0b10 != 0
+                        && candidate_ctx.completed.load(Ordering::SeqCst) & 0b10 != 0
+                },
+                EARLY_DONE,
+            );
+            let primary_ids = primary_ctx.ids.lock().unwrap().clone();
+            let candidate_ids = candidate_ctx.ids.lock().unwrap().clone();
+            assert_eq!((primary_ids.len(), candidate_ids.len()), (1, 1));
+            let (p, c) = (&primary_ids[0], &candidate_ids[0]);
+            assert_eq!((p.0, c.0), (1, 1));
+            assert_eq!(p.1, c.1);
+            assert_ne!(p.1, thread::current().id());
+            guard.advance(1)
+        }
+        Early::Mode2 => {
+            let gate = &primary_ctx.gate_open;
+            thread::scope(|scope| {
+                let stop = &stop;
+                let watcher = scope.spawn(move || {
+                    let _open = OpenGate(gate);
+                    bounded_wait(
+                        || stop.load(Ordering::Acquire) & 2 != 0,
+                        "mode2 urgent stop bit was not posted",
+                    );
+                });
+                let end = guard.advance(2);
+                watcher.join().unwrap();
+                end
+            })
+        }
+        Early::Stepping | Early::Service => {
+            primary_ctx.gate_open.store(true, Ordering::Release);
+            assert_eq!(guard.advance(1), 3);
+            guard.advance(1)
+        }
+    };
+    assert_eq!(terminal, 1);
+    drop(lanes);
+    let service = matches!(case, Early::Service);
+    let exits = [CPU_SLICE_EXIT_BUDGET, CPU_SLICE_EXIT_SERVICE];
+    assert_eq!(results[1].exit, exits[usize::from(service)]);
+    assert_eq!(results[1].status, if service { 3 } else { 1 });
+    assert_eq!(results[1].consumed_work, 29);
+
+    let outcome = Outcome {
+        run_counts,
+        runs,
+        max_runs: 1,
+    };
+    if matches!(case, Early::Mode2) {
+        assert_no_run(fixture, candidate, &cand_out, &outcome, &[PHASE_PARKED], 1);
+        let task = &fixture.tasks[0];
+        let task_ref = fixture.task(0);
+        assert_eq!(fk_task_async_cancel(task_ref, task.operation), 1);
+        assert_eq!(fk_task_async_phase(task_ref, task.operation), PHASE_NONE);
+        assert_eq!(fk_task_status(task_ref), 2);
+        return;
+    }
+    assert_local_run(
+        candidate,
+        &cand_out,
+        &outcome,
+        expect_slot,
+        &fixture.tasks[expect_slot],
+        &requests[expect_slot],
+        tickets[expect_slot],
+    );
+    assert_eq!(cand_out[expect_slot].consumed_work, 13);
+    fixture.drain_ready(requests.len());
+    assert_claimed_and_cancel(fixture, expect_slot);
+}
+
+fn run_single(case: Early, nonzero_kernel_task: bool) {
+    let fixture = Fixture::new(&[FIRST_TID]);
+    let candidate = TestSetup::new(1);
+    let task = &fixture.tasks[0];
+    let kernel_task = if nonzero_kernel_task {
+        task.identity()
+    } else {
+        0
+    };
+    let mut requests = [candidate_request(&candidate, 0, task, kernel_task)];
+    let flags = [
+        CPU_SLICE_FLAG_NATIVE_SERVICES,
+        CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME,
+    ];
+    requests[0].flags = flags[usize::from(nonzero_kernel_task)];
+    run_early(&fixture, &candidate, &mut requests, case);
+}
+
+#[test]
+fn hosted_worker_runs_owned_local_futex_before_owner_advance() {
+    for nonzero_kernel_task in [false, true] {
+        run_single(Early::Normal, nonzero_kernel_task);
+    }
+}
+
+#[test]
+fn hosted_worker_skips_canceled_higher_rank_owned_local_futex_before_owner_advance() {
+    let fixture = Fixture::new(&[FIRST_TID, FIRST_TID + 1]);
+    let candidate = TestSetup::new(2);
+    let (mut requests, ..) = two_candidates(&fixture, &candidate);
+    run_early(&fixture, &candidate, &mut requests, Early::Higher);
+}
+
+#[test]
+fn mode2_drain_while_primary_gated_skips_owned_local_futex() {
+    run_single(Early::Mode2, false);
+}
+
+#[test]
+fn stepping_primary_defers_owned_local_futex_to_owner_followup() {
+    run_single(Early::Stepping, false);
+}
+
+#[test]
+fn service_primary_defers_owned_local_futex_to_owner_followup() {
+    run_single(Early::Service, false);
 }

@@ -278,21 +278,24 @@ impl Lanes {
         take_ready(&plan, &self.nonempty, cpu).map_or(-1, |item| item.slot)
     }
 
-    fn take_route(
+    // Shared owned-notification loop for owner selection and the worker early
+    // local futex switch. `plan` is already read-locked; home queue locks are
+    // released inside take_ready before metadata inspection or pin claim.
+    // Rejected metadata or a revoked pin skips without touching Table.ready;
+    // eligibility is checked before each pop and rechecked after pop right
+    // before trying to claim the pin.
+    fn take_owned_ready(
         &self,
+        plan: &Plan,
         cpu: usize,
+        mut eligible: impl FnMut() -> bool,
         mut accept_owned: impl FnMut(&OwnedReady) -> bool,
-    ) -> Option<LocalRoute> {
-        if self.nonempty.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let plan = self.plan.read().unwrap();
-        if !plan.owned {
-            return take_ready(&plan, &self.nonempty, cpu)
-                .map(|item| LocalRoute::Legacy { slot: item.slot });
-        }
+    ) -> Option<OwnedReady> {
         loop {
-            let item = take_ready(&plan, &self.nonempty, cpu)?;
+            if !eligible() {
+                return None;
+            }
+            let item = take_ready(plan, &self.nonempty, cpu)?;
             let target = plan
                 .targets
                 .get(&item.ticket)
@@ -310,11 +313,49 @@ impl Lanes {
             if !accept_owned(&ready) {
                 continue;
             }
+            if !eligible() {
+                return None;
+            }
             if !owned.pin.try_claim() {
                 continue;
             }
-            return Some(LocalRoute::Owned(ready));
+            return Some(ready);
         }
+    }
+
+    fn take_route(
+        &self,
+        cpu: usize,
+        accept_owned: impl FnMut(&OwnedReady) -> bool,
+    ) -> Option<LocalRoute> {
+        if self.nonempty.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let plan = self.plan.read().unwrap();
+        if !plan.owned {
+            return take_ready(&plan, &self.nonempty, cpu)
+                .map(|item| LocalRoute::Legacy { slot: item.slot });
+        }
+        self.take_owned_ready(&plan, cpu, || true, accept_owned)
+            .map(LocalRoute::Owned)
+    }
+
+    // Owned-only selection for the worker early local futex switch. Owned mode
+    // is verified before any eligibility callback or notification pop.
+    fn take_owned_route(
+        &self,
+        cpu: usize,
+        eligible: impl FnMut() -> bool,
+        accept_owned: impl FnMut(&OwnedReady) -> bool,
+    ) -> Option<OwnedReady> {
+        if self.nonempty.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let plan = self.plan.read().unwrap();
+        if !plan.owned {
+            return None;
+        }
+        self.take_owned_ready(&plan, cpu, eligible, accept_owned)
     }
 }
 
@@ -431,6 +472,24 @@ pub(crate) fn take_route(
     }
     let lanes = table.lanes.get()?;
     lanes.take_route(cpu as usize, accept_owned)
+}
+
+/// Take one already-published owned local futex notification for `cpu`.
+/// Anonymous plans return `None` before any pop or eligibility callback.
+/// Eligibility is checked before each pop and again immediately before the
+/// pin claim. Rejected metadata and revoked pins are skipped without failed
+/// records; Table.ready remains for owner drain.
+pub(crate) fn take_owned_route(
+    table: &Table,
+    cpu: u32,
+    eligible: impl FnMut() -> bool,
+    accept_owned: impl FnMut(&OwnedReady) -> bool,
+) -> Option<OwnedReady> {
+    if cpu >= 64 {
+        return None;
+    }
+    let lanes = table.lanes.get()?;
+    lanes.take_owned_route(cpu as usize, eligible, accept_owned)
 }
 
 #[cfg(test)]
