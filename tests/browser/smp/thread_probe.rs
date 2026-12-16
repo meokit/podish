@@ -418,19 +418,40 @@ fn test_lifecycle() -> Result<(), String> {
     Ok(())
 }
 
+fn stop_after_error(
+    shared: &Arc<PeerShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    error: String,
+) -> String {
+    match stop_and_join(shared, handles) {
+        Ok(()) => error,
+        Err(cleanup) => format!("{error}; cleanup failed: {cleanup}"),
+    }
+}
+
 fn test_partial_startup() -> Result<(), String> {
     // A peer that fails its startup handshake rolls back the peer already
     // started and returns both workers to the Emscripten pool.
     let shared = Arc::new(PeerShared::new());
-    let handles = vec![
-        spawn_peer(&shared, 0, 0x501, false)?,
-        spawn_peer(&shared, 1, 0x502, true)?,
-    ];
-    wait_until(
+    let mut handles = vec![spawn_peer(&shared, 0, 0x501, false)?];
+    if let Err(error) = wait_until(
+        || shared.ready.load(Ordering::Acquire) == 1,
+        5000,
+        "first peer ready before injected failure",
+    ) {
+        return Err(stop_after_error(&shared, handles, error));
+    }
+    match spawn_peer(&shared, 1, 0x502, true) {
+        Ok(handle) => handles.push(handle),
+        Err(error) => return Err(stop_after_error(&shared, handles, error)),
+    }
+    if let Err(error) = wait_until(
         || shared.fail_startup.load(Ordering::Acquire),
         3000,
         "injected peer startup failure",
-    )?;
+    ) {
+        return Err(stop_after_error(&shared, handles, error));
+    }
     let partial_started = shared.tls_initialized.load(Ordering::Acquire);
     stop_and_join(&shared, handles)?;
     check_lane_cleanup(&shared, 0b011, &[0x501, 0x502])?;
