@@ -1354,6 +1354,7 @@ extern "C" int32_t fk_futex_count(void*, FutexKey);
 extern "C" int32_t fk_futex_drain(void*, FutexKey, FutexCompletion*, int32_t);
 extern "C" uint64_t fk_futex_next(void*, FutexKey, uint64_t);
 extern "C" int32_t fk_futex_wake_parallel(void*, FutexKey, uint32_t, int32_t);
+extern "C" uint64_t fk_futex_epoch(void*, FutexKey);
 
 void TestWorkerFutex() {
     constexpr FutexKey key{17, Data, 4, 0};
@@ -2573,11 +2574,11 @@ void TestBrowserGuestOwnedReadySwitch() {
                 "trace_lane=0 trace_tid=201 owner_pump=none\n");
 }
 
-void TestBrowserGuestWaitParkOwnedReadySwitch() {
+void RunBrowserGuestWaitParkOwnedReadySwitch(bool wake) {
     constexpr uint32_t LoopCount = 100'000;
     constexpr uint32_t WaitBudget = 1'000'000;
     constexpr uint32_t PrimaryWork = 2 + 2 * LoopCount + 1; // movz, movk, loop, SVC
-    constexpr uint32_t CandidateWork = 2;                   // STLR + SVC
+    const uint32_t CandidateWork = wake ? 1u : 2u;          // SVC, or STLR + SVC
     static_assert(PrimaryWork < WaitBudget);
     constexpr uint64_t CandidateCode = ProbeGuestOwnedSwitchFixture::CandidateCode;
     constexpr uint64_t Owner = ProbeOwnedSwitchParkOwner;
@@ -2587,12 +2588,13 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
     constexpr uint32_t DistinctiveValue = 0x5a5a1234u;
     constexpr uint64_t UnknownSyscall = 777;
     constexpr uint64_t PostWait = Code + 5 * sizeof(uint32_t);
-    constexpr uint64_t PostCandidate = CandidateCode + CandidateWork * sizeof(uint32_t);
+    const uint64_t PostCandidate = CandidateCode + CandidateWork * sizeof(uint32_t);
+    const FutexKey futex_key{Owner, Data, 0, 0};
     alignas(4096) std::array<uint32_t, 1024> shared_data{};
     auto* table = fk_futex_new();
     assert(table);
     ProbeGuestOwnedSwitchFixture fixture;
-    fixture.tag = "guest-park-switch";
+    fixture.tag = wake ? "guest-park-wake" : "guest-park-switch";
     fixture.primary_code = {
         0xd290d409, // movz x9, #0x86a0
         0xf2a00029, // movk x9, #1, lsl #16
@@ -2601,11 +2603,17 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
         0xd4000001, // svc #0 (FUTEX_WAIT_PRIVATE)
         0x17ffffff, // b -4
     };
-    fixture.candidate_code = {
-        0x889ffd43, // stlr w3, [x10]
-        0xd4000001, // svc #0 (unknown syscall)
-        0x17ffffff, // b -4
-    };
+    if (wake) {
+        fixture.candidate_code = {
+            0xd4000001, // svc #0 (FUTEX_WAKE_PRIVATE)
+        };
+    } else {
+        fixture.candidate_code = {
+            0x889ffd43, // stlr w3, [x10]
+            0xd4000001, // svc #0 (unknown syscall)
+            0x17ffffff, // b -4
+        };
+    }
     const bool started = fixture.start();
     fixture.require(started, fixture.setup_check);
     fixture.require(AArch64_MemMapHostPage(fixture.primary, Data, shared_data.data(), 3 | 64) == 1, "map-primary-data");
@@ -2617,12 +2625,25 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
     AArch64_RegWrite(fixture.primary, 3, 0);
     AArch64_RegWrite(fixture.primary, 8, 98); // futex
     AArch64_RegWrite(fixture.primary, 9, 0);
-    AArch64_RegWrite(fixture.candidate, 3, DistinctiveValue);
-    AArch64_RegWrite(fixture.candidate, 10, FlagAddress);
-    AArch64_RegWrite(fixture.candidate, 8, UnknownSyscall);
+    if (wake) {
+        AArch64_RegWrite(fixture.candidate, 0, Data);
+        AArch64_RegWrite(fixture.candidate, 1, 129); // FUTEX_WAKE_PRIVATE
+        AArch64_RegWrite(fixture.candidate, 2, 1);
+        AArch64_RegWrite(fixture.candidate, 8, 98); // futex
+    } else {
+        AArch64_RegWrite(fixture.candidate, 3, DistinctiveValue);
+        AArch64_RegWrite(fixture.candidate, 10, FlagAddress);
+        AArch64_RegWrite(fixture.candidate, 8, UnknownSyscall);
+    }
     fixture.slices[0].kernel.futex_table = reinterpret_cast<uintptr_t>(table);
     fixture.slices[0].kernel.owner = Owner;
     fixture.slices[0].kernel.user_limit = uint64_t{1} << 39;
+    if (wake) {
+        fixture.candidates[0].kernel.futex_table = fixture.slices[0].kernel.futex_table;
+        fixture.candidates[0].kernel.owner = fixture.slices[0].kernel.owner;
+        fixture.candidates[0].kernel.user_limit = fixture.slices[0].kernel.user_limit;
+    }
+    const uint64_t before_epoch = fk_futex_epoch(table, futex_key);
     int32_t claims = -1;
     {
         ProbeOwnedTaskRoots roots(ProbeOwnedSwitchCandidateTid);
@@ -2631,7 +2652,12 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
         bool progressed = false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         for (;;) {
-            if (__atomic_load_n(&shared_data[FlagIndex], __ATOMIC_ACQUIRE) == DistinctiveValue) {
+            if (wake) {
+                if (fk_futex_epoch(table, futex_key) == before_epoch + 1) {
+                    progressed = true;
+                    break;
+                }
+            } else if (__atomic_load_n(&shared_data[FlagIndex], __ATOMIC_ACQUIRE) == DistinctiveValue) {
                 progressed = true;
                 break;
             }
@@ -2641,29 +2667,44 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
         }
         if (!progressed) {
             const int drain_rc = AArch64_AdvanceBrowserRound(fixture.pool, ticket, 2);
+            const char* check = wake ? "wake-before-advance" : "handoff-before-advance";
             if (drain_rc == 0 || drain_rc == 1) {
                 fixture.terminal = true;
                 ProbeStopTraceV1 diag{};
                 const int diag_rc = AArch64_BrowserStopTraceV1(fixture.pool, ticket, &diag, ProbeStopTraceSize);
                 if (diag_rc == 1)
                     fixture.trace = diag;
-                std::printf("[b34] guest-park-switch-failure check=handoff-before-advance drain=%d trace=%d "
-                            "flag=0x%x slot0=%d first_work=%u next_work=%u primary_service=%d primary_lane=%u "
-                            "primary_work=%u candidate_service=%d candidate_lane=%u candidate_work=%u "
-                            "trace=reason:%u,tid:%d,lane:%u,bits:%u\n",
-                            drain_rc, diag_rc, __atomic_load_n(&shared_data[FlagIndex], __ATOMIC_ACQUIRE),
-                            fixture.plan.slot[0], fixture.plan.first_work[0], fixture.plan.next_work[0],
-                            fixture.slices[0].service, fixture.slices[0].executed_lane, fixture.slices[0].executed_work,
-                            fixture.candidates[0].service, fixture.candidates[0].executed_lane,
-                            fixture.candidates[0].executed_work, fixture.trace.reason, fixture.trace.logical_tid,
-                            fixture.trace.observed_lane, fixture.trace.observed_stop_bits);
+                if (wake) {
+                    std::printf(
+                        "[b34] guest-park-wake-failure check=%s drain=%d trace=%d epoch=%llu expected=%llu "
+                        "slot0=%d first_work=%u next_work=%u primary_service=%d primary_lane=%u "
+                        "primary_work=%u candidate_service=%d candidate_lane=%u candidate_work=%u "
+                        "trace=reason:%u,tid:%d,lane:%u,bits:%u\n",
+                        check, drain_rc, diag_rc, static_cast<unsigned long long>(fk_futex_epoch(table, futex_key)),
+                        static_cast<unsigned long long>(before_epoch + 1), fixture.plan.slot[0],
+                        fixture.plan.first_work[0], fixture.plan.next_work[0], fixture.slices[0].service,
+                        fixture.slices[0].executed_lane, fixture.slices[0].executed_work, fixture.candidates[0].service,
+                        fixture.candidates[0].executed_lane, fixture.candidates[0].executed_work, fixture.trace.reason,
+                        fixture.trace.logical_tid, fixture.trace.observed_lane, fixture.trace.observed_stop_bits);
+                } else {
+                    std::printf("[b34] guest-park-switch-failure check=%s drain=%d trace=%d flag=0x%x slot0=%d "
+                                "first_work=%u next_work=%u primary_service=%d primary_lane=%u primary_work=%u "
+                                "candidate_service=%d candidate_lane=%u candidate_work=%u "
+                                "trace=reason:%u,tid:%d,lane:%u,bits:%u\n",
+                                check, drain_rc, diag_rc, __atomic_load_n(&shared_data[FlagIndex], __ATOMIC_ACQUIRE),
+                                fixture.plan.slot[0], fixture.plan.first_work[0], fixture.plan.next_work[0],
+                                fixture.slices[0].service, fixture.slices[0].executed_lane,
+                                fixture.slices[0].executed_work, fixture.candidates[0].service,
+                                fixture.candidates[0].executed_lane, fixture.candidates[0].executed_work,
+                                fixture.trace.reason, fixture.trace.logical_tid, fixture.trace.observed_lane,
+                                fixture.trace.observed_stop_bits);
+                }
             } else {
-                std::printf("[b34] guest-park-switch-failure check=handoff-before-advance drain=%d terminal=0 "
-                            "borrowed=unread\n",
+                std::printf("[b34] %s-failure check=%s drain=%d terminal=0 borrowed=unread\n", fixture.tag, check,
                             drain_rc);
             }
             std::fflush(stdout);
-            fixture.require(false, "handoff-before-advance");
+            fixture.require(false, check);
         }
         fixture.finish_terminal(ticket);
         fixture.require(fixture.stop->requested.load(std::memory_order_acquire) == fiberish::kGuestRoundServiceStop,
@@ -2687,9 +2728,10 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
                 fixture.slices[0].service == 3 && fixture.slices[0].kernel.tid == ProbeOwnedSwitchPrimaryTid &&
                 fixture.slices[0].kernel.cpu == ProbeOwnedSwitchLane && fixture.slices[0].kernel.enabled == 1,
             "primary-result");
+        const int32_t expected_candidate_service = wake ? 3 : 1;
         fixture.require(
             fixture.candidates[0].executed_lane == 1 && fixture.candidates[0].executed_work == CandidateWork &&
-                fixture.candidates[0].service == 1 &&
+                fixture.candidates[0].service == expected_candidate_service &&
                 fixture.candidates[0].kernel.tid == ProbeOwnedSwitchCandidateTid &&
                 fixture.candidates[0].kernel.cpu == ProbeOwnedSwitchLane && fixture.candidates[0].kernel.enabled == 0,
             "candidate-result");
@@ -2705,36 +2747,275 @@ void TestBrowserGuestWaitParkOwnedReadySwitch() {
                             AArch64_RegRead(fixture.primary, 3) == 0 && AArch64_RegRead(fixture.primary, 8) == 98 &&
                             AArch64_RegRead(fixture.primary, 9) == 0,
                         "primary-regs");
-        fixture.require(AArch64_RegRead(fixture.candidate, 32) == PostCandidate &&
-                            AArch64_RegRead(fixture.candidate, 0) == 0 &&
-                            AArch64_RegRead(fixture.candidate, 3) == DistinctiveValue &&
-                            AArch64_RegRead(fixture.candidate, 8) == UnknownSyscall &&
-                            AArch64_RegRead(fixture.candidate, 10) == FlagAddress,
-                        "candidate-regs");
-        fixture.require(__atomic_load_n(&shared_data[FlagIndex], __ATOMIC_ACQUIRE) == DistinctiveValue &&
-                            __atomic_load_n(&shared_data[0], __ATOMIC_ACQUIRE) == 0,
-                        "flag-memory");
-        const FutexKey futex_key{Owner, Data, 0, 0};
-        fixture.require(fk_futex_count(table, futex_key) == 1, "waiter-count");
-        fixture.require(fk_futex_next(table, futex_key, 0) == original_ticket, "original-ticket");
-        fixture.require(fk_futex_wake_parallel(table, futex_key, 0xffffffffu, 1) == 1, "original-wake");
-        fixture.require(fk_futex_count(table, futex_key) == 0 &&
-                            fk_futex_wake_parallel(table, futex_key, 0xffffffffu, 1) == 0,
-                        "wake-once");
-        FutexCompletion completion{};
-        fixture.require(fk_futex_drain(table, futex_key, &completion, 1) == 1 && completion.ticket == original_ticket &&
-                            completion.drained,
-                        "original-drain");
-        fixture.require(fk_futex_drain(table, futex_key, &completion, 1) == 0, "drain-once");
+        if (wake) {
+            fixture.require(
+                AArch64_RegRead(fixture.candidate, 32) == PostCandidate && AArch64_RegRead(fixture.candidate, 0) == 1 &&
+                    AArch64_RegRead(fixture.candidate, 1) == 129 && AArch64_RegRead(fixture.candidate, 2) == 1 &&
+                    AArch64_RegRead(fixture.candidate, 8) == 98,
+                "candidate-regs");
+            fixture.require(fixture.candidates[0].kernel.last_pc == PostCandidate &&
+                                fixture.candidates[0].kernel.woken == 1 && fixture.candidates[0].kernel.ticket == 0 &&
+                                original_ticket != 0 && fixture.plan.next_work[0] == 1 &&
+                                fixture.candidates[0].executed_work == 1,
+                            "candidate-wake");
+            fixture.require(fk_futex_epoch(table, futex_key) == before_epoch + 1, "wake-epoch");
+            fixture.require(fk_futex_count(table, futex_key) == 0, "no-waiters");
+            FutexCompletion completion{};
+            fixture.require(fk_futex_drain(table, futex_key, &completion, 1) == 1 &&
+                                completion.ticket == original_ticket && completion.drained,
+                            "original-drain");
+            fixture.require(fk_futex_drain(table, futex_key, &completion, 1) == 0, "drain-once");
+        } else {
+            fixture.require(AArch64_RegRead(fixture.candidate, 32) == PostCandidate &&
+                                AArch64_RegRead(fixture.candidate, 0) == 0 &&
+                                AArch64_RegRead(fixture.candidate, 3) == DistinctiveValue &&
+                                AArch64_RegRead(fixture.candidate, 8) == UnknownSyscall &&
+                                AArch64_RegRead(fixture.candidate, 10) == FlagAddress,
+                            "candidate-regs");
+            fixture.require(__atomic_load_n(&shared_data[FlagIndex], __ATOMIC_ACQUIRE) == DistinctiveValue &&
+                                __atomic_load_n(&shared_data[0], __ATOMIC_ACQUIRE) == 0,
+                            "flag-memory");
+            fixture.require(fk_futex_count(table, futex_key) == 1, "waiter-count");
+            fixture.require(fk_futex_next(table, futex_key, 0) == original_ticket, "original-ticket");
+            fixture.require(fk_futex_wake_parallel(table, futex_key, 0xffffffffu, 1) == 1, "original-wake");
+            fixture.require(fk_futex_count(table, futex_key) == 0 &&
+                                fk_futex_wake_parallel(table, futex_key, 0xffffffffu, 1) == 0,
+                            "wake-once");
+            FutexCompletion completion{};
+            fixture.require(fk_futex_drain(table, futex_key, &completion, 1) == 1 &&
+                                completion.ticket == original_ticket && completion.drained,
+                            "original-drain");
+            fixture.require(fk_futex_drain(table, futex_key, &completion, 1) == 0, "drain-once");
+        }
         claims = roots.end_leases(fixture.lease_generation);
     }
     fixture.require(claims == 1, "claims");
     fixture.teardown();
     fk_futex_free(table);
-    std::printf("[b34] browser guest wait park ready switch ok claims=1 waiter=1 lane=0 cpu=1 "
-                "primary_work=200003 primary_pc=+20 primary_service=3 candidate_tid=201 "
-                "candidate_work=2 candidate_pc=+8 candidate_service=1 candidate_flag=0x5a5a1234 "
-                "trace=wait,0,101 stop=service owner_pump=none\n");
+    if (wake) {
+        std::printf("[b34] browser guest wait park wake ok claims=1 waiter=0 lane=0 cpu=1 "
+                    "primary_work=200003 primary_pc=+20 primary_service=3 candidate_tid=201 "
+                    "candidate_work=1 candidate_pc=+4 candidate_service=3 candidate_woken=1 "
+                    "candidate_ticket=0 epoch=+1 drain=primary_once trace=wait,0,101 stop=service owner_pump=none\n");
+    } else {
+        std::printf("[b34] browser guest wait park ready switch ok claims=1 waiter=1 lane=0 cpu=1 "
+                    "primary_work=200003 primary_pc=+20 primary_service=3 candidate_tid=201 "
+                    "candidate_work=2 candidate_pc=+8 candidate_service=1 candidate_flag=0x5a5a1234 "
+                    "trace=wait,0,101 stop=service owner_pump=none\n");
+    }
+}
+
+void TestBrowserGuestWaitParkOwnedReadySwitchGrantRejections() {
+    assert(ProbeLivePthreadCountJs() == 0);
+    auto* table = fk_futex_new();
+    auto* other_table = fk_futex_new();
+    auto* primary_engine = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    auto* candidate_engine = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(table && other_table && primary_engine && candidate_engine);
+    AArch64_Reset(primary_engine);
+    AArch64_Reset(candidate_engine);
+    ProbePoolHookState hook_state{};
+    hook_state.owner_thread = ProbeThreadId();
+    hook_state.custom_result = 1;
+    hook_state.custom_exit = 0;
+    hook_state.custom_stop_requested = fiberish::kGuestRoundServiceStop;
+    hook_state.custom_service = 0;
+    hook_state.custom_interrupt_vector = -1;
+    auto hooks = ProbePoolHooksFor(&hook_state);
+    uint32_t threads[4]{};
+    int32_t status = -1;
+    void* pool = fk_browser_pool_create(2, &hooks, threads, &status);
+    assert(pool && status == 1);
+    assert(ProbeLivePthreadCountJs() == 2);
+    constexpr uint64_t Owner = ProbeOwnedSwitchParkOwner;
+    constexpr uint64_t UserLimit = uint64_t{1} << 39;
+    BrowserSmpSlice slices[2]{};
+    BrowserSmpSlice candidates[1]{};
+    BrowserLeasePlan plan{};
+    uint64_t next_generation = 1;
+    auto reset_fixture = [&] {
+        slices[0] = {};
+        slices[1] = {};
+        candidates[0] = {};
+        auto& primary = slices[ProbeOwnedSwitchLane];
+        primary.state = primary_engine;
+        primary.kernel.enabled = 1;
+        primary.kernel.tid = ProbeOwnedSwitchPrimaryTid;
+        primary.kernel.cpu = ProbeOwnedSwitchLane;
+        primary.kernel.allowed_cpus = 1ull << ProbeOwnedSwitchLane;
+        primary.kernel.futex_table = reinterpret_cast<uintptr_t>(table);
+        primary.kernel.owner = Owner;
+        primary.kernel.user_limit = UserLimit;
+        primary.continuation_limit = 0;
+        primary.round_max_us = 0;
+        auto& candidate = candidates[0];
+        candidate.state = candidate_engine;
+        candidate.kernel.enabled = 0;
+        candidate.kernel.tid = ProbeOwnedSwitchCandidateTid;
+        candidate.kernel.cpu = ProbeOwnedSwitchLane;
+        candidate.kernel.allowed_cpus = 1ull << ProbeOwnedSwitchLane;
+        candidate.kernel.futex_table = primary.kernel.futex_table;
+        candidate.kernel.owner = primary.kernel.owner;
+        candidate.kernel.user_limit = primary.kernel.user_limit;
+        candidate.continuation_limit = 0;
+        candidate.round_max_us = 0;
+    };
+    auto reset_plan = [&](void* leases, uint64_t lease_generation) {
+        plan = {};
+        plan.candidates = candidates;
+        plan.candidate_count = 1;
+        plan.leases = leases;
+        plan.reserved = 0;
+        plan.generation = lease_generation;
+        for (int i = 0; i < 4; ++i)
+            plan.slot[i] = -1;
+    };
+    enum class LeaseKind { Owned, Anonymous, Stale };
+    enum class Mutation {
+        None,
+        TupleTable,
+        TupleOwner,
+        TupleLimit,
+        TuplePartial,
+        ForeignWritablePage,
+        DirtyResult,
+        DisabledPrimary,
+    };
+    struct RejectCase {
+        const char* name;
+        LeaseKind lease;
+        Mutation mutation;
+    };
+    const RejectCase cases[] = {
+        {"anonymous", LeaseKind::Anonymous, Mutation::None},
+        {"stale", LeaseKind::Stale, Mutation::None},
+        {"tuple-table", LeaseKind::Owned, Mutation::TupleTable},
+        {"tuple-owner", LeaseKind::Owned, Mutation::TupleOwner},
+        {"tuple-limit", LeaseKind::Owned, Mutation::TupleLimit},
+        {"tuple-partial", LeaseKind::Owned, Mutation::TuplePartial},
+        {"foreign-writable-page", LeaseKind::Owned, Mutation::ForeignWritablePage},
+        {"dirty-result", LeaseKind::Owned, Mutation::DirtyResult},
+        {"disabled-primary", LeaseKind::Owned, Mutation::DisabledPrimary},
+    };
+    auto reject_begin = [&](const RejectCase& spec) {
+        const uint64_t ticket = fk_browser_pool_begin(pool, 1u << ProbeOwnedSwitchLane, 2u,
+                                                      reinterpret_cast<size_t>(slices), &plan, next_generation++);
+        if (ticket != 0) {
+            std::printf("[b34] guest-wake-grant-reject-failure case=%s ticket=%llu\n", spec.name,
+                        static_cast<unsigned long long>(ticket));
+            std::fflush(stdout);
+            (void)fk_browser_pool_advance(pool, ticket, 2);
+        }
+        assert(ticket == 0);
+        assert(hook_state.execute[0] == 0 && hook_state.execute[1] == 0);
+    };
+    for (const RejectCase& spec : cases) {
+        reset_fixture();
+        auto& primary = slices[ProbeOwnedSwitchLane];
+        auto& candidate = candidates[0];
+        switch (spec.mutation) {
+        case Mutation::None:
+            break;
+        case Mutation::TupleTable:
+            candidate.kernel.futex_table = reinterpret_cast<uintptr_t>(other_table);
+            break;
+        case Mutation::TupleOwner:
+            candidate.kernel.owner = Owner + 1;
+            break;
+        case Mutation::TupleLimit:
+            candidate.kernel.user_limit = UserLimit << 1;
+            break;
+        case Mutation::TuplePartial:
+            candidate.kernel.owner = 0;
+            candidate.kernel.user_limit = 0;
+            break;
+        case Mutation::ForeignWritablePage:
+            candidate.kernel.writable_page = Data;
+            break;
+        case Mutation::DirtyResult:
+            candidate.service = 1;
+            candidate.executed_lane = 1;
+            candidate.executed_work = 1;
+            candidate.kernel.last_pc = Code;
+            candidate.kernel.identities = 1;
+            candidate.kernel.fallbacks = 1;
+            candidate.kernel.queries = 1;
+            candidate.kernel.clocks = 1;
+            candidate.kernel.address = Data;
+            candidate.kernel.ticket = 1;
+            candidate.kernel.mask = 1;
+            candidate.kernel.created = 1;
+            candidate.kernel.woken = 1;
+            candidate.kernel.futexes = 1;
+            candidate.kernel.fd_calls = 1;
+            candidate.kernel.reads = 1;
+            candidate.kernel.dups = 1;
+            candidate.kernel.closes = 1;
+            candidate.kernel.preads = 1;
+            candidate.kernel.cross_closes = 1;
+            candidate.kernel.page_reads = 1;
+            candidate.kernel.deferred_nr = 1;
+            candidate.kernel.deferred_reason = 1;
+            break;
+        case Mutation::DisabledPrimary:
+            primary.kernel.enabled = 0;
+            break;
+        }
+        auto candidate_state = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(candidate_engine));
+        if (spec.lease == LeaseKind::Owned) {
+            ProbeOwnedTaskRoots roots(ProbeOwnedSwitchCandidateTid);
+            const uint64_t lease_generation = roots.begin_leases(candidate_state);
+            reset_plan(roots.leases, lease_generation);
+            reject_begin(spec);
+            assert(roots.end_leases(lease_generation) == 0);
+        } else if (spec.lease == LeaseKind::Anonymous) {
+            void* leases = fk_leases_new();
+            assert(leases);
+            ProbeLeaseRoute route{1ull << ProbeOwnedSwitchLane, 0, 0};
+            const uint64_t lease_generation = fk_leases_begin(leases, &route, 1, 1ull << ProbeOwnedSwitchLane);
+            assert(lease_generation != 0);
+            reset_plan(leases, lease_generation);
+            reject_begin(spec);
+            assert(fk_leases_end(leases, lease_generation) == 0);
+            fk_leases_drop(leases);
+        } else {
+            ProbeOwnedTaskRoots roots(ProbeOwnedSwitchCandidateTid);
+            const uint64_t stale_generation = roots.begin_leases(candidate_state);
+            assert(roots.end_leases(stale_generation) == 0);
+            reset_plan(roots.leases, stale_generation);
+            reject_begin(spec);
+            assert(fk_leases_end(roots.leases, stale_generation) == -1);
+        }
+    }
+    reset_fixture();
+    {
+        auto candidate_state = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(candidate_engine));
+        ProbeOwnedTaskRoots roots(ProbeOwnedSwitchCandidateTid);
+        const uint64_t lease_generation = roots.begin_leases(candidate_state);
+        reset_plan(roots.leases, lease_generation);
+        const uint64_t ticket = fk_browser_pool_begin(pool, 1u << ProbeOwnedSwitchLane, 2u,
+                                                      reinterpret_cast<size_t>(slices), &plan, next_generation++);
+        if (ticket == 0) {
+            std::printf("[b34] guest-wake-grant-reject-failure case=valid-retry ticket=0\n");
+            std::fflush(stdout);
+        }
+        assert(ticket != 0);
+        assert(fk_browser_pool_advance(pool, ticket, 1) == 1);
+        assert(hook_state.execute[0] == 0 && hook_state.execute[1] == 1);
+        assert(roots.end_leases(lease_generation) == 0);
+    }
+    assert(fk_browser_pool_destroy(pool) == 1);
+    assert(ProbeLivePthreadCountJs() == 0);
+    X86_Destroy(primary_engine);
+    X86_Destroy(candidate_engine);
+    fk_futex_free(table);
+    fk_futex_free(other_table);
+}
+
+void TestBrowserGuestWaitParkOwnedReadySwitch() {
+    RunBrowserGuestWaitParkOwnedReadySwitch(true);
+    RunBrowserGuestWaitParkOwnedReadySwitch(false);
+    TestBrowserGuestWaitParkOwnedReadySwitchGrantRejections();
 }
 
 void TestBrowserIndependentLaneJobs() {

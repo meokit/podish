@@ -111,6 +111,13 @@ public partial class KernelScheduler
             var memory = process.Mem;
             var memoryIdentity = memory?.AddressSpaceIdentity ?? 0;
             if (memory == null || memoryIdentity == 0) return false;
+            // Every primary already borrowed its process futex table in this
+            // snapshot. Candidates may carry only that exact private WAKE tuple.
+            var borrowedFutexTable = work[0].Kernel.FutexTable;
+            var borrowedOwner = work[0].Kernel.Owner;
+            var borrowedUserLimit = work[0].Kernel.UserLimit;
+            if (borrowedFutexTable == 0 || borrowedOwner == 0 || borrowedUserLimit == 0)
+                return false;
 
             ulong active = 0;
             for (var i = 0; i < count; ++i)
@@ -119,6 +126,8 @@ public partial class KernelScheduler
                 var task = slice.Task;
                 var kernel = work[i].Kernel;
                 if (task is null || work[i].State == 0 || kernel.Enabled != 1 ||
+                    kernel.FutexTable != borrowedFutexTable ||
+                    kernel.Owner != borrowedOwner || kernel.UserLimit != borrowedUserLimit ||
                     work[i].State != task.CPU.State || task.CPU.State == 0 || slice.Stepping ||
                     !ReferenceEquals(task.Process, process) || !ReferenceEquals(task.CommonKernel, owner) ||
                     !task.CPU.IsAArch64 || !ReferenceEquals(task.CPU.Owner, task) ||
@@ -163,6 +172,7 @@ public partial class KernelScheduler
                         task.PendingSyscall != null || task.PendingWideSyscall != null ||
                         task.Continuation != null || task.InheritedRank != 0 ||
                         task.DispatchRank != first.EffectiveRank || task.EffectiveRank != first.EffectiveRank ||
+                        !syscalls.CanEnterNativeKernel(task, localResume: false, preparingCandidate: true) ||
                         !task.TryEnterGuestRun() ||
                         !task.CPU.IsAArch64 || !ReferenceEquals(task.CPU.Owner, task) ||
                         task.CPU.State == 0 || task.CPU.CurrentMmuIdentityInternal != memoryIdentity)
@@ -196,13 +206,16 @@ public partial class KernelScheduler
                     ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
                     // Candidate tasks remain Ready until a claim is reconciled
                     // after the join; the borrowed kernel stays disabled and
-                    // carries only task metadata, never any guest grant.
+                    // carries only task metadata plus the borrowed private WAKE tuple.
                     var kernel = new AArch64Native.BrowserKernel
                     {
                         Enabled = 0,
                         Tid = task.TID,
                         AllowedCpus = task.AllowedCpus,
-                        Cpu = (uint)task.LastVirtualCpu
+                        Cpu = (uint)task.LastVirtualCpu,
+                        FutexTable = borrowedFutexTable,
+                        Owner = borrowedOwner,
+                        UserLimit = borrowedUserLimit
                     };
                     candidates[_count] = new AArch64Native.BrowserSlice
                     {
@@ -239,7 +252,7 @@ public partial class KernelScheduler
                 if (_generation == 0)
                     throw new InvalidOperationException("Invalid Browser ready lease plan.");
                 plan->Reset(candidates, _handle, (uint)_count, _generation);
-                ValidatePlan(candidates, plan);
+                ValidatePlan(candidates, plan, borrowedFutexTable, borrowedOwner, borrowedUserLimit);
                 _currentSubmission = NextSubmission();
                 _active = true;
                 return true;
@@ -258,9 +271,11 @@ public partial class KernelScheduler
             }
         }
 
-        private void ValidatePlan(AArch64Native.BrowserSlice* candidates, AArch64Native.BrowserLeasePlan* plan)
+        private void ValidatePlan(AArch64Native.BrowserSlice* candidates, AArch64Native.BrowserLeasePlan* plan,
+            ulong borrowedFutexTable, ulong borrowedOwner, ulong borrowedUserLimit)
         {
-            if (plan == null || candidates == null ||
+            if (borrowedFutexTable == 0 || borrowedOwner == 0 || borrowedUserLimit == 0 ||
+                plan == null || candidates == null ||
                 plan->Candidates != (uint)(nuint)candidates ||
                 plan->CandidateCount < 1 || plan->CandidateCount > MaxCandidates ||
                 plan->CandidateCount != (uint)_count || plan->Leases != (uint)(nuint)_handle ||
@@ -274,16 +289,20 @@ public partial class KernelScheduler
             }
             for (var slot = 0; slot < _count; ++slot)
             {
+                var kernel = candidates[slot].Kernel;
                 if (_roots[slot] is null || candidates[slot].State == 0 ||
-                    candidates[slot].Service != 0 || candidates[slot].Kernel.Enabled != 0 ||
-                    candidates[slot].Kernel.Tid <= 0 ||
+                    candidates[slot].Service != 0 || kernel.Enabled != 0 ||
+                    kernel.Tid <= 0 ||
                     candidates[slot].ExecutedLane != 0 || candidates[slot].ExecutedWork != 0 ||
                     candidates[slot].ContinuationLimit != AArch64Native.BrowserBudgetContinuationLimit ||
-                    candidates[slot].Kernel.WritablePage != 0 ||
-                    candidates[slot].Kernel.FutexTable != 0 ||
-                    candidates[slot].Kernel.FdTable != 0 ||
-                    candidates[slot].Kernel.Nofile != 0 ||
-                    candidates[slot].Kernel.ProfileCounts != 0)
+                    kernel.FutexTable != borrowedFutexTable ||
+                    kernel.Owner != borrowedOwner ||
+                    kernel.UserLimit != borrowedUserLimit ||
+                    kernel.WritablePage != 0 || kernel.FdTable != 0 ||
+                    kernel.Nofile != 0 || kernel.ProfileCounts != 0 ||
+                    kernel.LastPc != 0 || kernel.Futexes != 0 ||
+                    kernel.Address != 0 || kernel.Ticket != 0 || kernel.Mask != 0 ||
+                    kernel.Created != 0 || kernel.Woken != 0)
                     throw new InvalidOperationException("Invalid Browser ready lease candidate.");
                 for (var earlier = 0; earlier < slot; ++earlier)
                 {
@@ -353,6 +372,9 @@ public partial class KernelScheduler
                     var task = _roots[slot];
                     if (task is null) continue;
                     var result = candidates[slot];
+                    // The borrowed table is live only through the joined round;
+                    // never retain its raw pointer in a post-terminal completion.
+                    result.Kernel.FutexTable = 0;
                     ExceptionDispatchInfo? failure = null;
                     if (result.Service < 0)
                         failure = ExceptionDispatchInfo.Capture(

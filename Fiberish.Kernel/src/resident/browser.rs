@@ -1757,6 +1757,25 @@ fn drain_started_tickets(core: &Arc<BrowserPoolCore>, mut running: u32) -> u32 {
     running
 }
 
+unsafe fn slice_futex_grant(target: *mut u8) -> (u64, u64, u64) {
+    unsafe {
+        (
+            slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, futex_table)),
+            slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, owner)),
+            slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, user_limit)),
+        )
+    }
+}
+
+unsafe fn slice_other_grants_clear(target: *mut u8) -> bool {
+    unsafe {
+        slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, writable_page)) == 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, fd_table)) == 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, nofile)) == 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, profile_counts)) == 0
+    }
+}
+
 /// Validate and start one owner submission, persisting its state in the
 /// returned [`BrowserRound`]. If submission fails after starting one or more
 /// tracked jobs, stop admission and drain every started ticket before returning
@@ -1848,6 +1867,9 @@ unsafe fn begin_round(
         let round_us = unsafe { slice_u32(target, SLICE_ROUND_MAX_US) };
         max_us = max_us.max(round_us);
         let enabled = unsafe { slice_enabled(target) };
+        if enabled == 0 && unsafe { slice_futex_grant(target) } != (0, 0, 0) {
+            return None;
+        }
         let pinned = if enabled != 0 {
             unsafe { slice_kernel_cpu(target) }
         } else {
@@ -1875,6 +1897,23 @@ unsafe fn begin_round(
     if !plan.is_null() && candidate_count > MAX_LANES as usize {
         return None;
     }
+    // Anonymous and no-plan submissions stay entirely out of the early path.
+    // Candidate futex grants also require this exact owned-open generation; the
+    // single lookup here is reused by the early-switch admission below.
+    let owned_early = if plan.is_null() {
+        None
+    } else {
+        let leases_ptr = unsafe { plan_leases(plan) };
+        let generation = unsafe { plan_generation(plan) };
+        if generation != 0
+            && !leases_ptr.is_null()
+            && unsafe { &*(leases_ptr as *const Leases) }.owned_open(generation)
+        {
+            Some((leases_ptr as *const Leases, generation))
+        } else {
+            None
+        }
+    };
     let mut candidate_states: [*mut c_void; MAX_LANES as usize] =
         [ptr::null_mut(); MAX_LANES as usize];
     let mut candidate_tids = [0i32; MAX_LANES as usize];
@@ -1900,6 +1939,34 @@ unsafe fn begin_round(
                 || unsafe { slice_u32(target, SLICE_EXECUTED_WORK) } != 0
             {
                 return None;
+            }
+            if !unsafe { slice_other_grants_clear(target) } {
+                return None;
+            }
+            let (futex_table, owner, user_limit) = unsafe { slice_futex_grant(target) };
+            if (futex_table != 0 || owner != 0 || user_limit != 0)
+                && (futex_table == 0
+                    || owner == 0
+                    || user_limit == 0
+                    || futex_table > u64::from(u32::MAX)
+                    || owned_early.is_none()
+                    || active_mask == 0
+                    || !unsafe { kernel_activity_clear(target) })
+            {
+                return None;
+            }
+            if futex_table != 0 || owner != 0 || user_limit != 0 {
+                for lane in 0..count as usize {
+                    if active_mask & (1u32 << lane) == 0 {
+                        continue;
+                    }
+                    let primary = unsafe { primary_slice(slices_base, lane) };
+                    if unsafe { slice_enabled(primary) } != 1
+                        || unsafe { slice_futex_grant(primary) } != (futex_table, owner, user_limit)
+                    {
+                        return None;
+                    }
+                }
             }
             for lane in 0..count as usize {
                 let primary_state = primary_states[lane];
@@ -1958,21 +2025,6 @@ unsafe fn begin_round(
     }
     let all_lanes = (1u32 << count) - 1;
     let full_active = core.lanes >= 2 && count == core.lanes as u32 && active_mask == all_lanes;
-    // Anonymous and no-plan submissions stay entirely out of the early path.
-    let owned_early = if plan.is_null() {
-        None
-    } else {
-        let leases_ptr = unsafe { plan_leases(plan) };
-        let generation = unsafe { plan_generation(plan) };
-        if generation != 0
-            && !leases_ptr.is_null()
-            && unsafe { &*(leases_ptr as *const Leases) }.owned_open(generation)
-        {
-            Some((leases_ptr as *const Leases, generation))
-        } else {
-            None
-        }
-    };
     core.reset_switch(owned_early.is_some());
     let mut round = BrowserRound {
         count,
@@ -2540,9 +2592,11 @@ fn advance_owned_round(
 /// metadata, and every host root referenced by those slices must stay alive
 /// until this round returns 0/1 from advance or `fk_browser_pool_destroy` drains
 /// it. `plan`, when non-null, and its candidate slice array and borrowed
-/// lease/futex tables must likewise remain valid for the round lifetime. The
-/// caller must be the single owner and must not overlap begins or run concurrent
-/// access with destroy.
+/// lease/futex tables must likewise remain valid for the round lifetime. A
+/// candidate futex grant names a live table borrowed until that same terminal
+/// point; begin validates only its opaque pointer-range word and never
+/// dereferences it. The caller must be the single owner and must not overlap
+/// begins or run concurrent access with destroy.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_pool_begin(
     handle: *mut c_void,

@@ -15,7 +15,7 @@ pub(crate) const WAKE: i32 = 3;
 
 pub(crate) const FUTEX: u32 = 98;
 const WAIT_PRIVATE: u32 = 128;
-const WAKE_PRIVATE: u32 = 129;
+pub(crate) const WAKE_PRIVATE: u32 = 129;
 const WAIT_BITSET_PRIVATE: u32 = 137;
 const WAKE_BITSET_PRIVATE: u32 = 138;
 

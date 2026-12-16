@@ -2,7 +2,7 @@
 //! No managed references or persistent guest pointers cross the worker boundary.
 use crate::fd;
 use crate::futex::Table;
-use crate::vcpu::{dispatch_futex, Round, FALLBACK, FUTEX, PARK, RETURN};
+use crate::vcpu::{dispatch_futex, Round, FALLBACK, FUTEX, PARK, RETURN, WAKE_PRIVATE};
 
 mod clock;
 mod pread;
@@ -101,6 +101,19 @@ impl BrowserKernel {
         FALLBACK
     }
 
+    // A leased lane has enabled == 0 and only the verified round tuple,
+    // positive tid, and no other borrowed capability.
+    fn leased_wake_authority(&self) -> bool {
+        self.tid > 0
+            && self.futex_table != 0
+            && self.owner != 0
+            && self.user_limit != 0
+            && self.writable_page == 0
+            && self.fd_table == 0
+            && self.nofile == 0
+            && self.profile_counts == 0
+    }
+
     // As in AArch64_ReadSyscall, Linux syscall numbers use the low 32 bits
     // of X8. Identity syscalls do not inspect any argument registers.
     fn identity(&self, nr: u32) -> Option<i32> {
@@ -185,6 +198,11 @@ fn read_word(address: u64, word: *mut u32) -> bool {
 /// A nonzero profile_counts points to 512 initialized u64 counters that
 /// the owner lends exclusively to this lane for the synchronous call.
 /// This array must not alias the context, registers, result or guest memory.
+/// For enabled == 0, only exact FUTEX_WAKE_PRIVATE may run, with tid > 0, a
+/// nonzero owned (futex_table, owner, user_limit) tuple matching the primary
+/// snapshot at round begin, and zero writable_page, fd_table, nofile and
+/// profile_counts. The caller verifies the owned leased candidate; round
+/// admission guards both primary and candidate in the scheduler snapshot.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_svc(
     context: &mut BrowserKernel,
@@ -225,7 +243,10 @@ unsafe fn dispatch(
 ) -> i32 {
     let nr = x[8] as u32;
     if context.enabled == 0 {
-        return context.defer(nr, DeferredReason::Disabled);
+        let leased = nr == FUTEX && x[1] as u32 == WAKE_PRIVATE && context.leased_wake_authority();
+        if !leased {
+            return context.defer(nr, DeferredReason::Disabled);
+        }
     }
     if nr == FUTEX {
         let mut round = Round {
@@ -410,6 +431,86 @@ mod tests {
         }
     }
 
+    fn leased_lane(table: &Table) -> BrowserKernel {
+        BrowserKernel {
+            tid: 42,
+            futex_table: std::ptr::from_ref(table) as usize as u64,
+            owner: 42,
+            user_limit: 1 << 39,
+            ..Default::default()
+        }
+    }
+
+    fn call(
+        lane: &mut BrowserKernel,
+        pc: u64,
+        x: &[u64; 9],
+        read: impl FnOnce(u64, *mut u32) -> bool,
+    ) -> (i32, u64) {
+        let mut result = 0xfeed;
+        let action = unsafe { enter(lane, pc, x, &mut result, read) };
+        (action, result)
+    }
+
+    fn no_probe(_: u64, _: *mut u32) -> bool {
+        panic!("unexpected probe")
+    }
+
+    fn probe(expected: u64, ok: bool) -> impl FnOnce(u64, *mut u32) -> bool {
+        move |address, word| {
+            assert_eq!(address, expected);
+            assert!(word.is_null());
+            ok
+        }
+    }
+
+    fn regs(address: u64, nr: u32, op: u32) -> [u64; 9] {
+        [address, u64::from(op), 1, 0, 0, 0, 0, 0, u64::from(nr)]
+    }
+
+    fn leased_with(table: &Table, mutate: impl FnOnce(&mut BrowserKernel)) -> BrowserKernel {
+        let mut lane = leased_lane(table);
+        mutate(&mut lane);
+        lane
+    }
+
+    fn assert_leased_wake(lane: &BrowserKernel, pc: u64, futexes: u32, woken: i32, address: u64) {
+        assert_eq!(
+            (
+                lane.last_pc,
+                lane.futexes,
+                lane.fallbacks,
+                lane.deferred_nr,
+                lane.deferred_reason,
+                lane.ticket,
+                lane.mask,
+                lane.created,
+                lane.woken,
+                lane.address
+            ),
+            (pc, futexes, 0, 0, 0, 0, 0, 0, woken, address)
+        );
+    }
+
+    fn direct_wait(waiter: &mut BrowserKernel, address: u64) {
+        let x = [address, 128, 7, 0, 0, 0, 0, 0, FUTEX as u64];
+        let (action, result) = call(waiter, 0x100, &x, |_, word| {
+            unsafe { word.write(7) };
+            true
+        });
+        assert_eq!((action, result), (PARK, 0xfeed));
+        assert_ne!(waiter.ticket, 0);
+    }
+
+    fn assert_disabled(lane: &mut BrowserKernel, x: &[u64; 9]) {
+        assert_eq!(call(lane, 0x200, x, no_probe), (FALLBACK, 0xfeed));
+        assert_eq!((lane.last_pc, lane.futexes, lane.fallbacks), (0, 0, 0));
+        assert_eq!(
+            (lane.deferred_nr, lane.deferred_reason),
+            (x[8] as u32, DeferredReason::Disabled as u32)
+        );
+    }
+
     #[test]
     fn parked_browser_wait_preserves_x0_and_wake_claims_the_ticket_once() {
         let table = Table::default();
@@ -455,6 +556,162 @@ mod tests {
                 count
             );
         }
+    }
+
+    #[test]
+    fn leased_wake_completes_one_primary_wait_and_leaves_the_other_ticket() {
+        let table = Table::default();
+        let address = 0x1_0000_003c;
+        let key = Key::private(42, address);
+        let mut first = futex_lane(&table);
+        let mut second = futex_lane(&table);
+        direct_wait(&mut first, address);
+        direct_wait(&mut second, address);
+        assert_ne!(first.ticket, second.ticket);
+        assert_eq!(futex::fk_futex_count(&table, key), 2);
+
+        // Low 32 bits of X1 and X8 select the operation and syscall.
+        let mut wake = regs(address, FUTEX, WAKE_PRIVATE);
+        wake[1] |= 1u64 << 32;
+        wake[8] |= 1u64 << 32;
+        let mut lease = leased_lane(&table);
+        assert_eq!(
+            call(&mut lease, 0x200, &wake, probe(address, true)),
+            (WAKE, 1)
+        );
+        assert_leased_wake(&lease, 0x200, 1, 1, address);
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+        assert_eq!(futex::fk_futex_ordinal(&table, key, second.ticket), 0);
+        assert_eq!(futex::fk_futex_ordinal(&table, key, first.ticket), -1);
+        let mut completion = futex::Completion::default();
+        for expected in [1, 0] {
+            assert_eq!(
+                unsafe { futex::fk_futex_drain(&table, key, &mut completion, 1) },
+                expected
+            );
+        }
+        assert_eq!(futex::fk_futex_remove(&table, key, second.ticket), 1);
+        assert_eq!(futex::fk_futex_count(&table, key), 0);
+    }
+
+    #[test]
+    fn leased_wake_reports_no_waiter_and_refuses_failed_probes() {
+        let table = Table::default();
+        let address = 0x1_0000_0040;
+        let key = Key::private(42, address);
+        let wake = regs(address, FUTEX, WAKE_PRIVATE);
+        let mut lease = leased_lane(&table);
+        assert_eq!(
+            call(&mut lease, 0x100, &wake, probe(address, true)),
+            (RETURN, 0)
+        );
+        assert_leased_wake(&lease, 0x100, 1, 0, 0);
+        assert_eq!(futex::fk_futex_count(&table, key), 0);
+
+        let mut waiter = futex_lane(&table);
+        direct_wait(&mut waiter, address);
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+
+        let mut lease = leased_lane(&table);
+        assert_eq!(
+            call(&mut lease, 0x108, &wake, probe(address, false)),
+            (FALLBACK, 0xfeed)
+        );
+        assert_eq!(
+            (
+                lease.last_pc,
+                lease.futexes,
+                lease.fallbacks,
+                lease.deferred_nr,
+                lease.deferred_reason,
+                lease.woken,
+                lease.address
+            ),
+            (0, 0, 0, FUTEX, DeferredReason::Futex as u32, 0, 0)
+        );
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+        assert_eq!(futex::fk_futex_remove(&table, key, waiter.ticket), 1);
+
+        // Shared futex policy rejects alignment and the user limit without a probe.
+        let mut misaligned = wake;
+        misaligned[0] = address + 2;
+        let mut lease = leased_lane(&table);
+        let (action, result) = call(&mut lease, 0x10c, &misaligned, no_probe);
+        assert_eq!((action, result as i32), (RETURN, -22));
+        assert_eq!((lease.futexes, lease.last_pc), (1, 0x10c));
+        let mut out_of_limit = wake;
+        out_of_limit[0] = 1 << 39;
+        let mut lease = leased_lane(&table);
+        assert_eq!(
+            call(&mut lease, 0x110, &out_of_limit, no_probe),
+            (FALLBACK, 0xfeed)
+        );
+        assert_eq!(
+            (lease.deferred_nr, lease.deferred_reason),
+            (FUTEX, DeferredReason::Futex as u32)
+        );
+        assert_eq!((lease.futexes, lease.last_pc), (0, 0));
+    }
+
+    #[test]
+    fn leased_lane_rejects_other_ops_syscalls_and_partial_grants() {
+        let table = Table::default();
+        let address = 0x1_0000_0044;
+        let key = Key::private(42, address);
+        let mut waiter = futex_lane(&table);
+        direct_wait(&mut waiter, address);
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+
+        let rejected = [
+            (FUTEX, 128),
+            (FUTEX, 137),
+            (FUTEX, 138),
+            (FUTEX, 0),
+            (FUTEX, 1),
+            (FUTEX, 9),
+            (FUTEX, 10),
+            (FUTEX, WAKE_PRIVATE | 0x100),
+            (172, 0),
+            (178, 0),
+            (23, 0),
+            (25, 1),
+            (57, 0),
+            (63, 0),
+            (67, 0),
+            (113, 0),
+            (169, 0),
+            (u32::MAX, 0),
+        ];
+        for (nr, op) in rejected {
+            assert_disabled(&mut leased_lane(&table), &regs(address, nr, op));
+        }
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+
+        let fd_table = fd::Table::default();
+        let mut profiles = [0u64; PROFILE_SLOTS];
+        let fd_ptr = std::ptr::from_ref(&fd_table) as usize as u64;
+        let profile_ptr = profiles.as_mut_ptr() as usize as u64;
+        let partial = [
+            leased_with(&table, |l| {
+                (l.tid, l.futex_table, l.owner, l.user_limit) = (1, 0, 0, 0);
+            }),
+            leased_with(&table, |l| l.tid = 0),
+            leased_with(&table, |l| l.tid = -1),
+            leased_with(&table, |l| l.futex_table = 0),
+            leased_with(&table, |l| l.owner = 0),
+            leased_with(&table, |l| l.user_limit = 0),
+            leased_with(&table, |l| l.writable_page = 0x1000),
+            leased_with(&table, |l| l.fd_table = fd_ptr),
+            leased_with(&table, |l| l.nofile = 1),
+            leased_with(&table, |l| l.profile_counts = profile_ptr),
+        ];
+        let x = regs(address, FUTEX, WAKE_PRIVATE);
+        for mut lane in partial {
+            assert_disabled(&mut lane, &x);
+        }
+        assert_eq!(profiles, [0u64; PROFILE_SLOTS]);
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+        assert_eq!(futex::fk_futex_remove(&table, key, waiter.ticket), 1);
     }
 
     #[test]

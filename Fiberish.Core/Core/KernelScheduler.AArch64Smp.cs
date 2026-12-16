@@ -411,7 +411,7 @@ public partial class KernelScheduler
             FinishParallelFutexes(cpus, count, resumedTasks);
 #elif PODISH_BROWSER_SYNC
             var browserLeases = cpus.BrowserLeaseCompletions;
-            FinishParallelFutexes(cpus, count);
+            FinishParallelFutexes(cpus, count, browserLeases);
 #endif
 
             for (var index = 0; index < activeCount; ++index)
@@ -456,14 +456,27 @@ public partial class KernelScheduler
         }
     }
 
+#if PODISH_BROWSER_SYNC
+    private void FinishParallelFutexes(GuestVirtualCpus cpus, int count,
+        ArraySegment<BrowserLeaseCompletion> resumed = default)
+#else
     private void FinishParallelFutexes(GuestVirtualCpus cpus, int count, ArraySegment<FiberTask> resumed = default)
+#endif
     {
         // Every new ticket must be rooted before draining any bucket:
         // another lane may already have woken it in this very round.
         // A resumed task may already have made a second WAIT or WAKE. The
         // previous wait was detached before this pass and still has its own
         // ticket in the completion FIFO.
-        FiberTask? At(int index) => index < count ? cpus.Slices[index].Task : resumed[index - count];
+        FiberTask? At(int index)
+        {
+            if (index < count) return cpus.Slices[index].Task;
+#if PODISH_BROWSER_SYNC
+            return resumed[index - count].Task;
+#else
+            return resumed[index - count];
+#endif
+        }
         int total = count + resumed.Count;
         bool hasFutexWork = false;
         for (var i = 0; i < total; i++)

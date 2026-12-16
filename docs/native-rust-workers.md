@@ -973,6 +973,14 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 另外两个用例在工作线程上安排异步回调。若模块已经就绪，工作线程恢复后即可运行候选任务，持有者调用一次 `Advance` 就能收回两份结果。若仍有模块待处理，第一次 `Advance` 收回主任务并提交后续任务，返回 `3`。第二次调用才返回 `1`，表示轮次结束。两种情况下就绪租约都只领取一次。
 
+### B34 由 Browser 就绪任务直接唤醒等待者
+
+[托管调度器](../Fiberish.Core/Core/KernelScheduler.BrowserLeases.cs)只向同一进程和地址空间的候选任务借出本轮已有的 futex 表、私有键的所有者编号和用户地址上限。[Rust 执行池](../Fiberish.Kernel/src/resident/browser.rs)在提交第一个任务前检查租约代次仍有效，并逐一核对所有活跃主任务的这三个值。匿名租约、信息不完整或附带其他权限的候选都不能使用这项借用。
+
+候选任务的通用内核入口保持关闭。[系统调用分派](../Fiberish.Kernel/src/browser.rs)只允许它直接执行 `FUTEX_WAKE_PRIVATE`。如果唤醒了等待者，Rust 把原票据放进完成队列。轮次结束后，[调度器](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs)先发布所有新等待者，再排空主任务和候选任务产生的唤醒，最后完成等待。这样，同轮已经唤醒的任务可以直接得到返回值，无需重新入队。
+
+[浏览器探针](../tests/browser/smp/probe.cpp)让两个 AArch64 客体分别执行等待和唤醒。首次调用 `Advance` 前，探针只观察对应 futex 桶的代次，确认它已随客体的唤醒增加一次。轮次结束后，探针核对唤醒者的 X0 为 1、等待队列为空，并确认唯一的完成记录携带原等待票据。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

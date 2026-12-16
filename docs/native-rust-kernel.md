@@ -713,6 +713,25 @@ the trace identifies the waiting task, the guest PC points past the
 syscall, and X0 still holds the futex address. The probe then wakes the
 original ticket and drains its completion exactly once.
 
+The [Browser scheduler](../Fiberish.Core/Core/KernelScheduler.BrowserLeases.cs)
+can lend an owned candidate the same futex table, private owner ID and
+user address limit as its primaries. Rust checks all three values against
+every active primary and verifies the lease generation before starting
+any lane. The candidate's general kernel entry stays disabled. The
+[syscall handler](../Fiberish.Kernel/src/browser.rs) accepts only
+`FUTEX_WAKE_PRIVATE` under this grant. The table borrow lasts through
+the join. The [owner](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs)
+publishes all new waits, drains wakes from both primaries and leased
+tasks, then finishes the waits. A wake in the same round therefore
+reaches the original ticket before the owner decides whether to suspend
+the waiter.
+
+The [Browser probe](../tests/browser/smp/probe.cpp) runs the wait and
+wake in two AArch64 guests. Before the first `Advance`, it observes the
+futex bucket epoch increase once as the guest issues the wake. After
+the join it checks that X0 is one on the waking guest, the wait queue
+is empty and the only completion carries the original wait ticket.
+
 The owner can submit another job on a completed lane while other lanes
 are still busy. A ready lease or a local futex wake
 takes precedence over another slice of the current task. For shared
