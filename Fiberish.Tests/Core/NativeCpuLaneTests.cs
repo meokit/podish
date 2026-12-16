@@ -646,9 +646,9 @@ public sealed class NativeCpuLaneTests
         const ulong ActiveMask = 1UL << PrimaryLane;
         const ulong SliceBudget = 250_000;
         const ulong CandidateBudget = 4096;
-        const ulong CandidateCode = Code + 0x10000;
+        const ulong WaitCode = Code + 0x10000;
+        const ulong CandidateCode = WaitCode + 6 * 4;
         const ulong FutexWord = 0x120000;
-        const ulong CandidateSeed = 0x777;
         const int AsyncPhaseNone = 0;
         const int AsyncPhaseParked = 1;
         const int AsyncPhaseClaimed = 3;
@@ -693,7 +693,13 @@ public sealed class NativeCpuLaneTests
                 0xd4000001, // svc #0
                 0x14000000  // b .
             ), "[native-local-primary]");
-            MapExecutable(process.Mem, primaryCpu, process, CandidateCode, Words(
+            MapExecutable(process.Mem, candidateCpu, process, WaitCode, Words(
+                0xd2a00240, // movz x0, #0x12, lsl #16 (FutexWord)
+                0xd2800c48, // mov x8, #98 (futex)
+                0xd2801001, // mov x1, #128 (FUTEX_WAIT_PRIVATE)
+                0xd2800002, // movz x2, #0 (expected word value)
+                0xd2800003, // movz x3, #0 (no timeout)
+                0xd4000001, // svc #0 (real WAIT parks and advances PC to CandidateCode)
                 0xaa0003e4, // mov x4, x0 (preserve resumed x0=0)
                 0xd2800c48, // mov x8, #98 (futex)
                 0xd2801021, // mov x1, #129 (FUTEX_WAKE_PRIVATE)
@@ -703,36 +709,137 @@ public sealed class NativeCpuLaneTests
                 0x91000483, // add x3, x4, #1 (bounded compute after the resume)
                 0x14000000  // b .
             ), "[native-local-candidate]");
-            PrepareSharedGuestMemory(process.Mem, primaryCpu, candidateCpu, process, CandidateCode, FutexWord,
+            PrepareSharedGuestMemory(process.Mem, primaryCpu, candidateCpu, process, WaitCode, FutexWord,
                 "[native-local-futex]");
             primaryCpu.InstructionPointer = Code;
-            candidateCpu.InstructionPointer = CandidateCode; // post-WAIT PC
-            candidateCpu.WriteArmRegister(0, CandidateSeed);
-            candidateCpu.WriteArmRegister(3, 0);
+            candidateCpu.InstructionPointer = WaitCode;
             candidateCpu.WriteArmRegister(4, 0x555);
-            Assert.Equal(CandidateSeed, candidateCpu.ReadArmRegister(0));
 
-            PrepareSharedScheduling(scheduler, primary, candidate, ActiveMask, PrimaryLane, []);
+            // First independent round: execute a real AArch64 WAIT_PRIVATE SVC on the
+            // Native kernel path, then run the engine/scheduler finish path exactly as
+            // FinishParallelFutexes and CompleteParallelGuestSlice do after a terminal round.
+            void RunGuestWaitRound()
+            {
+                nint waitStop = 0;
+                ulong waitGeneration = 0;
+                NativeRoundBuffers? waitBuffers = null;
+                var waitSlicePrepared = false;
+                var released = false;
+                var epochBeforeWait = futex.ReadEpoch(futexKey);
+                try
+                {
+                    waitStop = GuestSmpNative.CreateRoundStop();
+                    GuestSmpNative.BeginRound(waitStop, 0, 0);
+                    var waitSubmission = pool.NextSubmission();
+                    waitBuffers = pool.AcquireRound(null);
+                    AArch64Native.PrepareStagedFaultPages(candidateCpu.State);
+                    waitSlicePrepared = true;
+                    Assert.True(PrepareCooperativeRequest(waitBuffers, PrimaryLane, Lanes, waitSubmission, waitStop,
+                        candidate, budget: SliceBudget, shared: true));
+                    waitGeneration = pool.Begin(waitBuffers);
+                    Assert.NotEqual(0UL, waitGeneration);
+                    Assert.Equal(waitGeneration, pool.CurrentGeneration);
+                    Assert.Equal(NativeCpuPool.AdvanceDrainedSuccess, pool.Advance(waitGeneration, AdvanceWait));
+                    Assert.Equal(0UL, pool.CurrentGeneration);
+                    waitGeneration = 0;
 
-            candidate.SyscallNr = (uint)X86SyscallNumbers.futex_time64;
-            candidate.SyscallArg1 = (uint)FutexWord;
-            candidate.SyscallArg2 = (uint)(LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT);
-            candidate.SyscallArg3 = 0;
-            waiter = futex.PrepareWait(futexKey);
-            Assert.True(candidate.TryWaitFutex(waiter, futex.CreateWaitRegistration(futexKey, waiter), null,
-                out var pending));
-            Assert.False(pending.IsCompleted);
-            candidate.PendingSyscall = pending;
-            candidate.Status = FiberTaskStatus.Waiting;
-            candidate.ExecutionMode = TaskExecutionMode.WaitingAsyncSyscall;
-            candidate.ObservePendingSyscall(captureSchedulerContext: false);
+                    var waitResult = waitBuffers.Results[PrimaryLane];
+                    AssertSliceResult(waitResult, PrimaryLane,
+                        (ulong)candidate.NativeState.DangerousGetHandle(), waitSubmission,
+                        process.Mem.AddressSpaceIdentity, WaitCode, expectedExit: NativeCpuAbi.ExitWait);
+                    Assert.Equal(1u, waitResult.StopRequested);
+                    Assert.Equal(CandidateCode, waitResult.Pc);
+                    Assert.Equal(CandidateCode, candidateCpu.InstructionPointer);
+                    Assert.Equal(FutexWord, candidateCpu.ReadArmRegister(0));
+                    Assert.Equal((ulong)(uint)(LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT),
+                        candidateCpu.ReadArmRegister(1));
+                    Assert.Equal(0UL, candidateCpu.ReadArmRegister(2));
+                    Assert.Equal(0UL, candidateCpu.ReadArmRegister(3));
+                    Assert.Equal(0x555UL, candidateCpu.ReadArmRegister(4));
+                    Assert.Equal(98UL, candidateCpu.ReadArmRegister(8));
+
+                    var waitRound = waitBuffers.KernelRound(PrimaryLane);
+                    Assert.Equal((1UL, 0UL, 0UL, 0UL), (waitRound.Futexes, waitRound.Identities,
+                        waitRound.Resumed, waitRound.InlineWakes));
+                    Assert.Equal(0, waitRound.Woken);
+                    Assert.Equal(FutexWord, waitRound.Address);
+                    Assert.Equal(uint.MaxValue, waitRound.Mask);
+                    Assert.Equal(1, waitRound.Created);
+                    Assert.Equal(CandidateCode, waitRound.LastPc);
+                    Assert.True(waitRound.Ticket > 0);
+                    var parkTicket = waitRound.Ticket;
+                    Assert.Equal(epochBeforeWait, futex.ReadEpoch(futexKey));
+
+                    candidateCpu.ApplyKernelRound(candidate, ref waitBuffers.KernelRound(PrimaryLane));
+                    candidateCpu.EndStructuredAArch64Slice();
+                    waitSlicePrepared = false;
+                    pool.ReleaseRound();
+                    released = true;
+                    candidateCpu.CommitStagedFaultPages();
+
+                    Assert.NotNull(candidateCpu.StagedFutexWait);
+                    var parkedWaiter = candidateCpu.StagedFutexWait!;
+                    Assert.Equal(parkTicket, parkedWaiter.Ticket);
+                    Assert.Equal(futexKey, parkedWaiter.Key);
+                    Assert.Equal(uint.MaxValue, parkedWaiter.BitsetMask);
+                    waiter = parkedWaiter;
+                    futex.PublishWait(parkedWaiter);
+                    candidateCpu.FinishStagedFutexWait(futex);
+                    Assert.Null(candidateCpu.StagedFutexWait);
+                    candidate.CompleteParallelGuestSlice(false);
+
+                    Assert.Equal(CandidateCode, candidateCpu.InstructionPointer);
+                    Assert.Equal(FutexWord, candidateCpu.ReadArmRegister(0));
+                    Assert.Equal(CandidateCode - 4, candidate.SyscallEip);
+                    Assert.Equal(FiberTaskStatus.Waiting, candidate.Status);
+                    Assert.Equal(FiberTaskStatus.Waiting, NativeTask.fk_task_status(candidate.NativeState));
+                    Assert.Equal(TaskExecutionMode.WaitingAsyncSyscall, candidate.ExecutionMode);
+                    Assert.Equal((uint)X86SyscallNumbers.futex_time64, candidate.SyscallNr);
+                    Assert.Equal((uint)FutexWord, candidate.SyscallArg1);
+                    Assert.Equal((uint)(LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT),
+                        candidate.SyscallArg2);
+                    Assert.Equal(0u, candidate.SyscallArg3);
+                    Assert.Equal(98u, candidate.PtraceSyscallNumber);
+                    Assert.Equal(FutexWord, candidate.PtraceSyscallArg0);
+                    Assert.True(candidate.PtraceInSyscall);
+                    Assert.NotNull(candidate.PendingSyscall);
+                    Assert.False(candidate.PendingSyscall!.Value.IsCompleted);
+                    Assert.False(candidate.IsReadyQueued);
+                    Assert.True(candidate.ReadySlot < 0);
+                    Assert.Equal(1, futex.CheckpointTotalWaiterCount);
+                    Assert.Equal(1, futex.GetWaiterCount(futexKey));
+                    ticket = candidate.LocalFutexTicket(long.MaxValue, out var waitOperation);
+                    operation = waitOperation;
+                    Assert.Equal(parkTicket, ticket);
+                    Assert.Equal(parkedWaiter.Ticket, ticket);
+                    Assert.True(ticket > 0);
+                    Assert.True(operation > 0, "Expected a parked positive async operation id.");
+                    Assert.Equal(AsyncPhaseParked, NativeTask.fk_task_async_phase(candidate.NativeState, operation));
+                }
+                finally
+                {
+                    if (waitGeneration != 0 && pool.CurrentGeneration != 0)
+                    {
+                        if (waitStop != 0) GuestSmpNative.RequestUrgentStop(waitStop);
+                        _ = pool.Advance(waitGeneration, AdvanceDrain);
+                    }
+                    if (waitSlicePrepared) candidateCpu.EndStructuredAArch64Slice();
+                    if (!released) pool.ReleaseRound();
+                    if (waitStop != 0) GuestSmpNative.DestroyRoundStop(waitStop);
+                }
+            }
+
+            PrepareSharedScheduling(scheduler, candidate, primary, ActiveMask, PrimaryLane, []);
+            RunGuestWaitRound();
+
+            Assert.Equal(FiberTaskStatus.Ready, primary.Status);
+            Assert.True(primary.ReadySlot < 0);
+            Assert.True(primary.TryClaimReady());
+            Assert.Equal(FiberTaskStatus.Running, primary.Status);
+            Assert.True(primary.ReadySlot < 0);
+            Assert.Equal(FiberTaskStatus.Waiting, candidate.Status);
             Assert.False(candidate.IsReadyQueued);
             Assert.True(candidate.ReadySlot < 0);
-            ticket = candidate.LocalFutexTicket(long.MaxValue, out operation);
-            Assert.Equal(waiter.Ticket, ticket);
-            Assert.True(ticket > 0);
-            Assert.True(operation > 0, "Expected a parked positive async operation id.");
-            Assert.Equal(AsyncPhaseParked, NativeTask.fk_task_async_phase(candidate.NativeState, operation));
 
             stop = GuestSmpNative.CreateRoundStop();
             GuestSmpNative.BeginRound(stop, 0, 0);
@@ -775,6 +882,13 @@ public sealed class NativeCpuLaneTests
                 ref plan.Requests[0], ref plan.KernelRound(0), plan.KernelRoundPointer(0),
                 preparingCandidate: true);
             Assert.True(plan.KernelUsed[0]);
+
+            Assert.Equal(FiberTaskStatus.Running, primary.Status);
+            Assert.True(primary.ReadySlot < 0);
+            Assert.Equal(FiberTaskStatus.Waiting, candidate.Status);
+            Assert.NotNull(candidate.PendingSyscall);
+            Assert.False(candidate.IsReadyQueued);
+            Assert.True(candidate.ReadySlot < 0);
 
             var epochBefore = futex.ReadEpoch(futexKey);
             generation = pool.Begin(buffers);

@@ -652,10 +652,12 @@ An urgent stop or drain closes admission. The [local queue](../Fiberish.Kernel/s
 checks the exact parked operation before the resumed slice runs. The
 ordinary completion stays in the futex table for the owner to drain.
 
-The [guest test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs) starts with
-an enrolled waiter. The primary wakes it and the resumed guest executes
+The [guest test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs) runs a
+private wait in an initial AArch64 round. The owner publishes the Rust
+ticket and arms the asynchronous wait. In the next round the primary
+wakes that waiter. The resumed guest saves the return value and executes
 a second wake on the same address. The bucket epoch advances twice before
-the owner calls `Advance` once to collect both results.
+the owner calls `Advance` once to collect both results for that round.
 
 The owner can submit another job on a completed lane while other lanes
 are still busy. A ready lease or a local futex wake

@@ -927,7 +927,9 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 [候选队列](../Fiberish.Kernel/src/lanes.rs)在取出通知前和领取原操作前检查是否还能继续。候选失效时，执行池仍可尝试下一个候选。即使跳过通知，futex 表中的普通完成记录仍留给轮次持有者回收。[池测试](../Fiberish.Kernel/src/resident/cpu/tests/owned_local_futex.rs)覆盖高优先级候选已取消、主任务执行期间请求排空、单步执行和普通服务退出。
 
-[真实 AArch64 测试](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)先在同一进程中登记一个等待者，把它的程序计数器设到等待调用之后。主任务执行一次私有唤醒，恢复的任务先保存返回值，再对同一地址执行一次空唤醒。首次 `Advance` 前，测试只读 futex 桶代次，要求它恰好增加两次。一次 `Advance` 收回两份结果后，测试再核对主任务唤醒人数为一、等待返回值为零、两次执行使用同一宿主线程，以及原票据只结算一次。这个用例从已登记的等待开始，没有覆盖 guest 首次执行等待系统调用的过程。
+[真实 AArch64 测试](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)使用两个轮次。第一轮中，等待者执行 `FUTEX_WAIT_PRIVATE`。Rust 比较内存中的值并登记等待票据。CPU 保留 `x0` 中的地址，程序计数器越过 `SVC`。轮次持有者发布这张票据，通过[现有交接流程](../Fiberish.Core/Core/Engine.AArch64Smp.cs)登记异步等待，并保留原来的 `SVC` 地址供信号重启使用。
+
+第二轮中，同一进程的另一个任务执行私有唤醒。工作线程领取原票据对应的等待操作，恢复的任务从 `SVC` 的下一条指令开始，先保存返回值，再对同一地址执行一次空唤醒。第二轮首次 `Advance` 前，测试只读 futex 桶代次，要求它恰好增加两次。一次 `Advance` 收回两份结果后，测试再核对主任务唤醒人数为一、等待返回值为零、两次执行使用同一宿主线程，以及原票据只结算一次。
 
 ### 用进度证明隔离
 
