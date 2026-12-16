@@ -11,6 +11,9 @@ use crate::binder::{
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
 use crate::exit::dispatch::priority::{self, PriorityDonation};
+use crate::exit::dispatch::service::deadline::{
+    self, DeadlineResult, DeadlineTicket, DeadlineWait,
+};
 use crate::exit::dispatch::service::pi::{self, DispatchPiFutex};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
@@ -259,6 +262,57 @@ impl DispatchSession {
         output: &mut [u8],
     ) -> Option<(PageReadTicket, i32)> {
         self.coordinator.take_page_read(run, output)
+    }
+
+    /// Arm one deadline wait for this exact live running ticket. `deadline` is
+    /// an absolute scheduler timestamp in milliseconds. The session watermark
+    /// starts at 0 and is driven explicitly only by `advance_deadlines`;
+    /// deadlines at or past the watermark, including negative ones, publish
+    /// `Expired` immediately without entering the wheel. Returns `-22` for a
+    /// stale, foreign, closing or non-running ticket and `-16` when the task
+    /// already owns an outstanding operation or unread result.
+    pub fn arm_deadline(&self, run: RunTicket, deadline: i64) -> Result<DeadlineTicket, i32> {
+        self.coordinator.arm_deadline(run, deadline)
+    }
+
+    /// Consume this task's published deadline result exactly once while `run`
+    /// is its live exact current execution. Wrong typed or stale takes are
+    /// inert.
+    pub fn take_deadline(&self, run: RunTicket) -> Option<(DeadlineTicket, DeadlineResult)> {
+        self.coordinator.take_deadline(run)
+    }
+
+    /// Cancel one exact pending deadline wait and publish `Cancelled` with the
+    /// caller's ready timestamp. Cancellation does not advance the watermark.
+    /// Stale, foreign, closed, duplicate and expired tickets return false
+    /// without side effects.
+    pub fn cancel_deadline(&self, ticket: DeadlineTicket, now: i64) -> bool {
+        self.coordinator.cancel_deadline(ticket, now)
+    }
+
+    /// Advance the scheduler deadline watermark to `max(previous, now)` and
+    /// publish all newly expired waits in deadline then enrollment order using
+    /// `now` as their ready timestamp. The watermark starts at 0 and changes
+    /// only here; the caller explicitly drives expiry. Backward or repeated
+    /// timestamps return zero.
+    pub fn advance_deadlines(&self, now: i64) -> usize {
+        self.coordinator.advance_deadlines(now)
+    }
+
+    /// Absolute minimum pending deadline in scheduler milliseconds, or `None`
+    /// when no unresolved wait is queued. Expired and canceled waits do not
+    /// contribute.
+    pub fn next_deadline(&self) -> Option<i64> {
+        self.coordinator.next_deadline()
+    }
+
+    /// Register the single separate clock consumer without occupying a worker
+    /// lane. Returns `None` while a registration exists; notification is only a
+    /// retry hint, and the registration stays occupied after a notification
+    /// until the guard is dropped. Drop and rearm to capture the new minimum.
+    /// Final coordinator teardown reports `Offline`.
+    pub fn arm_deadline_wait(&self) -> Option<DeadlineWait> {
+        deadline::arm_wait(&self.coordinator)
     }
 }
 

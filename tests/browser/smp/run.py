@@ -179,6 +179,12 @@ try {
     )
     require(sum(mark == pi_futex_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust PI futex probe evidence: {pi_futex_marker}; log={rust_thread_marks}")
+    deadline_marker = (
+        "[b34] browser rust deadlines ok workers=distinct min=90,30,90,none "
+        "expired=once cancelled=once unrelated=quiet owner_pump=none"
+    )
+    require(sum(mark == deadline_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust deadline probe evidence: {deadline_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

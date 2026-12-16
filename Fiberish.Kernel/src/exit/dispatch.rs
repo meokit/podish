@@ -93,6 +93,7 @@ pub(super) struct DispatchState {
 impl Drop for DispatchState {
     fn drop(&mut self) {
         self.pi.abandon();
+        self.service.abandon_deadlines();
         let Self {
             entries,
             idle,
@@ -1194,3 +1195,9 @@ mod pi_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod pi_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod deadline_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod deadline_races;

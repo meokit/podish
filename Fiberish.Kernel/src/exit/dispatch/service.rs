@@ -12,6 +12,7 @@
 //! completion under the same coordinator lock.
 
 mod binder;
+pub(crate) mod deadline;
 mod page;
 pub(crate) mod pi;
 
@@ -51,6 +52,7 @@ pub(super) enum ServiceLinkTicket {
     Page(PageReadTicket),
     Binder(ThreadHandle),
     Pi(PiWaitTicket),
+    Deadline(deadline::DeadlineTicket),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub(super) struct ServiceState {
     queue: ServiceQueue<ServiceRequest>,
     waits: BTreeMap<i64, WaitingService>,
     pages: page::PageState,
+    deadlines: deadline::DeadlineState,
 }
 
 impl ServiceState {
@@ -123,6 +126,13 @@ impl ServiceState {
             self.promote_wait();
         }
     }
+
+    /// Final coordinator teardown: offline the clock consumer and discard the
+    /// whole wheel before entries are drained, so cleanup cannot change the
+    /// minimum or scan the queue.
+    pub(super) fn abandon_deadlines(&mut self) {
+        self.deadlines = Default::default();
+    }
 }
 
 /// Resolve a callback retirement against any service link it still owns.
@@ -165,6 +175,9 @@ pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
         match link.ticket {
             ServiceLinkTicket::Scalar(ticket) => service.cleanup(ticket),
             ServiceLinkTicket::Page(ticket) => service.pages.retire(ticket),
+            ServiceLinkTicket::Deadline(_) => {
+                service.deadlines.remove_pending(link.operation);
+            }
             ServiceLinkTicket::Binder(_) | ServiceLinkTicket::Pi(_) => {}
         }
         let _ = fk_task_async_cancel(&entry.task, link.operation);

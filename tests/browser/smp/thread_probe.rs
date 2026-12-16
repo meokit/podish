@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[path = "binder_probe.rs"]
 mod binder_probe;
+#[path = "deadline_probe.rs"]
+mod deadline_probe;
 #[path = "dispatch_probe.rs"]
 mod dispatch_probe;
 #[cfg(target_arch = "wasm32")]
@@ -1221,6 +1223,7 @@ fn run_all() -> Result<(), String> {
     binder_probe::run()?;
     priority_probe::run()?;
     pi_probe::run()?;
+    deadline_probe::run()?;
     Ok(())
 }
 
