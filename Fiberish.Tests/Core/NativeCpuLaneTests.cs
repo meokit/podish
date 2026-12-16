@@ -489,7 +489,14 @@ public sealed class NativeCpuLaneTests
     public void NativeGuestWaitHandsOffToReadyWakerBeforeAdvance() => RunOwnedReadyWake(true);
 
     [Fact]
-    public void NativeLocalFutexOwnedCandidateResumesGuestWakeBeforeAdvance()
+    public void NativeLocalFutexOwnedCandidateResumesGuestWakeBeforeAdvance() =>
+        RunLocalFutexOwnedCandidateResume(waitBitset: false);
+
+    [Fact]
+    public void NativeLocalFutexBitsetOwnedCandidateResumesGuestWakeBeforeAdvance() =>
+        RunLocalFutexOwnedCandidateResume(waitBitset: true);
+
+    private static void RunLocalFutexOwnedCandidateResume(bool waitBitset)
     {
         const int Lanes = 2;
         const int PrimaryLane = 1;
@@ -499,11 +506,15 @@ public sealed class NativeCpuLaneTests
         const ulong SliceBudget = 250_000;
         const ulong CandidateBudget = 4096;
         const ulong WaitCode = Code + 0x10000;
-        const ulong CandidateCode = WaitCode + 6 * 4;
+        const ulong CandidateCode = WaitCode + 8 * sizeof(uint);
         const ulong FutexWord = 0x120000;
+        const uint DistinctiveBitset = 0x40000001;
         const int AsyncPhaseNone = 0;
         const int AsyncPhaseParked = 1;
         const int AsyncPhaseClaimed = 3;
+        var waitOperation = (uint)(LinuxConstants.FUTEX_PRIVATE_FLAG |
+            (waitBitset ? LinuxConstants.FUTEX_WAIT_BITSET : LinuxConstants.FUTEX_WAIT));
+        var waitMask = waitBitset ? DistinctiveBitset : LinuxConstants.FUTEX_BITSET_MATCH_ANY;
         Assert.Equal(64, Marshal.SizeOf(typeof(OwnedFutexRoute)));
         using var memory = new MemoryRuntimeContext();
         using var primaryCpu = new Engine(memory);
@@ -546,9 +557,11 @@ public sealed class NativeCpuLaneTests
                 0x14000000  // b .
             ), "[native-local-primary]");
             MapExecutable(process.Mem, candidateCpu, process, WaitCode, Words(
+                0xd2800025, // movz x5, #1
+                0xf2a80005, // movk x5, #0x4000, lsl #16 (distinctive 0x40000001 bitset)
                 0xd2a00240, // movz x0, #0x12, lsl #16 (FutexWord)
                 0xd2800c48, // mov x8, #98 (futex)
-                0xd2801001, // mov x1, #128 (FUTEX_WAIT_PRIVATE)
+                waitBitset ? 0xd2801121u : 0xd2801001u, // mov x1, #137 (WAIT_BITSET_PRIVATE) or #128 (WAIT_PRIVATE)
                 0xd2800002, // movz x2, #0 (expected word value)
                 0xd2800003, // movz x3, #0 (no timeout)
                 0xd4000001, // svc #0 (real WAIT parks and advances PC to CandidateCode)
@@ -603,11 +616,11 @@ public sealed class NativeCpuLaneTests
                     Assert.Equal(CandidateCode, waitResult.Pc);
                     Assert.Equal(CandidateCode, candidateCpu.InstructionPointer);
                     Assert.Equal(FutexWord, candidateCpu.ReadArmRegister(0));
-                    Assert.Equal((ulong)(uint)(LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT),
-                        candidateCpu.ReadArmRegister(1));
+                    Assert.Equal((ulong)waitOperation, candidateCpu.ReadArmRegister(1));
                     Assert.Equal(0UL, candidateCpu.ReadArmRegister(2));
                     Assert.Equal(0UL, candidateCpu.ReadArmRegister(3));
                     Assert.Equal(0x555UL, candidateCpu.ReadArmRegister(4));
+                    Assert.Equal((ulong)DistinctiveBitset, candidateCpu.ReadArmRegister(5));
                     Assert.Equal(98UL, candidateCpu.ReadArmRegister(8));
 
                     var waitRound = waitBuffers.KernelRound(PrimaryLane);
@@ -615,7 +628,7 @@ public sealed class NativeCpuLaneTests
                         waitRound.Resumed, waitRound.InlineWakes));
                     Assert.Equal(0, waitRound.Woken);
                     Assert.Equal(FutexWord, waitRound.Address);
-                    Assert.Equal(uint.MaxValue, waitRound.Mask);
+                    Assert.Equal(waitMask, waitRound.Mask);
                     Assert.Equal(1, waitRound.Created);
                     Assert.Equal(CandidateCode, waitRound.LastPc);
                     Assert.True(waitRound.Ticket > 0);
@@ -633,10 +646,10 @@ public sealed class NativeCpuLaneTests
                     var parkedWaiter = candidateCpu.StagedFutexWait!;
                     Assert.Equal(parkTicket, parkedWaiter.Ticket);
                     Assert.Equal(futexKey, parkedWaiter.Key);
-                    Assert.Equal(uint.MaxValue, parkedWaiter.BitsetMask);
+                    Assert.Equal(waitMask, parkedWaiter.BitsetMask);
                     waiter = parkedWaiter;
                     futex.PublishWait(parkedWaiter);
-                    candidateCpu.FinishStagedFutexWait(futex);
+                    FinishStagedFutexWaitWithoutInterruptHandler(candidateCpu, futex);
                     Assert.Null(candidateCpu.StagedFutexWait);
                     candidate.CompleteParallelGuestSlice(false);
 
@@ -648,8 +661,7 @@ public sealed class NativeCpuLaneTests
                     Assert.Equal(TaskExecutionMode.WaitingAsyncSyscall, candidate.ExecutionMode);
                     Assert.Equal((uint)X86SyscallNumbers.futex_time64, candidate.SyscallNr);
                     Assert.Equal((uint)FutexWord, candidate.SyscallArg1);
-                    Assert.Equal((uint)(LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT),
-                        candidate.SyscallArg2);
+                    Assert.Equal(waitOperation, candidate.SyscallArg2);
                     Assert.Equal(0u, candidate.SyscallArg3);
                     Assert.Equal(98u, candidate.PtraceSyscallNumber);
                     Assert.Equal(FutexWord, candidate.PtraceSyscallArg0);
@@ -660,8 +672,8 @@ public sealed class NativeCpuLaneTests
                     Assert.True(candidate.ReadySlot < 0);
                     Assert.Equal(1, futex.CheckpointTotalWaiterCount);
                     Assert.Equal(1, futex.GetWaiterCount(futexKey));
-                    ticket = candidate.LocalFutexTicket(long.MaxValue, out var waitOperation);
-                    operation = waitOperation;
+                    ticket = candidate.LocalFutexTicket(long.MaxValue, out var parkedOperation);
+                    operation = parkedOperation;
                     Assert.Equal(parkTicket, ticket);
                     Assert.Equal(parkedWaiter.Ticket, ticket);
                     Assert.True(ticket > 0);
@@ -929,6 +941,26 @@ public sealed class NativeCpuLaneTests
     }
 
 #if FIBER_AARCH64_SMP
+    private static void FinishStagedFutexWaitWithoutInterruptHandler(Engine cpu, FutexManager futex)
+    {
+        var original = cpu.InterruptHandler!;
+        var invocations = 0;
+        cpu.InterruptHandler = (engine, vector) =>
+        {
+            invocations++;
+            return original(engine, vector);
+        };
+        try
+        {
+            cpu.FinishStagedFutexWait(futex);
+        }
+        finally
+        {
+            cpu.InterruptHandler = original;
+        }
+        Assert.Equal(0, invocations);
+    }
+
     private static void RunOwnedReadyWake(bool parkPrimary)
     {
         const int Lanes = 2;
@@ -1144,7 +1176,7 @@ public sealed class NativeCpuLaneTests
                 Assert.Same(originalWaiter, primaryCpu.StagedFutexWait);
                 Assert.Equal(0, futex.CheckpointTotalWaiterCount);
 
-                primaryCpu.FinishStagedFutexWait(futex);
+                FinishStagedFutexWaitWithoutInterruptHandler(primaryCpu, futex);
                 Assert.Null(primaryCpu.StagedFutexWait);
                 Assert.Equal(0UL, primaryCpu.ReadArmRegister(0));
                 Assert.Equal(PostWait, primaryCpu.InstructionPointer);

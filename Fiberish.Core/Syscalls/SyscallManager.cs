@@ -1702,19 +1702,7 @@ public partial class SyscallManager
             else if (fiberTask != null)
             {
                 var awaitRestart = isCompleted && completedRet == -(int)Errno.ERESTARTSYS;
-                LogAsyncSyscallSuspend(fiberTask.TID, number, retTask.IsCompleted, awaitRestart);
-
-                // A tracer can attach while this syscall is blocked.
-                fiberTask.PtraceSyscallNumber = number;
-                fiberTask.PtraceSyscallArg0 = args[0];
-                fiberTask.PtraceInSyscall = true;
-                fiberTask.SyscallNr = operation;
-                fiberTask.SyscallArg1 = a1;
-                fiberTask.SyscallArg2 = a2;
-                fiberTask.SyscallArg3 = a3;
-                fiberTask.PendingSyscall = retTask;
-                fiberTask.PendingWideSyscall = wideTask;
-                fiberTask.Status = FiberTaskStatus.Waiting;
+                SuspendAsyncSyscall(fiberTask, number, operation, args, retTask, wideTask, awaitRestart);
 
                 if (Strace) LogStraceSuspended();
                 engine.Yield();
@@ -1775,6 +1763,24 @@ public partial class SyscallManager
         {
             engine.CurrentSyscallManager = previous;
         }
+    }
+
+    private static void SuspendAsyncSyscall(FiberTask fiberTask, uint number, uint operation,
+        ReadOnlySpan<ulong> args, ValueTask<int> pending, ValueTask<long>? widePending, bool awaitRestart)
+    {
+        LogAsyncSyscallSuspend(fiberTask.TID, number, pending.IsCompleted, awaitRestart);
+
+        // A tracer can attach while this syscall is blocked.
+        fiberTask.PtraceSyscallNumber = number;
+        fiberTask.PtraceSyscallArg0 = args[0];
+        fiberTask.PtraceInSyscall = true;
+        fiberTask.SyscallNr = operation;
+        fiberTask.SyscallArg1 = (uint)args[0];
+        fiberTask.SyscallArg2 = (uint)args[1];
+        fiberTask.SyscallArg3 = (uint)args[2];
+        fiberTask.PendingSyscall = pending;
+        fiberTask.PendingWideSyscall = widePending;
+        fiberTask.Status = FiberTaskStatus.Waiting;
     }
 
     private SharedFdTable GetTaskFdTable(FiberTask task)

@@ -57,13 +57,15 @@ public partial class Engine
         else StagedFutexWake = key;
     }
 
-    // Finish the original SVC through normal async/ptrace bookkeeping. The
-    // comparison has already linearized, so FutexWait consumes the ticket
-    // without accessing the guest word or registering a second time.
+    // Complete the admitted ticket without replaying the SVC.
     internal void FinishStagedFutexWait(FutexManager futex)
     {
         _completedParallelSyscall = false;
-        try { _ = InterruptHandler!.Invoke(this, 0x80); }
+        try
+        {
+            if (StagedFutexWait is { } staged && Owner is FiberTask task)
+                task.Process.Syscalls.CompleteStagedFutexWait(staged, this, task);
+        }
         finally
         {
             if (StagedFutexWait is { } abandoned)

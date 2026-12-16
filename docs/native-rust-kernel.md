@@ -292,9 +292,13 @@ The [ABI](../libfibercpu/src/kernel_dispatch.h) has four outcomes.
 
 The last direct PC and per-engine counts are copied back once per slice.
 A subsequent managed syscall takes precedence for restart bookkeeping.
-The owner adopts a parked wait through its original syscall handler without
-a second comparison or enqueue. All paths use the same Rust ticket
-allocator and buckets.
+For an admitted private `WAIT` or `WAIT_BITSET`, the owner passes the
+published ticket to [wait completion](../Fiberish.Core/Syscalls/SyscallManager.ParallelFutex.cs)
+without replaying the interrupt, comparing the word again or enqueuing
+another waiter. A wake already delivered in the same round returns zero.
+A pending wait keeps its original mask and uses the ordinary asynchronous
+syscall bookkeeping for tracing and signal restart. Native and Browser
+share this completion path and the Rust ticket allocator and buckets.
 
 ## Cooperative stops and address-space invalidation
 

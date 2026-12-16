@@ -951,6 +951,14 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 [轮次持有者](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs)先发布原等待票据，再取出已经到达的唤醒记录。[等待收尾](../Fiberish.Core/Core/Engine.AArch64Smp.cs)将零写入 `x0`，保持程序计数器不变。此次等待已经完成，无需另行登记异步操作。
 
+### B34 直接接收已登记的私有 futex 等待
+
+[执行器](../Fiberish.Core/Core/Engine.AArch64Smp.cs)在轮次结束后把已经登记的等待者交给[等待收尾逻辑](../Fiberish.Core/Syscalls/SyscallManager.ParallelFutex.cs)。Native 和 Browser 共用这条路径。工作线程已完成值比较和入队，轮次持有者无需再调用中断处理程序、解析系统调用或读取 futex 字。
+
+如果同一轮的唤醒已经到达，执行器将零写入 `x0`，程序计数器保持在 `SVC` 的下一条指令。仍需等待时，执行器保留原票据和掩码，沿用普通异步系统调用的挂起记录。信号重启使用原来的系统调用地址，等待期间附加的跟踪器仍能取得系统调用号和首个参数。
+
+[真实客体测试](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)只在收尾期间记录中断处理程序的调用次数。测试分别覆盖同轮已经唤醒的等待、仍挂起的 `WAIT` 和带掩码 `0x40000001` 的 `WAIT_BITSET`。三者都要求调用次数为零。两个挂起用例还会在下一轮恢复原来的客体，检查程序计数器、返回值和等待票据。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

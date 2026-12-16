@@ -293,20 +293,6 @@ public partial class SyscallManager
         bool isPrivate,
         uint bitsetMask, string opName, bool checkpointSupported, long? realtimeDeadline = null, long? monotonicDeadline = null)
     {
-#if FIBER_AARCH64_SMP
-        if (engine.StagedFutexWait is { } staged)
-        {
-            if (staged.Result)
-            {
-                engine.StagedFutexWait = null;
-                return new ValueTask<int>(0);
-            }
-            var pendingWait = ArmFutexWait((FiberTask)engine.Owner!, staged.Key, staged,
-                Futex.CreateWaitRegistration(staged.Key, staged), null, opName, uaddr, expectedValue, bitsetMask, true);
-            engine.StagedFutexWait = null;
-            return pendingWait;
-        }
-#endif
         if (!TryReadUserUInt32(engine, uaddr, out var currentVal)) return new ValueTask<int>(-(int)Errno.EFAULT);
         if (currentVal != expectedValue) return new ValueTask<int>(-(int)Errno.EAGAIN);
 
