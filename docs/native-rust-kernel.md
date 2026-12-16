@@ -631,9 +631,10 @@ ordinary and parked-task plans are mutually exclusive.
 
 Once all initial submissions succeed, a [Native worker](../Fiberish.Kernel/src/resident/cpu.rs)
 can run one owned ready lease on the same thread before the first owner
-`Advance`. This requires a clean budget exit from the initial cooperative
-AArch64 slice, with no kernel activity or pending stop. Both slices share
-one completion ticket and retain separate results and work counts.
+`Advance`. The worker can switch when the initial cooperative AArch64
+slice exhausts its budget without kernel activity or a pending stop.
+Both slices share one completion ticket and retain separate results and
+work counts.
 A worker that finishes before submission completes returns its primary
 result immediately. The owner handles later dispatches and inline execution.
 
@@ -642,6 +643,16 @@ candidate's private futex wake through the bucket epoch before calling
 `Advance`. [Pool tests](../Fiberish.Kernel/src/resident/cpu/tests/owned_leases.rs)
 cover draining before and after the claim. Draining blocks new claims and
 keeps both sets of buffers live until the in-flight job completes.
+
+A primary that parks in a direct private futex wait can hand off to
+one owned ready task if it is the first to publish the round's service
+stop to the Rust pool. The C++ executor can set the shared service bit
+before Rust sees the result. The pool orders competing requests by the
+atomic exchange in Rust and leaves the shared bit set. The worker checks
+the kernel wait ticket before claiming a task. The [guest test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)
+observes a wake on that address before the first `Advance`. The owner
+publishes the original waiter before draining the wake. The wait returns
+zero at the instruction following the syscall without enrolling again.
 
 A local futex plan can also use this one switch. The worker can take a
 published wake after a clean budget exit, or after the primary directly

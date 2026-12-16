@@ -941,6 +941,16 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 工作线程在领取前查到共享停止请求时，会把观察到的停止位随结果交回。持有轮次的线程据此记录停止原因。共享请求不归到具体任务名下，任务自身触发的服务退出则保留通道号和任务编号。
 
+### B34 在 Native 主任务登记等待后切换到就绪任务
+
+[Native 工作线程](../Fiberish.Kernel/src/resident/cpu.rs)执行私有 futex 等待时，如果 [Rust 内核](../Fiberish.Kernel/src/vcpu.rs)已经完成比较并交出等待票据，工作线程就有机会在同一张执行票据内继续运行一个就绪任务。选择仍遵守本轮租约的优先级、绑核和任务登记约束。执行池不需要预先知道哪个任务会唤醒等待者。
+
+主任务因等待而让出 CPU 时，C++ 执行器已经设置了共享的服务停止位。多条通道可能在 Rust 收到结果前设置同一位。Rust 执行池按原子交换的顺序确定本轮首先报告服务停止的任务。只有它有机会在等待时切换。工作线程核对退出原因、内核记录和票据，保留停止位。紧急停止、排空和已在 Rust 中登记的服务请求都会阻止切换。
+
+[真实 AArch64 测试](../Fiberish.Tests/Core/NativeCpuLaneTests.cs)让主任务对值为零的字执行 `FUTEX_WAIT_PRIVATE`。同一进程的就绪任务随即在相同线程上执行 `FUTEX_WAKE_PRIVATE`。首次 `Advance` 前，测试观察到 futex 桶代次增加一次。收回结果后，测试核对唤醒人数为一、主任务的程序计数器已经越过 `SVC`，而 `x0` 仍保存等待地址。
+
+[轮次持有者](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs)先发布原等待票据，再取出已经到达的唤醒记录。[等待收尾](../Fiberish.Core/Core/Engine.AArch64Smp.cs)将零写入 `x0`，保持程序计数器不变。此次等待已经完成，无需另行登记异步操作。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

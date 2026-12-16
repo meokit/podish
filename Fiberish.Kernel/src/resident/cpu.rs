@@ -69,9 +69,10 @@ const ACCEPTED_EXITS: [u32; 6] = [
 /// other lane's mutable handle or another field of the same request. For an
 /// active request with `kernel_enter != 0`, a nonzero `kernel_round` must be
 /// a live Rust `Round*` borrowed through terminal Advance: continuation,
-/// mode 3 renewal and the hosted early owned switch (ready lease or verified
-/// local futex wake) may inspect its activity after the synchronous entry
-/// returns. Early-switch eligibility never dereferences `kernel_round` for
+/// mode 3 renewal and the hosted early owned switch (ready lease, first
+/// published direct private futex wait park, or verified local futex wake)
+/// may inspect its activity after the synchronous entry returns.
+/// Early-switch eligibility never dereferences `kernel_round` for
 /// anonymous/no-plan, stepping/mixed, inline or fake `kernel_enter == 0`
 /// requests; regular continuation and mode 3 may still inspect a live `Round`
 /// for active `kernel_enter != 0` requests without a plan. A slot with
@@ -649,6 +650,25 @@ mod native {
     struct LaneSwitch {
         primary_elapsed_ns: u64,
         entry_ran: bool,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct WorkerSlice {
+        ok: bool,
+        elapsed_ns: u64,
+        /// This slice won the round's first READY-plan service publication.
+        /// Local to this run so later workers cannot reuse the WAIT exception.
+        first_service: bool,
+    }
+
+    // Early-switch service-stop admission. Shared SERVICE bits may come from
+    // this slice's C++ Yield or an earlier peer; `round.service_stop` records
+    // first Rust publication and is never cleared before owner cleanup.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SwitchService {
+        PureBudget,
+        DirectWake,
+        FirstWait,
     }
 
     /// Until the tracked completion is consumed only the worker writes `run`,
@@ -1540,15 +1560,18 @@ mod native {
     }
 
     // Worker result stop-bit publication (round atomics/stop handles only).
+    // Returns whether this result won the first READY-plan service publication
+    // for the round. Publication itself is never suppressed: later results and
+    // peers still see round.service_stop and the posted shared SERVICE bit.
     // SAFETY: nonzero handles are live atomic-u32 stops for the active round.
     unsafe fn publish_worker_stop_atomics(
         round_ptr: *const RoundState,
         plan_mode: u32,
         request: &SliceRequest,
         result: &SliceResult,
-    ) {
+    ) -> bool {
         if round_ptr.is_null() {
-            return;
+            return false;
         }
         // SAFETY: round is live for the active generation; only atomics are
         // written by the worker.
@@ -1559,9 +1582,11 @@ mod native {
             post_stop_bits(request.stop, URGENT_INGRESS);
         }
         if plan_mode == FK_CPU_FOLLOWUP_READY_LEASE && primary_blocks_ready_followup(result) {
-            round.service_stop.store(true, Ordering::Release);
+            let first = !round.service_stop.swap(true, Ordering::AcqRel);
             post_stop_bits(round.live_stop, SERVICE_STOP);
+            return first;
         }
+        false
     }
 
     // Common primary/early-candidate slice call including stop publication.
@@ -1572,39 +1597,66 @@ mod native {
         entry: SliceEntry,
         request: &SliceRequest,
         result: *mut SliceResult,
-    ) -> (bool, u64) {
+    ) -> WorkerSlice {
         let (ok, elapsed_ns) = unsafe { invoke_slice(entry, request, result) };
+        let mut first_service = false;
         if ok {
             // SAFETY: result was accepted and belongs to this round.
-            unsafe {
-                publish_worker_stop_atomics(round_ptr, plan_mode, request, &*result);
-            }
+            first_service =
+                unsafe { publish_worker_stop_atomics(round_ptr, plan_mode, request, &*result) };
         }
-        (ok, elapsed_ns)
+        WorkerSlice {
+            ok,
+            elapsed_ns,
+            first_service,
+        }
     }
 
-    // Final early-switch admission under the selection scope (Leases mutex or
-    // lanes plan read lock; atomics only); a later stop/drain races with an
-    // already claimed job in the same ticket. Pure-budget paths reject shared
-    // service bits; a verified direct kernel wake may carry the shared service
-    // bit consistent with owner local policy.
+    // Early-switch admission under the selection scope (atomics only); drain,
+    // failure and urgent preempt. Shared SERVICE bits are expected for the
+    // DirectWake/FirstWait paths, while the round.service_stop equality rejects
+    // earlier service or WAIT publications.
     fn worker_switch_allowed(
         round: &RoundState,
         primary_stop: u64,
-        allow_shared_service: bool,
+        service: SwitchService,
     ) -> bool {
-        let mask = if allow_shared_service {
-            URGENT_INGRESS
-        } else {
+        let mask = if service == SwitchService::PureBudget {
             SERVICE_STOP | URGENT_INGRESS
+        } else {
+            URGENT_INGRESS
         };
         round.initial_submitted.load(Ordering::Acquire)
             && !round.draining.load(Ordering::Acquire)
             && !round.failed.load(Ordering::Acquire)
             && !round.urgent_stop.load(Ordering::Acquire)
-            && !round.service_stop.load(Ordering::Acquire)
+            && round.service_stop.load(Ordering::Acquire) == (service == SwitchService::FirstWait)
             && ((stop_requested_bits(round.live_stop) | stop_requested_bits(primary_stop)) & mask)
                 == 0
+    }
+
+    // Shared direct kernel result envelope (no borrowed Round read). Direct
+    // wake and direct WAIT both require a cooperative non-stepping/mixed
+    // primary with all four kernel handles nonzero, no fault/interrupt/deferred
+    // evidence and no owner replay/retry flags.
+    fn direct_kernel_result(request: &SliceRequest, result: &SliceResult) -> bool {
+        request.kind == CPU_SLICE_KIND_AARCH64_COOPERATIVE
+            && request.flags & MODE3_DISALLOWED_FLAGS == 0
+            && result.flags == 0
+            && result.fault_vector < 0
+            && result.interrupt_vector < 0
+            && result.fault_access == 0
+            && result.fault_pc == 0
+            && result.interrupt_pc == 0
+            && result.deferred_interrupts == 0
+            && result.deferred_faults == 0
+            && result.deferred_mem_hooks == 0
+            && result.deferred_logs == 0
+            && (result.stop_requested & !SERVICE_STOP) == 0
+            && request.kernel_enter != 0
+            && request.kernel_task != 0
+            && request.kernel_round != 0
+            && request.kernel_futex != 0
     }
 
     // Verified direct guest wake: the primary's own kernel path used the
@@ -1618,25 +1670,9 @@ mod native {
         result: &SliceResult,
         plan_source: u64,
     ) -> bool {
-        if request.kind != CPU_SLICE_KIND_AARCH64_COOPERATIVE
-            || request.flags & MODE3_DISALLOWED_FLAGS != 0
+        if !direct_kernel_result(request, result)
             || result.exit != CPU_SLICE_EXIT_SERVICE
             || result.status != EMU_STATUS_YIELD
-            || result.flags != 0
-            || result.fault_vector >= 0
-            || result.interrupt_vector >= 0
-            || result.fault_access != 0
-            || result.fault_pc != 0
-            || result.interrupt_pc != 0
-            || result.deferred_interrupts != 0
-            || result.deferred_faults != 0
-            || result.deferred_mem_hooks != 0
-            || result.deferred_logs != 0
-            || (result.stop_requested & !SERVICE_STOP) != 0
-            || request.kernel_enter == 0
-            || request.kernel_task == 0
-            || request.kernel_round == 0
-            || request.kernel_futex == 0
             || request.kernel_futex != plan_source
         {
             return false;
@@ -1646,6 +1682,28 @@ mod native {
         // and nonzero kernel_round, borrowed through terminal Advance.
         let round = unsafe { &*(request.kernel_round as usize as *const crate::vcpu::Round) };
         round.futexes > 0 && round.woken > 0 && round.ticket == 0
+    }
+
+    // Validated direct private futex WAIT park result envelope. Does not read
+    // kernel_round: callers may use this to decide whether to enter a selector,
+    // and only the owned-plan gate may dereference the borrowed Round.
+    fn result_direct_guest_wait_request(request: &SliceRequest, result: &SliceResult) -> bool {
+        direct_kernel_result(request, result)
+            && request.kernel_task == request.task
+            && result.exit == CPU_SLICE_EXIT_WAIT
+            && result.status == EMU_STATUS_YIELD
+            && result.stop_requested == SERVICE_STOP
+    }
+
+    // `created` is intentionally unchecked: an already registered key parks
+    // with created == 0, while a new key parks with created == 1. READY_LEASE
+    // `source` is the Leases handle, so it is never compared with kernel_futex.
+    fn direct_guest_wait_round(round: &crate::vcpu::Round) -> bool {
+        round.futexes > 0
+            && round.ticket > 0
+            && round.mask != 0
+            && round.address & 3 == 0
+            && round.woken == 0
     }
 
     // Local futex primary eligibility: a pure BUDGET primary uses the strict
@@ -1661,11 +1719,11 @@ mod native {
     ) -> bool {
         match result.exit {
             CPU_SLICE_EXIT_BUDGET => {
-                worker_switch_allowed(round, request.stop, false)
+                worker_switch_allowed(round, request.stop, SwitchService::PureBudget)
                     && result_pure_budget(request, result)
             }
             CPU_SLICE_EXIT_SERVICE => {
-                worker_switch_allowed(round, request.stop, true)
+                worker_switch_allowed(round, request.stop, SwitchService::DirectWake)
                     && result_direct_guest_wake(request, result, plan_source)
             }
             _ => false,
@@ -1674,12 +1732,13 @@ mod native {
 
     // Run at most one owned Ready or local futex candidate inside this tracked
     // job for an initial hosted AArch64 cooperative primary with an eligible
-    // plan. Ready leases require a pure BUDGET primary; local futex candidates
-    // require that or a verified direct guest wake. Anonymous plans, inline
-    // lanes and ineligible rounds never read kernel_round or pop a lane
+    // plan. Ready leases require a pure BUDGET primary or this primary's first
+    // published direct private futex WAIT park; local futex candidates require
+    // a pure BUDGET primary or a verified direct guest wake. Anonymous plans,
+    // inline lanes and ineligible rounds never read kernel_round or pop a lane
     // notification here.
     // SAFETY: job is worker-owned; its pointers are round-borrowed.
-    unsafe fn try_worker_switch(job: &mut LaneJob, lane: u32) {
+    unsafe fn try_worker_switch(job: &mut LaneJob, lane: u32, first_service: bool) {
         if !job.accepted || job.round.is_null() {
             return;
         }
@@ -1711,24 +1770,59 @@ mod native {
         let primary_result = unsafe { &*primary_run.result };
         let candidate = match plan.mode {
             FK_CPU_FOLLOWUP_READY_LEASE => {
-                if plan.leases_generation == 0
-                    || !worker_switch_allowed(round, primary_run.request.stop, false)
-                {
+                if plan.leases_generation == 0 {
+                    return;
+                }
+                // Select the service gate once without reading kernel_round;
+                // the selected activity predicate runs only after the owned gate.
+                let service = match primary_result.exit {
+                    CPU_SLICE_EXIT_BUDGET => SwitchService::PureBudget,
+                    CPU_SLICE_EXIT_WAIT
+                        if first_service
+                            && result_direct_guest_wait_request(
+                                &primary_run.request,
+                                primary_result,
+                            ) =>
+                    {
+                        SwitchService::FirstWait
+                    }
+                    _ => return,
+                };
+                if !worker_switch_allowed(round, primary_run.request.stop, service) {
                     return;
                 }
                 // SAFETY: READY_LEASE validation guarantees a live Leases
                 // handle in `source` for the active round.
                 let leases = unsafe { &*(plan.source as usize as *const crate::leases::Leases) };
-                // Leases checks owned mode before the zero-arg predicate, so
-                // anonymous plans never read kernel_round; final stop/drain
-                // checks and result_pure_budget run once under the Leases lock.
+                // Leases checks owned mode before the predicate, so anonymous
+                // plans never read kernel_round; the same admission gate and
+                // selected activity check run once under the Leases lock.
                 leases
                     .claim_owned_filtered(
                         plan.leases_generation,
                         pinned_cpu,
                         || {
-                            worker_switch_allowed(round, primary_run.request.stop, false)
-                                && result_pure_budget(&primary_run.request, primary_result)
+                            if !worker_switch_allowed(round, primary_run.request.stop, service) {
+                                return false;
+                            }
+                            match service {
+                                SwitchService::PureBudget => {
+                                    result_pure_budget(&primary_run.request, primary_result)
+                                }
+                                SwitchService::FirstWait => {
+                                    // SAFETY: the selected WAIT envelope verified
+                                    // nonzero kernel_enter/kernel_round; ABI
+                                    // validation keeps this unique Round* live
+                                    // through terminal Advance, and this runs
+                                    // only behind the owned Leases gate.
+                                    let kernel_round = unsafe {
+                                        &*(primary_run.request.kernel_round as usize
+                                            as *const crate::vcpu::Round)
+                                    };
+                                    direct_guest_wait_round(kernel_round)
+                                }
+                                _ => false,
+                            }
                         },
                         |slot, binding| unsafe { ready_candidate_matches(&plan, slot, binding) },
                     )
@@ -1737,12 +1831,12 @@ mod native {
             FK_CPU_FOLLOWUP_LOCAL_FUTEX => {
                 // Precheck publication/stop/drain before touching plan.source;
                 // inline and ineligible rounds must not dereference the table.
-                let allow_shared_service = match primary_result.exit {
-                    CPU_SLICE_EXIT_BUDGET => false,
-                    CPU_SLICE_EXIT_SERVICE => true,
+                let service = match primary_result.exit {
+                    CPU_SLICE_EXIT_BUDGET => SwitchService::PureBudget,
+                    CPU_SLICE_EXIT_SERVICE => SwitchService::DirectWake,
                     _ => return,
                 };
-                if !worker_switch_allowed(round, primary_run.request.stop, allow_shared_service) {
+                if !worker_switch_allowed(round, primary_run.request.stop, service) {
                     return;
                 }
                 // SAFETY: LOCAL_FUTEX validated the live table handle.
@@ -1786,14 +1880,14 @@ mod native {
             return; // Immutable Begin-validated envelope cannot fail here.
         };
         let entry_ran = unsafe { claim_candidate_task(&run, candidate.kind, candidate.preclaimed) };
-        let (accepted, candidate_elapsed_ns) = if entry_ran {
+        let candidate_slice = if entry_ran {
             unsafe { run_worker_slice(job.round, job.plan_mode, entry, &run.request, run.result) }
         } else {
-            (false, 0)
+            WorkerSlice::default()
         };
         job.run = run;
-        job.elapsed_ns = candidate_elapsed_ns;
-        job.accepted = accepted;
+        job.elapsed_ns = candidate_slice.elapsed_ns;
+        job.accepted = candidate_slice.ok;
         job.switch = Some(LaneSwitch {
             primary_elapsed_ns,
             entry_ran,
@@ -2551,7 +2645,7 @@ mod native {
             && !round.failed.load(Ordering::Acquire)
             && !draining;
         if candidate_kind == FK_CPU_FOLLOWUP_READY_LEASE {
-            if !chain_budget || blocks_ready {
+            if !chain_budget || blocks_ready || round_service(pool) {
                 let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, true) };
                 return;
             }
@@ -3006,17 +3100,17 @@ mod native {
                 job.accepted = false;
                 return crate::resident::StepOutcome::Complete;
             };
-            let (ok, elapsed_ns) = run_worker_slice(
+            let slice = run_worker_slice(
                 job.round,
                 job.plan_mode,
                 entry,
                 &job.run.request,
                 job.run.result,
             );
-            job.elapsed_ns = elapsed_ns;
-            job.accepted = ok;
-            if ok && job.run.kind == 0 {
-                try_worker_switch(job, lane);
+            job.elapsed_ns = slice.elapsed_ns;
+            job.accepted = slice.ok;
+            if slice.ok && job.run.kind == 0 {
+                try_worker_switch(job, lane, slice.first_service);
             }
         }
         crate::resident::StepOutcome::Complete
@@ -3344,6 +3438,10 @@ mod native {
     /// local futex switching additionally requires nonzero `kernel_task` and
     /// `kernel_enter`/`kernel_round`/matching `kernel_futex`, and reads
     /// `futexes`/`woken`/`ticket` only after owned-plan and stop gating.
+    /// Early Ready-plan direct WAIT switching requires a first READY-plan
+    /// service publication (`service_stop` swap), all four kernel handles,
+    /// `kernel_task == request.task`, and reads `futexes`/`ticket`/`mask`/
+    /// `address`/`woken` only after the owned Leases gate.
     #[no_mangle]
     pub unsafe extern "C" fn fk_cpu_pool_begin_v2(
         pool: *mut CpuPool,

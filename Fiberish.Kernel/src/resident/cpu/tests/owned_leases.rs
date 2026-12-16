@@ -3,6 +3,7 @@ use super::*;
 use crate::exit::{
     fk_exit_group_register, fk_exit_task_close, fk_exit_task_register_owned, ExitCoordinator,
 };
+use crate::futex::Table;
 use crate::leases::{
     fk_leases_begin_owned, fk_leases_drop, fk_leases_end, fk_leases_new, OwnedRoute,
 };
@@ -10,6 +11,7 @@ use crate::scheduler::{fk_ready_push, ReadyQueue};
 use crate::task::{
     fk_process_write, fk_task_new, fk_task_ready_slot, fk_task_status, Process, Task,
 };
+use crate::vcpu::Round;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -325,6 +327,26 @@ const PRIMARY_ENTER: &str = "gated primary did not enter";
 const EARLY_ENTER: &str = "ready lease did not enter before owner Advance";
 const EARLY_DONE: &str = "ready lease did not execute before owner Advance";
 
+const WAIT_TICKET: u64 = 0x5a5a_0001;
+const WAIT_ADDRESS: u64 = 0x6000;
+const WAIT_SERVICE_STOP: u32 = 1;
+const WAIT_URGENT_INGRESS: u32 = 2;
+const WAIT_STATUS_YIELD: u32 = 3;
+
+#[derive(Clone, Copy, Debug)]
+enum WaitCase {
+    Valid(i32),
+    MissingTicket,
+    Ordinary,
+    MalformedMask,
+    UnalignedAddress,
+    Woken,
+    KernelTaskMismatch,
+    Urgent,
+    Mode2,
+    EarlierService,
+}
+
 #[derive(Clone, Copy)]
 enum SwitchCase {
     Normal,
@@ -332,6 +354,7 @@ enum SwitchCase {
     DuringPrimary,
     DuringCandidate,
     EntryReject,
+    Wait(WaitCase),
 }
 
 struct TestLeases(*mut crate::leases::Leases);
@@ -355,15 +378,16 @@ fn assert_lane_record(record: &CallRecord, request: &SliceRequest, stop: u64, fl
     assert_eq!(record.lane_count, LANES);
     assert_eq!(record.pinned_cpu, CANDIDATE_LANE);
     assert_eq!(record.task, request.task);
-    assert_eq!(record.kernel_task, request.kernel_task);
     assert_eq!(record.cpu, request.cpu);
     assert_eq!(record.stop, stop);
     assert_eq!(record.kind, CPU_SLICE_KIND_AARCH64_COOPERATIVE);
     assert_eq!(record.flags, flags);
     assert_eq!(record.budget, request.budget);
     assert_eq!(record.dispatch_generation, DISPATCH_GENERATION);
-    let kernel = record.kernel_enter | record.kernel_futex | record.kernel_round;
-    assert_eq!(kernel, 0);
+    assert_eq!(record.kernel_enter, request.kernel_enter);
+    assert_eq!(record.kernel_task, request.kernel_task);
+    assert_eq!(record.kernel_futex, request.kernel_futex);
+    assert_eq!(record.kernel_round, request.kernel_round);
 }
 
 impl Harness {
@@ -375,11 +399,59 @@ impl Harness {
         expect_slot: usize,
         switch_case: SwitchCase,
     ) {
+        let wait_case = match switch_case {
+            SwitchCase::Wait(case) => Some(case),
+            _ => None,
+        };
+        let wait_valid = matches!(wait_case, Some(WaitCase::Valid(_)));
+        let earlier_service = matches!(wait_case, Some(WaitCase::EarlierService));
         let primary = TestSetup::new(LANES as usize);
         let primary_task = TestTask::new(1);
         primary.context.gate_lane.store(1, Ordering::Relaxed);
         primary.context.gate_open.store(false, Ordering::Release);
         primary.context.consumed_work.store(29, Ordering::Relaxed);
+        if wait_case.is_some() {
+            primary
+                .context
+                .exit_override
+                .store(CPU_SLICE_EXIT_WAIT as i32, Ordering::Relaxed);
+            primary
+                .context
+                .status_override
+                .store(WAIT_STATUS_YIELD as i32, Ordering::Relaxed);
+            primary
+                .context
+                .stop_requested
+                .store(WAIT_SERVICE_STOP, Ordering::Relaxed);
+        }
+        // Live borrowed WAIT kernel and optional earlier lane service fixtures stay
+        // pinned in this scope through terminal Advance.
+        let mut wait_round = Round::default();
+        let wait_futex = Box::new(Table::default());
+        let mut wait_ticket = 0u64;
+        let service_parts =
+            earlier_service.then(|| (TestSetup::new(LANES as usize), TestTask::new_tid(1, 2)));
+        let mut service_request = SliceRequest::default();
+        if let Some((service, service_task)) = &service_parts {
+            let context = &service.context;
+            context
+                .exit_override
+                .store(CPU_SLICE_EXIT_SERVICE as i32, Ordering::Relaxed);
+            context
+                .status_override
+                .store(WAIT_STATUS_YIELD as i32, Ordering::Relaxed);
+            context
+                .stop_requested
+                .store(WAIT_SERVICE_STOP, Ordering::Relaxed);
+            service_request = service.request(0, LANES);
+            service_request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+            service_request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+            service_request.pinned_cpu = 0;
+            service_request.dispatch_generation = DISPATCH_GENERATION;
+            service_request.stop = self.stop_handle();
+            service_request.task = service_task.handle();
+            service_request.kernel_task = service_task.handle();
+        }
         for candidate in &self.candidates {
             let context = &candidate.context;
             context.consumed_work.store(13, Ordering::Relaxed);
@@ -409,7 +481,39 @@ impl Harness {
         primary_request.dispatch_generation = DISPATCH_GENERATION;
         primary_request.stop = self.stop_handle();
         primary_request.kernel_task = primary_task.handle();
-        let requests = [SliceRequest::default(), primary_request];
+        if let Some(case) = wait_case {
+            primary_request.task = primary_task.handle();
+            if matches!(case, WaitCase::KernelTaskMismatch) {
+                primary_request.kernel_task = self.spare.handle();
+            }
+            wait_round = Round {
+                owner: 0x40,
+                user_limit: 1 << 39,
+                futexes: 1,
+                address: WAIT_ADDRESS,
+                ticket: WAIT_TICKET,
+                mask: 1,
+                created: match case {
+                    WaitCase::Valid(created) => created,
+                    _ => 0,
+                },
+                ..Round::default()
+            };
+            match case {
+                WaitCase::MissingTicket => wait_round.ticket = 0,
+                WaitCase::MalformedMask => wait_round.mask = 0,
+                WaitCase::UnalignedAddress => wait_round.address = WAIT_ADDRESS + 2,
+                WaitCase::Woken => wait_round.woken = 1,
+                _ => {}
+            }
+            wait_ticket = wait_round.ticket;
+            if !matches!(case, WaitCase::Ordinary) {
+                primary_request.kernel_enter = 1;
+                primary_request.kernel_futex = (&*wait_futex as *const Table) as usize as u64;
+                primary_request.kernel_round = (&wait_round as *const Round) as usize as u64;
+            }
+        }
+        let requests = [service_request, primary_request];
         let leases = TestLeases(fk_leases_new());
         assert!(!leases.0.is_null());
         // SAFETY: live leases/coordinator/routes/task tokens live through terminal end.
@@ -456,7 +560,16 @@ impl Harness {
         if let Some(index) = close_after_begin {
             self.owned.close(index);
         }
-        if !matches!(switch_case, SwitchCase::DuringPrimary) {
+        if matches!(switch_case, SwitchCase::Wait(WaitCase::Urgent)) {
+            self.stop.fetch_or(WAIT_URGENT_INGRESS, Ordering::AcqRel);
+        }
+        let opens_primary = !matches!(
+            switch_case,
+            SwitchCase::DuringPrimary
+                | SwitchCase::Wait(WaitCase::Mode2)
+                | SwitchCase::Wait(WaitCase::EarlierService)
+        );
+        if opens_primary {
             primary.context.gate_open.store(true, Ordering::Release);
             match switch_case {
                 SwitchCase::DuringCandidate => {
@@ -470,40 +583,58 @@ impl Harness {
                     );
                 }
                 SwitchCase::SteppingOwnerFollowup => {}
-                SwitchCase::Normal => bounded_wait(c_done, EARLY_DONE),
+                SwitchCase::Normal | SwitchCase::Wait(WaitCase::Valid(_)) => {
+                    bounded_wait(c_done, EARLY_DONE)
+                }
+                SwitchCase::Wait(_) => {}
                 SwitchCase::DuringPrimary => unreachable!(),
             }
-            if !matches!(switch_case, SwitchCase::SteppingOwnerFollowup) {
-                // Observe only callback atomics/test records before terminal; borrowed
-                // result, run and timing buffers stay unread until owner terminal.
-                let primary_ids = primary.context.ids.lock().unwrap().clone();
-                let candidate_ids = candidate.context.ids.lock().unwrap().clone();
-                let (p, c) = (&primary_ids[0], &candidate_ids[0]);
-                assert_eq!((primary_ids.len(), candidate_ids.len()), (1, 1));
-                assert_eq!((p.0, c.0), (CANDIDATE_LANE, CANDIDATE_LANE));
-                assert_eq!(p.1, c.1);
-                assert_ne!(p.1, thread::current().id());
-            }
+        }
+        if matches!(
+            switch_case,
+            SwitchCase::Normal
+                | SwitchCase::DuringCandidate
+                | SwitchCase::EntryReject
+                | SwitchCase::Wait(WaitCase::Valid(_))
+        ) {
+            // Observe only callback atomics/test records before terminal; borrowed
+            // result, run and timing buffers stay unread until owner terminal.
+            let primary_ids = primary.context.ids.lock().unwrap().clone();
+            let candidate_ids = candidate.context.ids.lock().unwrap().clone();
+            let (p, c) = (&primary_ids[0], &candidate_ids[0]);
+            assert_eq!((primary_ids.len(), candidate_ids.len()), (1, 1));
+            assert_eq!((p.0, c.0), (CANDIDATE_LANE, CANDIDATE_LANE));
+            assert_eq!(p.1, c.1);
+            assert_ne!(p.1, thread::current().id());
         }
         let terminal = match switch_case {
-            SwitchCase::Normal => guard.advance(1),
+            SwitchCase::Normal | SwitchCase::EntryReject => guard.advance(1),
             SwitchCase::SteppingOwnerFollowup => {
                 assert_eq!(guard.advance(1), 3);
                 guard.advance(1)
             }
-            SwitchCase::EntryReject => guard.advance(1),
-            SwitchCase::DuringPrimary | SwitchCase::DuringCandidate => {
-                let gate = if matches!(switch_case, SwitchCase::DuringPrimary) {
-                    &primary.context.gate_open
-                } else {
-                    candidate_gate
+            SwitchCase::Wait(WaitCase::EarlierService) => {
+                bounded_wait(
+                    || self.stop.load(Ordering::Acquire) & WAIT_SERVICE_STOP != 0,
+                    "earlier lane SERVICE stop bit was not posted",
+                );
+                assert_eq!(guard.advance(1), 3);
+                primary.context.gate_open.store(true, Ordering::Release);
+                guard.advance(1)
+            }
+            SwitchCase::DuringPrimary
+            | SwitchCase::DuringCandidate
+            | SwitchCase::Wait(WaitCase::Mode2) => {
+                let gate = match switch_case {
+                    SwitchCase::DuringCandidate => candidate_gate,
+                    _ => &primary.context.gate_open,
                 };
                 thread::scope(|scope| {
                     let stop = &*self.stop;
                     let watcher = scope.spawn(move || {
                         let _open = OpenGateOnDrop(gate);
                         bounded_wait(
-                            || stop.load(Ordering::Acquire) & 2 != 0,
+                            || stop.load(Ordering::Acquire) & WAIT_URGENT_INGRESS != 0,
                             "mode2 urgent stop bit was not posted",
                         );
                     });
@@ -512,6 +643,7 @@ impl Harness {
                     end
                 })
             }
+            SwitchCase::Wait(_) => guard.advance(1),
         };
         assert_eq!(
             terminal,
@@ -532,13 +664,39 @@ impl Harness {
         assert_eq!(primary_observed.len(), 1);
         assert_lane_record(&primary_observed[0], &requests[1], stop, requests[1].flags);
         let primary_result = &results[1];
-        assert_eq!(primary_result.exit, CPU_SLICE_EXIT_BUDGET);
+        if wait_case.is_some() {
+            assert_eq!(primary_result.exit, CPU_SLICE_EXIT_WAIT);
+            assert_eq!(primary_result.status, WAIT_STATUS_YIELD);
+            assert_eq!(primary_result.stop_requested, WAIT_SERVICE_STOP);
+        } else {
+            assert_eq!(primary_result.exit, CPU_SLICE_EXIT_BUDGET);
+        }
         assert_eq!(primary_result.pc, 0x1001);
         assert_eq!(primary_result.lane, CANDIDATE_LANE);
         assert_eq!(primary_result.task, requests[1].task);
         assert_eq!(primary_result.consumed_work, 29);
+        if let Some(case) = wait_case {
+            assert_eq!(wait_round.ticket, wait_ticket, "case {case:?}");
+            let stop_bits = self.stop.load(Ordering::Acquire);
+            assert_ne!(stop_bits & WAIT_SERVICE_STOP, 0, "case {case:?}");
+            assert_eq!(
+                stop_bits & WAIT_URGENT_INGRESS != 0,
+                matches!(case, WaitCase::Urgent | WaitCase::Mode2),
+                "case {case:?}"
+            );
+            if earlier_service {
+                assert_eq!(results[0].exit, CPU_SLICE_EXIT_SERVICE);
+            }
+        }
 
-        if matches!(switch_case, SwitchCase::DuringPrimary) {
+        let expect_candidate = matches!(
+            switch_case,
+            SwitchCase::Normal
+                | SwitchCase::SteppingOwnerFollowup
+                | SwitchCase::DuringCandidate
+                | SwitchCase::EntryReject
+        ) || wait_valid;
+        if !expect_candidate {
             assert_eq!(claimed, 0);
             assert_eq!(run_counts, [0, 0]);
             for run in &runs {
@@ -586,6 +744,55 @@ impl Harness {
             assert_eq!(claimed, 1);
         }
     }
+}
+
+#[test]
+fn exit_wait_direct_guest_wait_grants_one_owned_ready_switch_before_owner_advance() {
+    for created in [0, 1] {
+        let mut harness = Harness::new(2);
+        harness.run_early_lease_case(
+            2,
+            None,
+            false,
+            0,
+            SwitchCase::Wait(WaitCase::Valid(created)),
+        );
+    }
+}
+
+#[test]
+fn unverified_or_ordinary_wait_blocks_ordinary_owned_ready_followup() {
+    for case in [
+        WaitCase::MissingTicket,
+        WaitCase::Ordinary,
+        WaitCase::MalformedMask,
+        WaitCase::UnalignedAddress,
+        WaitCase::Woken,
+        WaitCase::KernelTaskMismatch,
+    ] {
+        let mut harness = Harness::new(2);
+        harness.run_early_lease_case(2, None, false, 0, SwitchCase::Wait(case));
+    }
+}
+
+#[test]
+fn urgent_stop_or_mode2_before_wait_primary_exit_skips_owned_ready_switch() {
+    for case in [WaitCase::Urgent, WaitCase::Mode2] {
+        let mut harness = Harness::new(2);
+        harness.run_early_lease_case(2, None, false, 0, SwitchCase::Wait(case));
+    }
+}
+
+#[test]
+fn earlier_lane_service_stop_blocks_owned_ready_switch_before_wait_primary_exit() {
+    let mut harness = Harness::new(2);
+    harness.run_early_lease_case(
+        2,
+        None,
+        false,
+        0,
+        SwitchCase::Wait(WaitCase::EarlierService),
+    );
 }
 
 #[test]
