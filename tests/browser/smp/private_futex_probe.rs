@@ -19,6 +19,8 @@ const NOW: i64 = 1000;
 const TGID: i32 = 0x6b00;
 const A: (i32, u64) = (0x6b01, 0x7b01);
 const I: (i32, u64) = (0x6b02, 0x7b02);
+const P: (i32, u64) = (0x6b03, 0x7b03);
+const Q: (i32, u64) = (0x6b04, 0x7b04);
 const LANE: u32 = 0;
 const MASK: u64 = 0b01;
 const RANK_A: i32 = 120;
@@ -30,6 +32,9 @@ const MASK_EMPTY: u32 = 1;
 const MASK_TIMED: u32 = 2;
 const DEADLINE_90: i64 = 90;
 const DEADLINE_30: i64 = 30;
+const DEADLINE_120: i64 = 120;
+const DEADLINE_130: i64 = 130;
+const WAKE_OP_ADD1_EQ0: u32 = 0x1000_1000;
 
 const STAGE_WAKE_REQUESTED: u32 = 1;
 const STAGE_WAKE_DONE: u32 = 2;
@@ -37,7 +42,9 @@ const STAGE_LANE0_IDLE: u32 = 3;
 const STAGE_TICKET_WOKEN: u32 = 4;
 const STAGE_A_SECOND_PARKED: u32 = 5;
 const STAGE_TIMEOUT_DONE: u32 = 6;
-const STAGE_DONE: u32 = 7;
+const STAGE_WAKE_OP_PARKED: u32 = 7;
+const STAGE_WAKE_OP_DONE: u32 = 8;
+const STAGE_DONE: u32 = 9;
 
 fn check(ok: bool, what: &str) -> Res<()> {
     ok.then_some(()).ok_or_else(|| what.to_string())
@@ -49,6 +56,7 @@ struct Shared {
     a: DispatchTask,
     i: DispatchTask,
     word: AtomicU32,
+    target_word: AtomicU32,
     ticket30: OnceLock<FutexWaitTicket>,
     owner: ThreadId,
     abort: AtomicU32,
@@ -114,6 +122,67 @@ fn run_one(
 fn no_ready(s: &Shared, lane: u32, what: &str) -> Res<()> {
     let stray = s.session.run_ready(lane, 1, || NOW, |_| Disposition::Exit);
     check(stray == 0, what)
+}
+
+fn park_wake_op_task(
+    s: &Shared,
+    me: ThreadId,
+    want: (i32, u64),
+    address: u64,
+    expected: u32,
+    deadline: i64,
+) -> Res<(RunTicket, FutexWaitTicket)> {
+    let mut ticket = None;
+    let run = run_one(s, LANE, me, want, |run| {
+        let mut reads = 0u32;
+        let waited = s
+            .group
+            .wait_private_futex(run, address, expected, MASK_TIMED, Some(deadline), || {
+                reads += 1;
+                Some(if address == ADDRESS {
+                    s.word.load(Acquire)
+                } else {
+                    s.target_word.load(Acquire)
+                })
+            })
+            .map_err(|error| format!("wake op wait: {error}"))?;
+        check(reads == 1, "wake op read once")?;
+        match waited {
+            FutexWait::Waiting(value) => {
+                check(ticket.replace(value).is_none(), "wake op ticket once")?
+            }
+            other => return Err(format!("wake op wait: {other:?}")),
+        }
+        Ok(Disposition::Park)
+    })?;
+    let ticket = ticket.ok_or_else(|| "wake op ticket missing".to_string())?;
+    Ok((run, ticket))
+}
+
+fn finish_wake_op_task(
+    s: &Shared,
+    me: ThreadId,
+    want: (i32, u64),
+    parked: RunTicket,
+    ticket: FutexWaitTicket,
+) -> Res<()> {
+    run_one(s, LANE, me, want, |run| {
+        fresh(run, parked)?;
+        check(
+            s.session.take_futex_result(parked).is_none(),
+            "wake op stale take",
+        )?;
+        check(
+            s.session.take_futex_result(run) == Some((ticket, Ok(()))),
+            "wake op result once",
+        )?;
+        check(
+            s.session.take_futex_result(run).is_none(),
+            "wake op result twice",
+        )?;
+        Ok(Disposition::Exit)
+    })?;
+    Ok(())
 }
 
 fn worker0(s: &Shared) -> WorkerResult {
@@ -242,6 +311,32 @@ fn worker0(s: &Shared) -> WorkerResult {
         Ok(Disposition::Exit)
     })?;
     no_ready(s, LANE, "lane0 clean")?;
+    let p = admit(&s.group, P, (MASK, RANK_A, 2))?;
+    let q = admit(&s.group, Q, (MASK, RANK_I, 3))?;
+    let (p_run, p_ticket) = park_wake_op_task(s, me, P, ADDRESS, WORD, DEADLINE_120)?;
+    let (q_run, q_ticket) = park_wake_op_task(s, me, Q, TARGET, u32::MAX, DEADLINE_130)?;
+    check(!p.wake(NOW) && !q.wake(NOW), "wake op parked rejects wake")?;
+    check(
+        s.session.next_deadline() == Some(DEADLINE_120),
+        "wake op min 120",
+    )?;
+    no_ready(s, LANE, "wake op waiters parked")?;
+    s.stage.store(STAGE_WAKE_OP_PARKED, Release);
+    await_stage(s, STAGE_WAKE_OP_DONE, "worker1 wake op")?;
+
+    check(s.target_word.load(Acquire) == 1, "wake op visible word")?;
+    finish_wake_op_task(s, me, P, p_run, p_ticket)?;
+    finish_wake_op_task(s, me, Q, q_run, q_ticket)?;
+    no_ready(s, LANE, "wake op lane0 clean")?;
+    check(
+        !p.wake(NOW)
+            && !p.close()
+            && p.effective_rank().is_none()
+            && !q.wake(NOW)
+            && !q.close()
+            && q.effective_rank().is_none(),
+        "wake op tasks gone",
+    )?;
     s.stage.store(STAGE_DONE, Release);
     Ok(me)
 }
@@ -363,6 +458,62 @@ fn worker1(s: &Shared) -> WorkerResult {
     check(s.session.advance_deadlines(90) == 0, "advance 90 quiet")?;
     check(s.session.next_deadline().is_none(), "no timers remaining")?;
     s.stage.store(STAGE_TIMEOUT_DONE, Release);
+    await_stage(s, STAGE_WAKE_OP_PARKED, "wake op waiters parked")?;
+    check(
+        s.group.wake_op_private_futex(
+            ADDRESS,
+            TARGET,
+            0,
+            1,
+            (&s.target_word, WAKE_OP_ADD1_EQ0),
+            NOW,
+        ) == Ok(0),
+        "wake op old -1 false",
+    )?;
+    check(
+        s.target_word.load(Acquire) == 0,
+        "wake op target updated to 0",
+    )?;
+    check(
+        s.session.next_deadline() == Some(DEADLINE_120),
+        "wake op min stays 120",
+    )?;
+    check(
+        s.group.wake_op_private_futex(
+            ADDRESS,
+            TARGET,
+            1,
+            1,
+            (&s.target_word, WAKE_OP_ADD1_EQ0),
+            NOW,
+        ) == Ok(2),
+        "wake op old 0 wakes two",
+    )?;
+    check(
+        s.target_word.load(Acquire) == 1,
+        "wake op target updated to 1",
+    )?;
+    check(
+        s.session.next_deadline().is_none(),
+        "wake op clears deadlines",
+    )?;
+    check(
+        s.group.wake_private_futex(ADDRESS, MASK_TIMED, 1, NOW) == Ok(0),
+        "wake op late source wake zero",
+    )?;
+    check(
+        s.group.wake_private_futex(TARGET, MASK_TIMED, 1, NOW) == Ok(0),
+        "wake op late target wake zero",
+    )?;
+    check(
+        s.session.advance_deadlines(DEADLINE_130) == 0,
+        "wake op advance 130 quiet",
+    )?;
+    check(
+        s.session.next_deadline().is_none(),
+        "wake op no timers after 130",
+    )?;
+    s.stage.store(STAGE_WAKE_OP_DONE, Release);
     await_stage(s, STAGE_DONE, "worker0 done")?;
     Ok(me)
 }
@@ -394,6 +545,7 @@ fn run_probe() -> Res<()> {
         a,
         i,
         word: AtomicU32::new(WORD),
+        target_word: AtomicU32::new(u32::MAX),
         ticket30: OnceLock::new(),
         owner: std::thread::current().id(),
         abort: AtomicU32::new(0),
@@ -488,6 +640,9 @@ pub(super) fn run() -> Res<()> {
     );
     println!(
         "[b34] browser rust private requeue ok compare=mismatch,match source=quiet target=once timeout=original owner_pump=none"
+    );
+    println!(
+        "[b34] browser rust private wake op ok old=-1,0 word=1 wakes=0,2 timers=clear owner_pump=none"
     );
     Ok(())
 }

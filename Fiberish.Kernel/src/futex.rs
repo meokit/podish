@@ -3,7 +3,7 @@
 use crate::lane_status::LaneStatus;
 use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::RwLock;
 
 type Ticket = u64;
@@ -218,9 +218,19 @@ impl State {
         key: Key,
         mask: u32,
         limit: i32,
-        mut deliver: impl FnMut(&mut Self, Completion),
+        deliver: impl FnMut(&mut Self, Completion),
     ) -> i32 {
         self.invalidate();
+        self.wake_entries(key, mask, limit, deliver)
+    }
+
+    fn wake_entries(
+        &mut self,
+        key: Key,
+        mask: u32,
+        limit: i32,
+        mut deliver: impl FnMut(&mut Self, Completion),
+    ) -> i32 {
         let mut count = 0;
         let mut id = self.first(key);
         while id != 0 && count < limit {
@@ -405,18 +415,46 @@ impl<T> WaitQueue<T, false> {
         self.insert_node(key, operation, mask, false, value)
     }
 
+    fn collect_wakes(&mut self, key: Key, mask: u32, count: i32, output: &mut Vec<(i64, T)>) {
+        if mask == 0 || count <= 0 {
+            return;
+        }
+        let values = &mut self.values;
+        self.state.wake_entries(key, mask, count, |_, completion| {
+            let value = values
+                .remove(&completion.ticket)
+                .expect("wait queue metadata matches state node");
+            output.push((completion.ticket as i64, value));
+        });
+    }
+
     pub(crate) fn wake(&mut self, key: Key, mask: u32, count: i32) -> Vec<(i64, T)> {
         if mask == 0 || count <= 0 {
             return Vec::new();
         }
-        let values = &mut self.values;
+        self.state.invalidate();
         let mut woken = Vec::new();
-        self.state.wake(key, mask, count, |_, completion| {
-            let value = values
-                .remove(&completion.ticket)
-                .expect("wait queue metadata matches state node");
-            woken.push((completion.ticket as i64, value));
-        });
+        self.collect_wakes(key, mask, count, &mut woken);
+        woken
+    }
+
+    /// A nonnegative pair invalidates even for zero/zero or empty queues: the
+    /// paired RMW may already have changed the word, so a racing compare-and-park
+    /// must reread it instead of arming against a stale snapshot.
+    pub(crate) fn wake_pair(
+        &mut self,
+        source: Key,
+        target: Key,
+        first: i32,
+        second: i32,
+    ) -> Vec<(i64, T)> {
+        if first < 0 || second < 0 {
+            return Vec::new();
+        }
+        self.state.invalidate();
+        let mut woken = Vec::new();
+        self.collect_wakes(source, u32::MAX, first, &mut woken);
+        self.collect_wakes(target, u32::MAX, second, &mut woken);
         woken
     }
 
@@ -741,41 +779,110 @@ pub unsafe extern "C" fn fk_futex_select(
     table.select(request, ids)
 }
 
+enum WakeComparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+enum WakeTransform {
+    Set,
+    Add,
+    Or,
+    AndNot,
+    Xor,
+}
+
+pub(crate) struct WakeOp {
+    cmp: i32,
+    arg: i32,
+    comparison: WakeComparison,
+    transform: WakeTransform,
+}
+
+impl WakeOp {
+    pub(crate) fn decode(encoded: u32) -> Option<Self> {
+        let cmp = ((encoded << 20) as i32) >> 20;
+        let arg = ((encoded << 8) as i32) >> 20;
+        let arg = if encoded >> 31 != 0 {
+            // Signed oparg shifted by the flag; valid shifts are 0..=31.
+            1i32.checked_shl(u32::try_from(arg).ok()?)?
+        } else {
+            arg
+        };
+        let comparison = match (encoded >> 24) & 15 {
+            0 => WakeComparison::Eq,
+            1 => WakeComparison::Ne,
+            2 => WakeComparison::Lt,
+            3 => WakeComparison::Le,
+            4 => WakeComparison::Gt,
+            5 => WakeComparison::Ge,
+            _ => return None,
+        };
+        let transform = match (encoded >> 28) & 7 {
+            0 => WakeTransform::Set,
+            1 => WakeTransform::Add,
+            2 => WakeTransform::Or,
+            3 => WakeTransform::AndNot,
+            4 => WakeTransform::Xor,
+            _ => return None,
+        };
+        Some(Self {
+            cmp,
+            arg,
+            comparison,
+            transform,
+        })
+    }
+
+    fn matches(&self, old: i32) -> bool {
+        match self.comparison {
+            WakeComparison::Eq => old == self.cmp,
+            WakeComparison::Ne => old != self.cmp,
+            WakeComparison::Lt => old < self.cmp,
+            WakeComparison::Le => old <= self.cmp,
+            WakeComparison::Gt => old > self.cmp,
+            WakeComparison::Ge => old >= self.cmp,
+        }
+    }
+
+    fn transform(&self, old: i32) -> u32 {
+        match self.transform {
+            WakeTransform::Set => self.arg as u32,
+            WakeTransform::Add => old.wrapping_add(self.arg) as u32,
+            WakeTransform::Or => (old | self.arg) as u32,
+            WakeTransform::AndNot => (old & !self.arg) as u32,
+            WakeTransform::Xor => (old ^ self.arg) as u32,
+        }
+    }
+
+    pub(crate) fn apply_atomic(&self, word: &AtomicU32) -> bool {
+        let old = match self.transform {
+            WakeTransform::Set => word.swap(self.arg as u32, Ordering::SeqCst),
+            WakeTransform::Add => word.fetch_add(self.arg as u32, Ordering::SeqCst),
+            WakeTransform::Or => word.fetch_or(self.arg as u32, Ordering::SeqCst),
+            WakeTransform::AndNot => word.fetch_and(!(self.arg as u32), Ordering::SeqCst),
+            WakeTransform::Xor => word.fetch_xor(self.arg as u32, Ordering::SeqCst),
+        };
+        self.matches(old as i32)
+    }
+}
+
 // FUTEX_WAKE_OP compares the pre-update value as a signed 32-bit integer.
 // The caller handles guest memory faults and commits the returned word before
 // dispatching either wake. Invalid encodings leave the guest word untouched.
 #[no_mangle]
 pub extern "C" fn fk_futex_wake_op(encoded: u32, old: u32, result: &mut u32) -> i32 {
     *result = old;
+    let Some(op) = WakeOp::decode(encoded) else {
+        return -1;
+    };
     let old = old as i32;
-    let cmp = ((encoded << 20) as i32) >> 20;
-    let arg = ((encoded << 8) as i32) >> 20;
-    let arg = if encoded >> 31 != 0 {
-        let Some(shifted) = 1i32.checked_shl(arg as u32) else {
-            return -1;
-        };
-        shifted
-    } else {
-        arg
-    };
-    let wake = match (encoded >> 24) & 15 {
-        0 => old == cmp,
-        1 => old != cmp,
-        2 => old < cmp,
-        3 => old <= cmp,
-        4 => old > cmp,
-        5 => old >= cmp,
-        _ => return -1,
-    };
-    *result = match (encoded >> 28) & 7 {
-        0 => arg,
-        1 => old.wrapping_add(arg),
-        2 => old | arg,
-        3 => old & !arg,
-        4 => old ^ arg,
-        _ => return -1,
-    } as u32;
-    wake as i32
+    *result = op.transform(old);
+    i32::from(op.matches(old))
 }
 
 #[cfg(test)]
@@ -1532,5 +1639,262 @@ mod tests {
         assert_eq!(target.remove(B, 20), Some(false));
         assert_eq!(target.remove(B, 30), Some(true));
         assert!(target.queues.is_empty() && target.nodes.is_empty());
+    }
+
+    fn encode_wake_op(transform: u32, comparison: u32, arg: i32, cmp: i32, shift: bool) -> u32 {
+        (u32::from(shift) << 31)
+            | ((transform & 7) << 28)
+            | ((comparison & 15) << 24)
+            | (((arg as u32) & 0x0fff) << 12)
+            | ((cmp as u32) & 0x0fff)
+    }
+
+    fn check_wake_op(encoded: u32, old: u32, expected: u32, expected_wake: bool) {
+        let mut result = old;
+        assert_eq!(
+            fk_futex_wake_op(encoded, old, &mut result),
+            i32::from(expected_wake)
+        );
+        assert_eq!(result, expected);
+        let word = AtomicU32::new(old);
+        let op = WakeOp::decode(encoded).expect("valid encoding");
+        assert_eq!(op.apply_atomic(&word), expected_wake);
+        assert_eq!(word.load(Ordering::SeqCst), expected);
+    }
+
+    #[test]
+    fn wake_op_transform_table_matches_ffi_and_atomic() {
+        // (transform opcode, old, signed arg, expected word)
+        let cases = [
+            (0u32, 0x1234_5678u32, -5i32, 0xffff_fffb_u32),
+            (0, 0, -2048, 0xffff_f800),
+            (1, i32::MAX as u32, 1, i32::MIN as u32),
+            (1, u32::MAX, -1, u32::MAX - 1),
+            (2, 0x1234_5000, 0x0f0, 0x1234_50f0),
+            (2, 0x10, -2048, 0xffff_f810),
+            (3, u32::MAX, 0x0f0, 0xffff_ff0f),
+            (3, u32::MAX, -1, 0),
+            (4, 0xaaaa_aaaa, 0x555, 0xaaaa_afff),
+            (4, 0x0000_ffff, -1, 0xffff_0000),
+        ];
+        for (transform, old, arg, expected) in cases {
+            let encoded = encode_wake_op(transform, 0, arg, 0, false);
+            check_wake_op(encoded, old, expected, old as i32 == 0);
+        }
+    }
+
+    #[test]
+    fn wake_op_comparisons_use_signed_old_word() {
+        // (comparison, old as i32, cmp, expected wake). SET arg 0 makes the new word 0.
+        let cases = [
+            (0u32, 5i32, 5i32, true),
+            (0, 5, 6, false),
+            (0, -5, -5, true),
+            (0, 2047, 2047, true),
+            (0, -2048, -2048, true),
+            (0, -2048, 2047, false),
+            (1, 5, 6, true),
+            (1, -5, -5, false),
+            (1, -2048, 2047, true),
+            (1, 2047, -2048, true),
+            (2, -5, 5, true),
+            (2, 5, -5, false),
+            (2, 5, 5, false),
+            (2, -2048, 2047, true),
+            (2, 2047, -2048, false),
+            (3, 5, 5, true),
+            (3, -5, -5, true),
+            (3, 5, 4, false),
+            (3, -2048, -2047, true),
+            (4, 5, -5, true),
+            (4, 5, 5, false),
+            (4, -5, -5, false),
+            (4, 2047, -2048, true),
+            (4, -2048, 2047, false),
+            (5, 5, 5, true),
+            (5, -5, -5, true),
+            (5, -5, 5, false),
+            (5, 2047, 2047, true),
+            (5, -2048, -2047, false),
+        ];
+        for (comparison, old_signed, cmp, expected_wake) in cases {
+            let encoded = encode_wake_op(0, comparison, 0, cmp, false);
+            check_wake_op(encoded, old_signed as u32, 0, expected_wake);
+        }
+
+        // The comparison sees the pre-update word, never the transformed one.
+        check_wake_op(encode_wake_op(0, 0, 1, 1, false), 5, 1, false);
+        check_wake_op(encode_wake_op(0, 0, 5, 1, false), 1, 5, true);
+        check_wake_op(
+            encode_wake_op(1, 2, 1, 0, false),
+            i32::MAX as u32,
+            i32::MIN as u32,
+            false,
+        );
+        check_wake_op(
+            encode_wake_op(1, 4, 1, 0, false),
+            i32::MAX as u32,
+            i32::MIN as u32,
+            true,
+        );
+    }
+
+    #[test]
+    fn wake_op_shift_words_match_ffi_and_atomic() {
+        // (transform, shift operand, expected word for old 7)
+        let cases = [
+            (0u32, 0i32, 1u32),
+            (0, 1, 2),
+            (0, 30, 0x4000_0000),
+            (0, 31, 0x8000_0000),
+            (1, 31, 0x8000_0007),
+            (2, 31, 0x8000_0007),
+            (3, 31, 0x0000_0007),
+            (4, 31, 0x8000_0007),
+        ];
+        for (transform, shift, expected) in cases {
+            let encoded = encode_wake_op(transform, 0, shift, 7, true);
+            check_wake_op(encoded, 7, expected, true);
+        }
+    }
+
+    #[test]
+    fn wake_op_invalid_encodings_leave_ffi_word_untouched() {
+        let old = 0xa5a5_5a5a;
+        let mut invalid = Vec::new();
+        for &transform in &[5u32, 6, 7] {
+            invalid.push(encode_wake_op(transform, 0, 1, 1, false));
+            invalid.push(encode_wake_op(transform, 3, 1, 1, true));
+        }
+        for &comparison in &[6u32, 7, 15] {
+            invalid.push(encode_wake_op(2, comparison, 1, 1, false));
+        }
+        for &transform in &[0u32, 1, 2, 3, 4] {
+            for &arg in &[32i32, -1, -2048] {
+                invalid.push(encode_wake_op(transform, 0, arg, 1, true));
+            }
+        }
+        for encoded in invalid {
+            assert!(WakeOp::decode(encoded).is_none());
+            let mut result = 0xdead_beef;
+            assert_eq!(fk_futex_wake_op(encoded, old, &mut result), -1);
+            assert_eq!(result, old);
+        }
+    }
+
+    fn queue_items(q: &WaitQueue<u8>, key: Key) -> Vec<(i64, u8)> {
+        q.state
+            .iter(key)
+            .map(|ticket| (ticket as i64, q.values[&ticket]))
+            .collect()
+    }
+
+    #[test]
+    fn wake_pair_wakes_source_then_target_ignoring_masks() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        for (operation, mask, value) in [(10, 0b001, 10), (20, 0b010, 20), (30, 0b100, 30)] {
+            assert!(q.insert_masked(A, operation, mask, value));
+        }
+        for (operation, mask, value) in [(40, 0b1000, 40), (50, 0b0010, 50)] {
+            assert!(q.insert_masked(B, operation, mask, value));
+        }
+        let epoch = q.epoch();
+        assert_eq!(q.wake_pair(A, B, 2, 1), vec![(10, 10), (20, 20), (40, 40)]);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(queue_items(&q, A), vec![(30, 30)]);
+        assert_eq!(queue_items(&q, B), vec![(50, 50)]);
+        assert_eq!(q.wake_pair(A, B, 5, 5), vec![(30, 30), (50, 50)]);
+        assert_eq!(q.epoch(), epoch.wrapping_add(2));
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn wake_pair_same_key_wakes_consecutive_remaining_entries() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        for (operation, mask, value) in [
+            (10, 0b001, 10),
+            (20, 0b100, 20),
+            (30, 0b010, 30),
+            (40, 0b1000, 40),
+            (50, 0b0001, 50),
+        ] {
+            assert!(q.insert_masked(A, operation, mask, value));
+        }
+        let epoch = q.epoch();
+        assert_eq!(q.wake_pair(A, A, 2, 1), vec![(10, 10), (20, 20), (30, 30)]);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(queue_items(&q, A), vec![(40, 40), (50, 50)]);
+        assert_eq!(q.wake_pair(A, A, 1, 5), vec![(40, 40), (50, 50)]);
+        assert_eq!(q.epoch(), epoch.wrapping_add(2));
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn wake_pair_after_moves_uses_actual_remaining_entries() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        assert!(q.insert_masked(A, 10, 1, 10));
+        assert!(q.insert_masked(A, 20, 2, 20));
+        assert!(q.insert_masked(A, 30, 4, 30));
+        assert!(q.insert_masked(B, 40, 8, 40));
+        let batch = q.requeue(A, B, 0, 2).unwrap();
+        assert_eq!((batch.woken.len(), batch.moved), (0, 2));
+        assert_eq!(queue_items(&q, A), vec![(30, 30)]);
+        assert_eq!(queue_items(&q, B), vec![(40, 40), (10, 10), (20, 20)]);
+        let epoch = q.epoch();
+        assert_eq!(q.wake_pair(A, B, 1, 2), vec![(30, 30), (40, 40), (10, 10)]);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(queue_items(&q, B), vec![(20, 20)]);
+        assert_eq!(q.wake_pair(B, A, 5, 5), vec![(20, 20)]);
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn wake_pair_count_bounds_negative_pair_inert_and_epoch_once() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        let initial = q.epoch();
+        assert!(q.wake_pair(A, B, 0, 0).is_empty());
+        assert_eq!(q.epoch(), initial.wrapping_add(1));
+        assert!(q.wake_pair(A, B, i32::MAX, i32::MAX).is_empty());
+        assert_eq!(q.epoch(), initial.wrapping_add(2));
+
+        assert!(q.insert_masked(A, 10, 1, 10));
+        assert!(q.insert_masked(A, 20, 2, 20));
+        assert!(q.insert_masked(B, 30, 4, 30));
+        assert!(q.insert_masked(B, 40, 8, 40));
+        for (first, second) in [
+            (-1, 1),
+            (1, -1),
+            (0, -1),
+            (-1, 0),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+            (-1, -1),
+            (i32::MIN, i32::MIN),
+        ] {
+            let epoch = q.epoch();
+            assert!(q.wake_pair(A, B, first, second).is_empty());
+            assert_eq!(q.epoch(), epoch);
+            assert_eq!(queue_items(&q, A), vec![(10, 10), (20, 20)]);
+            assert_eq!(queue_items(&q, B), vec![(30, 30), (40, 40)]);
+        }
+
+        let epoch = q.epoch();
+        assert!(q.wake_pair(A, B, 0, 0).is_empty());
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(queue_items(&q, A), vec![(10, 10), (20, 20)]);
+        assert_eq!(queue_items(&q, B), vec![(30, 30), (40, 40)]);
+
+        assert_eq!(q.wake_pair(A, B, 0, 1), vec![(30, 30)]);
+        assert_eq!(q.epoch(), epoch.wrapping_add(2));
+        assert_eq!(queue_items(&q, A), vec![(10, 10), (20, 20)]);
+        assert_eq!(queue_items(&q, B), vec![(40, 40)]);
+
+        let epoch = q.epoch();
+        assert_eq!(
+            q.wake_pair(A, B, i32::MAX, 1),
+            vec![(10, 10), (20, 20), (40, 40)]
+        );
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
     }
 }

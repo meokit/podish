@@ -17,7 +17,7 @@ use super::{
     publish_and_wake, running_entry, submit_link, ServiceLinkTicket, ServiceState, BUSY, INVALID,
 };
 use crate::exit::{ExitCoordinator, State, TaskKey};
-use crate::futex::Key;
+use crate::futex::{Key, WakeOp};
 use crate::resident::execution::RunTicket;
 use crate::task::fk_task_async_take;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -70,6 +70,18 @@ pub(crate) struct RequeueArgs<'a> {
     pub(crate) wake: i32,
     pub(crate) moves: i32,
     pub(crate) compare: Option<(&'a AtomicU32, u32)>,
+    pub(crate) now: i64,
+}
+
+/// Internal argument bundle for one controlled private futex wake-op.
+pub(crate) struct WakeOpArgs<'a> {
+    pub(crate) tgid: i32,
+    pub(crate) group_epoch: u64,
+    pub(crate) source: u64,
+    pub(crate) target: u64,
+    pub(crate) first: i32,
+    pub(crate) second: i32,
+    pub(crate) update: (&'a AtomicU32, u32),
     pub(crate) now: i64,
 }
 
@@ -252,6 +264,43 @@ impl ExitCoordinator {
             .ok_or(OVERFLOW)?;
         let total = batch.woken.len() + batch.moved;
         publish_woken(&mut state, batch.woken, args.now);
+        Ok(total)
+    }
+
+    pub(crate) fn wake_op_private_futex(&self, args: WakeOpArgs<'_>) -> Result<usize, i32> {
+        if args.source & 3 != 0
+            || args.target & 3 != 0
+            || args.target == 0
+            || args.first < 0
+            || args.second < 0
+        {
+            return Err(INVALID);
+        }
+        let Some(op) = WakeOp::decode(args.update.1) else {
+            return Err(INVALID);
+        };
+        let mut state = self.lock();
+        if !group_live(&state, args.tgid, args.group_epoch) {
+            return Err(INVALID);
+        }
+        // One SeqCst read-modify-write of the caller-supplied stable controlled
+        // word for every valid operation, even with no dispatch or waiters.
+        let matched = op.apply_atomic(args.update.0);
+        let source = Key::private(args.group_epoch, args.source);
+        let target = Key::private(args.group_epoch, args.target);
+        let Some(dispatch) = state.dispatch.as_deref_mut() else {
+            return Ok(0);
+        };
+        // wake_pair invalidates the session wait epoch exactly once, including
+        // zero/zero, false comparison and unchanged words.
+        let woken = dispatch.service.futexes.wake_pair(
+            source,
+            target,
+            args.first,
+            if matched { args.second } else { 0 },
+        );
+        let total = woken.len();
+        publish_woken(&mut state, woken, args.now);
         Ok(total)
     }
 

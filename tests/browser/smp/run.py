@@ -197,6 +197,12 @@ try {
     )
     require(sum(mark == private_requeue_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust private requeue probe evidence: {private_requeue_marker}; log={rust_thread_marks}")
+    private_wake_op_marker = (
+        "[b34] browser rust private wake op ok old=-1,0 word=1 wakes=0,2 "
+        "timers=clear owner_pump=none"
+    )
+    require(sum(mark == private_wake_op_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust private wake op probe evidence: {private_wake_op_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

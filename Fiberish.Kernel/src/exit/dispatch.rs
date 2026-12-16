@@ -1213,3 +1213,9 @@ mod private_requeue_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod private_requeue_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod private_wake_op_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod private_wake_op_races;

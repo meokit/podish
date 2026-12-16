@@ -16,7 +16,7 @@ use crate::exit::dispatch::service::deadline::{
 };
 use crate::exit::dispatch::service::pi::{self, DispatchPiFutex};
 use crate::exit::dispatch::service::private_futex::{
-    FutexWait, FutexWaitTicket, RequeueArgs, WaitArgs,
+    FutexWait, FutexWaitTicket, RequeueArgs, WaitArgs, WakeOpArgs,
 };
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
@@ -495,6 +495,45 @@ impl DispatchGroup {
             wake,
             moves,
             compare,
+            now,
+        })
+    }
+
+    /// Atomically apply one encoded `FUTEX_WAKE_OP` transform to the
+    /// caller-supplied stable controlled target word and wake matching waiters.
+    /// `update` is `(&word, encoded)`; the word must outlive the call. Invalid
+    /// or closed group, either address unaligned, zero `target`, negative
+    /// `first`/`second` or an invalid encoded operation, comparison or shift
+    /// -> `-22` before touching the word, queue, timers or epoch. `source` zero
+    /// is allowed.
+    ///
+    /// Every valid call performs exactly one `SeqCst` read-modify-write on
+    /// `word` under the coordinator lock, even with no waiters, zero limits or
+    /// no dispatch; the comparison uses the signed pre-update word and selects
+    /// the target wake only when true. When dispatch exists the session-wide
+    /// wait epoch advances once regardless of wake count, comparison result or
+    /// word change. Wakes up to `first` oldest source waiters then, if the
+    /// comparison holds, up to `second` oldest target waiters, all masks, FIFO,
+    /// with a shared key continuing from the remaining queue; returns the total
+    /// actually woken. Selected timers are removed in one deadline batch and
+    /// selected tasks publish `Ok(())` with `now` as ready timestamp only.
+    pub fn wake_op_private_futex(
+        &self,
+        source: u64,
+        target: u64,
+        first: i32,
+        second: i32,
+        update: (&AtomicU32, u32),
+        now: i64,
+    ) -> Result<usize, i32> {
+        self.coordinator.wake_op_private_futex(WakeOpArgs {
+            tgid: self.tgid,
+            group_epoch: self.epoch,
+            source,
+            target,
+            first,
+            second,
+            update,
             now,
         })
     }
