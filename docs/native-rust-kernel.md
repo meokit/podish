@@ -629,9 +629,22 @@ tracing, filtering or signal delivery. A near timer, queued ingress,
 priority donation or foreground latency grace prevents admission. The
 ordinary and parked-task plans are mutually exclusive.
 
-The [Native coordinator](../Fiberish.Kernel/src/resident/cpu.rs) consumes
-the next available completion and can submit another job on that lane
-while other lanes are still busy. A ready lease or a local futex wake
+Once all initial submissions succeed, a [Native worker](../Fiberish.Kernel/src/resident/cpu.rs)
+can run one owned ready lease on the same thread before the first owner
+`Advance`. This requires a clean budget exit from the initial cooperative
+AArch64 slice, with no kernel activity or pending stop. Both slices share
+one completion ticket and retain separate results and work counts.
+A worker that finishes before submission completes returns its primary
+result immediately. The owner handles later dispatches and inline execution.
+
+The [guest test](../Fiberish.Tests/Core/NativeCpuLaneTests.cs) observes the
+candidate's private futex wake through the bucket epoch before calling
+`Advance`. [Pool tests](../Fiberish.Kernel/src/resident/cpu/tests/owned_leases.rs)
+cover draining before and after the claim. Draining blocks new claims and
+keeps both sets of buffers live until the in-flight job completes.
+
+The owner can submit another job on a completed lane while other lanes
+are still busy. A ready lease or a local futex wake
 takes precedence over another slice of the current task. For shared
 address spaces the owner can grant up to a million extra work units.
 Rust checks the charged work, eight-slice limit and two-millisecond

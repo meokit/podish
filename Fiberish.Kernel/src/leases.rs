@@ -62,6 +62,14 @@ struct Entry {
     owned: Option<OwnedEntry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimFilter {
+    Any,
+    AnonymousOnly,
+    #[cfg(not(target_arch = "wasm32"))]
+    OwnedOnly,
+}
+
 struct State {
     generation: u64,
     active: u64,
@@ -71,24 +79,32 @@ struct State {
 }
 
 impl State {
-    // Shared rank/mask/claim algorithm under the held state lock. Generation,
-    // active mask and the anonymous-only homogeneous guard are checked once.
+    // Shared rank/mask/claim under the state lock; mode guard precedes the
+    // whole-plan predicate and route scan.
     fn claim_next(
         &mut self,
         generation: u64,
         mask: u64,
-        anonymous_only: bool,
+        filter: ClaimFilter,
+        primary_eligible: impl FnOnce() -> bool,
         accept: &mut impl FnMut(i32, Option<OwnedBinding>) -> bool,
     ) -> Option<i32> {
         if !self.open || self.generation != generation || self.active & mask == 0 {
             return None;
         }
-        if anonymous_only
-            && self
-                .entries
-                .first()
-                .is_some_and(|entry| entry.owned.is_some())
-        {
+        let has_owned = self
+            .entries
+            .first()
+            .is_some_and(|entry| entry.owned.is_some());
+        if match filter {
+            ClaimFilter::AnonymousOnly => has_owned,
+            #[cfg(not(target_arch = "wasm32"))]
+            ClaimFilter::OwnedOnly => !has_owned,
+            _ => false,
+        } {
+            return None;
+        }
+        if !primary_eligible() {
             return None;
         }
         let mut rejected = [0u64; REJECTED_WORDS];
@@ -126,10 +142,8 @@ impl State {
 }
 
 // Lock order: Leases::state, then ExitCoordinator only while pinning owned
-// routes at begin. Selection never takes the coordinator lock: the final
-// ReadyLeasePin::eligible check is lock-free, and the coordinator never takes
-// this lock. Only the pure selection predicate runs under the mutex;
-// fk_leases_dispatch invokes its callback outside it.
+// routes at begin. Selection never takes the coordinator lock; only pure
+// predicates run under the mutex and callbacks run outside it.
 pub struct Leases {
     state: Mutex<State>,
 }
@@ -151,7 +165,33 @@ impl Leases {
         }
         let mask = 1u64 << cpu;
         let mut state = self.state.lock().unwrap();
-        state.claim_next(generation, mask, false, &mut accept)
+        state.claim_next(generation, mask, ClaimFilter::Any, || true, &mut accept)
+    }
+
+    /// Claim one owned route under the existing state mutex: generation/open/
+    /// mode check once, pure zero-arg `primary_eligible`, then ranked pure
+    /// `accept`. Rejected/ineligible routes stay unclaimed and fall through;
+    /// the lock is released before return (no CPU entry under it).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn claim_owned_filtered(
+        &self,
+        generation: u64,
+        cpu: u32,
+        primary_eligible: impl FnOnce() -> bool,
+        mut accept: impl FnMut(i32, OwnedBinding) -> bool,
+    ) -> Option<i32> {
+        if cpu >= 64 || generation == 0 {
+            return None;
+        }
+        let mask = 1u64 << cpu;
+        let mut state = self.state.lock().unwrap();
+        state.claim_next(
+            generation,
+            mask,
+            ClaimFilter::OwnedOnly,
+            primary_eligible,
+            &mut |slot, binding| binding.is_some_and(|binding| accept(slot, binding)),
+        )
     }
 }
 
@@ -310,7 +350,13 @@ pub unsafe extern "C" fn fk_leases_dispatch(
     while claimed < limit {
         let slot = {
             let mut state = leases.state.lock().unwrap();
-            let Some(slot) = state.claim_next(generation, mask, true, &mut accept) else {
+            let Some(slot) = state.claim_next(
+                generation,
+                mask,
+                ClaimFilter::AnonymousOnly,
+                || true,
+                &mut accept,
+            ) else {
                 break;
             };
             slot

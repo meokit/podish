@@ -10,8 +10,9 @@ use crate::scheduler::{fk_ready_push, ReadyQueue};
 use crate::task::{
     fk_process_write, fk_task_new, fk_task_ready_slot, fk_task_status, Process, Task,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 const TGID: i32 = 40;
 const FIRST_TID: i32 = 41;
@@ -317,4 +318,312 @@ fn out_of_bounds_higher_rank_owned_route_stays_unclaimed_and_lower_rank_runs() {
     harness.routes[1].rank = 5;
     assert_eq!(harness.owned.tasks[1].ready_slot, 1);
     harness.run_round(1, None, Some((0, 1)));
+}
+
+const CANDIDATE_BIT: u32 = 1 << CANDIDATE_LANE;
+const PRIMARY_ENTER: &str = "gated primary did not enter";
+const EARLY_ENTER: &str = "ready lease did not enter before owner Advance";
+const EARLY_DONE: &str = "ready lease did not execute before owner Advance";
+
+#[derive(Clone, Copy)]
+enum SwitchCase {
+    Normal,
+    SteppingOwnerFollowup,
+    DuringPrimary,
+    DuringCandidate,
+    EntryReject,
+}
+
+struct TestLeases(*mut crate::leases::Leases);
+impl Drop for TestLeases {
+    fn drop(&mut self) {
+        // SAFETY: fk_leases_new returns Box::into_raw(Box::new(Leases)).
+        unsafe { fk_leases_drop(self.0) };
+    }
+}
+
+struct OpenGateOnDrop<'a>(&'a AtomicBool);
+impl Drop for OpenGateOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn assert_lane_record(record: &CallRecord, request: &SliceRequest, stop: u64, flags: u32) {
+    assert_eq!(record.lane, CANDIDATE_LANE);
+    assert_eq!(record.cache_lane, CANDIDATE_LANE);
+    assert_eq!(record.lane_count, LANES);
+    assert_eq!(record.pinned_cpu, CANDIDATE_LANE);
+    assert_eq!(record.task, request.task);
+    assert_eq!(record.kernel_task, request.kernel_task);
+    assert_eq!(record.cpu, request.cpu);
+    assert_eq!(record.stop, stop);
+    assert_eq!(record.kind, CPU_SLICE_KIND_AARCH64_COOPERATIVE);
+    assert_eq!(record.flags, flags);
+    assert_eq!(record.budget, request.budget);
+    assert_eq!(record.dispatch_generation, DISPATCH_GENERATION);
+    let kernel = record.kernel_enter | record.kernel_futex | record.kernel_round;
+    assert_eq!(kernel, 0);
+}
+
+impl Harness {
+    fn run_early_lease_case(
+        &mut self,
+        max_runs: u32,
+        close_after_begin: Option<usize>,
+        zero_kernel_task: bool,
+        expect_slot: usize,
+        switch_case: SwitchCase,
+    ) {
+        let primary = TestSetup::new(LANES as usize);
+        let primary_task = TestTask::new(1);
+        primary.context.gate_lane.store(1, Ordering::Relaxed);
+        primary.context.gate_open.store(false, Ordering::Release);
+        primary.context.consumed_work.store(29, Ordering::Relaxed);
+        for candidate in &self.candidates {
+            let context = &candidate.context;
+            context.consumed_work.store(13, Ordering::Relaxed);
+        }
+        if zero_kernel_task {
+            self.requests[expect_slot].kernel_task = 0;
+        }
+        let candidate = &self.candidates[expect_slot];
+        let candidate_gate = &candidate.context.gate_open;
+        if matches!(switch_case, SwitchCase::DuringCandidate) {
+            candidate.context.gate_lane.store(1, Ordering::Relaxed);
+            candidate_gate.store(false, Ordering::Release);
+        }
+        if matches!(switch_case, SwitchCase::EntryReject) {
+            candidate
+                .context
+                .reject_lane
+                .store(CANDIDATE_LANE as i32, Ordering::Relaxed);
+        }
+        let mut primary_request = primary.request(CANDIDATE_LANE, LANES);
+        primary_request.kind = CPU_SLICE_KIND_AARCH64_COOPERATIVE;
+        primary_request.flags = CPU_SLICE_FLAG_NATIVE_SERVICES;
+        if matches!(switch_case, SwitchCase::SteppingOwnerFollowup) {
+            primary_request.flags |= CPU_SLICE_FLAG_STEPPING;
+        }
+        primary_request.pinned_cpu = CANDIDATE_LANE;
+        primary_request.dispatch_generation = DISPATCH_GENERATION;
+        primary_request.stop = self.stop_handle();
+        primary_request.kernel_task = primary_task.handle();
+        let requests = [SliceRequest::default(), primary_request];
+        let leases = TestLeases(fk_leases_new());
+        assert!(!leases.0.is_null());
+        // SAFETY: live leases/coordinator/routes/task tokens live through terminal end.
+        let lease_generation = unsafe {
+            fk_leases_begin_owned(
+                &*leases.0,
+                &self.owned.coord,
+                self.routes.as_ptr(),
+                self.routes.len(),
+                CANDIDATE_ALLOWED,
+            )
+        };
+        assert_ne!(lease_generation, 0);
+        let mut candidate_results = vec![SliceResult::default(); self.requests.len()];
+        let mut runs = vec![FkCpuBorrowedRunV1::default(); LANES as usize * max_runs as usize];
+        let mut run_counts = [0u32; LANES as usize];
+        let plan = followup_plan!(
+            FK_CPU_FOLLOWUP_READY_LEASE,
+            &self.requests,
+            &mut candidate_results,
+            max_runs,
+            LANES * max_runs,
+            &mut runs,
+            &mut run_counts,
+            LANES,
+            self.stop_handle(),
+            leases.0 as usize as u64,
+            0,
+            lease_generation,
+        );
+        let mut results = [SliceResult::default(); LANES as usize];
+        let mut timings = [FkCpuLaneTimingV1::default(); LANES as usize];
+        let pool = new_pool(LANES);
+        let mut guard = ActivePoolGuard::with_gate(pool, &primary.context.gate_open);
+        let _candidate_gate = matches!(switch_case, SwitchCase::DuringCandidate)
+            .then(|| OpenGateOnDrop(candidate_gate));
+        let entered = |setup: &TestSetup| setup.context.entered.load(Ordering::SeqCst);
+        let completed = |setup: &TestSetup| setup.context.completed.load(Ordering::SeqCst);
+        let c_done = || entered(candidate) & completed(candidate) == CANDIDATE_BIT;
+        let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
+        guard.activate(split);
+        assert_ne!(split, 0);
+        bounded_wait(|| entered(&primary) == CANDIDATE_BIT, PRIMARY_ENTER);
+        if let Some(index) = close_after_begin {
+            self.owned.close(index);
+        }
+        if !matches!(switch_case, SwitchCase::DuringPrimary) {
+            primary.context.gate_open.store(true, Ordering::Release);
+            match switch_case {
+                SwitchCase::DuringCandidate => {
+                    bounded_wait(|| entered(candidate) == CANDIDATE_BIT, EARLY_ENTER);
+                    assert_eq!(completed(candidate) & CANDIDATE_BIT, 0);
+                }
+                SwitchCase::EntryReject => {
+                    bounded_wait(
+                        || entered(candidate) == CANDIDATE_BIT,
+                        "rejected candidate did not enter",
+                    );
+                }
+                SwitchCase::SteppingOwnerFollowup => {}
+                SwitchCase::Normal => bounded_wait(c_done, EARLY_DONE),
+                SwitchCase::DuringPrimary => unreachable!(),
+            }
+            if !matches!(switch_case, SwitchCase::SteppingOwnerFollowup) {
+                // Observe only callback atomics/test records before terminal; borrowed
+                // result, run and timing buffers stay unread until owner terminal.
+                let primary_ids = primary.context.ids.lock().unwrap().clone();
+                let candidate_ids = candidate.context.ids.lock().unwrap().clone();
+                let (p, c) = (&primary_ids[0], &candidate_ids[0]);
+                assert_eq!((primary_ids.len(), candidate_ids.len()), (1, 1));
+                assert_eq!((p.0, c.0), (CANDIDATE_LANE, CANDIDATE_LANE));
+                assert_eq!(p.1, c.1);
+                assert_ne!(p.1, thread::current().id());
+            }
+        }
+        let terminal = match switch_case {
+            SwitchCase::Normal => guard.advance(1),
+            SwitchCase::SteppingOwnerFollowup => {
+                assert_eq!(guard.advance(1), 3);
+                guard.advance(1)
+            }
+            SwitchCase::EntryReject => guard.advance(1),
+            SwitchCase::DuringPrimary | SwitchCase::DuringCandidate => {
+                let gate = if matches!(switch_case, SwitchCase::DuringPrimary) {
+                    &primary.context.gate_open
+                } else {
+                    candidate_gate
+                };
+                thread::scope(|scope| {
+                    let stop = &*self.stop;
+                    let watcher = scope.spawn(move || {
+                        let _open = OpenGateOnDrop(gate);
+                        bounded_wait(
+                            || stop.load(Ordering::Acquire) & 2 != 0,
+                            "mode2 urgent stop bit was not posted",
+                        );
+                    });
+                    let end = guard.advance(2);
+                    watcher.join().unwrap();
+                    end
+                })
+            }
+        };
+        assert_eq!(
+            terminal,
+            i32::from(!matches!(switch_case, SwitchCase::EntryReject))
+        );
+        // SAFETY: ActivePoolGuard keeps pool alive and split was terminal.
+        assert_eq!(unsafe { fk_cpu_pool_advance_v1(pool, split, 0) }, -1);
+        assert!(!primary.context.timed_out.load(Ordering::Acquire));
+        for candidate in &self.candidates {
+            assert!(!candidate.context.timed_out.load(Ordering::Acquire));
+        }
+        let claimed = unsafe { fk_leases_end(&*leases.0, lease_generation) };
+        let stop = self.stop_handle();
+        assert_eq!(entered(&primary), CANDIDATE_BIT);
+        assert_eq!(completed(&primary), CANDIDATE_BIT);
+        assert_eq!(primary_task.status(), 1);
+        let primary_observed = primary.context.observed.lock().unwrap().clone();
+        assert_eq!(primary_observed.len(), 1);
+        assert_lane_record(&primary_observed[0], &requests[1], stop, requests[1].flags);
+        let primary_result = &results[1];
+        assert_eq!(primary_result.exit, CPU_SLICE_EXIT_BUDGET);
+        assert_eq!(primary_result.pc, 0x1001);
+        assert_eq!(primary_result.lane, CANDIDATE_LANE);
+        assert_eq!(primary_result.task, requests[1].task);
+        assert_eq!(primary_result.consumed_work, 29);
+
+        if matches!(switch_case, SwitchCase::DuringPrimary) {
+            assert_eq!(claimed, 0);
+            assert_eq!(run_counts, [0, 0]);
+            for run in &runs {
+                assert_eq!(*run, FkCpuBorrowedRunV1::default());
+            }
+            for index in 0..self.candidates.len() {
+                self.assert_idle(&candidate_results, index);
+            }
+        } else {
+            let request = &self.requests[expect_slot];
+            let observed = candidate.context.observed.lock().unwrap().clone();
+            assert_eq!(observed.len(), 1);
+            assert_lane_record(&observed[0], request, stop, 0);
+            assert_eq!(entered(candidate), CANDIDATE_BIT);
+            let reject = matches!(switch_case, SwitchCase::EntryReject);
+            assert_eq!(completed(candidate), if reject { 0 } else { CANDIDATE_BIT });
+            let result = &candidate_results[expect_slot];
+            if reject {
+                assert_eq!(result.exit, CPU_SLICE_EXIT_FAILURE);
+                assert_eq!(result.consumed_work, 0);
+            } else {
+                assert_eq!((result.exit, result.pc), (CPU_SLICE_EXIT_BUDGET, 0x1001));
+                assert_eq!(result.consumed_work, 13);
+            }
+            assert_eq!(run_counts, [0, 1]);
+            let used_run = CANDIDATE_LANE as usize * max_runs as usize;
+            for (index, run) in runs.iter().enumerate() {
+                if index != used_run {
+                    assert_eq!(*run, FkCpuBorrowedRunV1::default());
+                }
+            }
+            let run = runs[used_run];
+            assert_eq!(run.size, BORROWED_RUN_SIZE as u32);
+            assert_eq!(run.lane, CANDIDATE_LANE);
+            assert_eq!(run.slot, expect_slot as u32);
+            assert_eq!(run.kind, FK_CPU_FOLLOWUP_READY_LEASE);
+            assert_eq!(run.host_thread_id, timings[1].host_thread_id);
+            assert_ne!(run.host_thread_id, 0);
+            let task = &self.owned.tasks[expect_slot];
+            assert_eq!(task.status(), (!zero_kernel_task) as i32);
+            assert_eq!(task.current_ready_slot(), task.ready_slot);
+            for index in (0..self.candidates.len()).filter(|index| *index != expect_slot) {
+                self.assert_idle(&candidate_results, index);
+            }
+            assert_eq!(claimed, 1);
+        }
+    }
+}
+
+#[test]
+fn hosted_worker_runs_first_owned_ready_lease_before_owner_advance() {
+    for zero_kernel_task in [false, true] {
+        let mut harness = Harness::new(1);
+        harness.run_early_lease_case(1, None, zero_kernel_task, 0, SwitchCase::Normal);
+    }
+}
+
+#[test]
+fn hosted_worker_skips_closed_highest_ranked_owned_lease_before_owner_advance() {
+    let mut harness = Harness::new(2);
+    harness.routes[0].rank = 5;
+    harness.routes[1].rank = 0;
+    harness.run_early_lease_case(1, Some(0), false, 1, SwitchCase::Normal);
+}
+
+#[test]
+fn mode2_drain_during_gated_early_owned_lease_skips_second_eligible() {
+    let mut harness = Harness::new(2);
+    harness.run_early_lease_case(2, None, false, 0, SwitchCase::DuringCandidate);
+}
+
+#[test]
+fn mode2_drain_while_primary_gated_skips_owned_ready_lease() {
+    let mut harness = Harness::new(2);
+    harness.run_early_lease_case(2, None, false, 0, SwitchCase::DuringPrimary);
+}
+
+#[test]
+fn stepping_primary_defers_owned_ready_lease_to_owner_followup() {
+    let mut harness = Harness::new(2);
+    harness.run_early_lease_case(1, None, false, 0, SwitchCase::SteppingOwnerFollowup);
+}
+
+#[test]
+fn early_owned_ready_lease_entry_rejection_keeps_claim_without_extra_run() {
+    let mut harness = Harness::new(2);
+    harness.run_early_lease_case(1, None, false, 0, SwitchCase::EntryReject);
 }

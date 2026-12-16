@@ -66,8 +66,12 @@ const ACCEPTED_EXITS: [u32; 6] = [
 /// state pointers, distinct `task` identities, `lane_count` equal to the pool
 /// lane count, and `lane` equal to the buffer index. A nonzero mutable
 /// `kernel_round` pointer must be unique to its lane and must not alias any
-/// other lane's mutable handle or another field of the same request. A slot
-/// with `cpu == 0` is an inactive hole.
+/// other lane's mutable handle or another field of the same request. For an
+/// active request with `kernel_enter != 0`, a nonzero `kernel_round` must be
+/// a live Rust `Round*` borrowed through terminal Advance: continuation and
+/// the hosted early owned switch may inspect its activity after the
+/// synchronous entry returns. Anonymous, inline and ineligible paths never
+/// dereference it. A slot with `cpu == 0` is an inactive hole.
 ///
 /// Every active request with nonzero `kernel_task` must carry a live Rust
 /// `Task*` borrowed by the caller for the whole round through the terminal
@@ -592,6 +596,8 @@ mod native {
         source: u64,
         tickets: *const u64,
         run_counts: *mut u32,
+        /// READY_LEASE with candidates safe for the worker early switch.
+        early_ready: bool,
     }
 
     const MAX_CONTINUATION_SLICES: u8 = 8;
@@ -611,6 +617,8 @@ mod native {
         continuation_limit: u64,
         failed: AtomicBool,
         draining: AtomicBool,
+        /// Release-published after all hosted primary submissions succeed.
+        initial_submitted: AtomicBool,
     }
 
     #[derive(Clone, Copy)]
@@ -630,12 +638,24 @@ mod native {
     }
 
     #[derive(Clone, Copy)]
+    struct LaneSwitch {
+        primary_elapsed_ns: u64,
+        entry_ran: bool,
+    }
+
+    /// Until the tracked completion is consumed only the worker writes `run`,
+    /// `elapsed_ns`, `accepted` and `switch`. With `switch`, `run` describes
+    /// one owned Ready candidate the worker ran after the initial primary
+    /// (`LaneOwnerState::job`, original elapsed in `primary_elapsed_ns`).
+    /// Pointers are round-borrowed through terminal Advance.
+    #[derive(Clone, Copy)]
     struct LaneJob {
         run: LaneRun,
         round: *const RoundState,
         plan_mode: u32,
         elapsed_ns: u64,
         accepted: bool,
+        switch: Option<LaneSwitch>,
     }
 
     impl LaneJob {
@@ -646,6 +666,7 @@ mod native {
                 plan_mode: 0,
                 elapsed_ns: 0,
                 accepted: false,
+                switch: None,
             }
         }
     }
@@ -1249,6 +1270,15 @@ mod native {
                 return None;
             }
         }
+        let early_ready = plan.mode == FK_CPU_FOLLOWUP_READY_LEASE
+            && plan.candidate_count > 0
+            && (0..plan.candidate_count as usize).all(|slot| {
+                // SAFETY: successful validation guarantees candidate_count
+                // live immutable request slots for this round.
+                let request =
+                    unsafe { &*(plan.requests as usize as *const SliceRequest).add(slot) };
+                request.flags & MODE3_DISALLOWED_FLAGS == 0
+            });
         Some(PlanState {
             mode: plan.mode,
             candidate_count: plan.candidate_count,
@@ -1262,6 +1292,7 @@ mod native {
             source: plan.source,
             tickets: plan.tickets as usize as *const u64,
             run_counts: plan.run_counts as usize as *mut u32,
+            early_ready,
         })
     }
 
@@ -1311,9 +1342,10 @@ mod native {
         if request.kernel_enter == 0 || request.kernel_round == 0 {
             return false;
         }
-        // SAFETY: the ABI contract requires an active kernel request to lend a
-        // live KernelRound for the synchronous call. Continuation only runs
-        // after a completed slice, while that same round is still borrowed.
+        // SAFETY: the ABI contract requires an active kernel request with
+        // nonzero kernel_enter to lend a live KernelRound through terminal
+        // Advance; continuation and the hosted early switch inspect it while
+        // that round is still borrowed.
         let round = unsafe { &*(request.kernel_round as usize as *const crate::vcpu::Round) };
         round.identities != 0
             || round.futexes != 0
@@ -1354,6 +1386,248 @@ mod native {
             || result.deferred_interrupts != 0
             || result.deferred_faults != 0
             || (result.stop_requested & SERVICE_STOP) != 0
+    }
+
+    // Owned candidate binding match; never dereferences a task.
+    // SAFETY: plan is Begin-validated and live for the active round.
+    unsafe fn ready_candidate_matches(
+        plan: &PlanState,
+        slot: i32,
+        binding: crate::leases::OwnedBinding,
+    ) -> bool {
+        if slot < 0 || slot as u32 >= plan.candidate_count {
+            return false;
+        }
+        // SAFETY: slot is within the validated candidate array.
+        let request = unsafe { &*plan.requests.add(slot as usize) };
+        request.task == binding.task
+            && request.cpu == binding.state
+            && (request.kernel_task == 0 || request.kernel_task == binding.task)
+    }
+
+    // Shared candidate rewrite and LaneRun construction for owner and worker.
+    // SAFETY: plan is Begin-validated and live for the active round.
+    unsafe fn candidate_lane_run(
+        entry: SliceEntry,
+        plan: &PlanState,
+        slot: u32,
+        kind: u32,
+        lane: u32,
+        pinned_cpu: u32,
+        ticket: u64,
+    ) -> Option<LaneRun> {
+        if slot >= plan.candidate_count {
+            return None;
+        }
+        // SAFETY: slot is within the validated candidate array.
+        let candidate = unsafe { &*plan.requests.add(slot as usize) };
+        if candidate.size != CPU_SLICE_REQUEST_SIZE as u32
+            || candidate.version != CPU_SLICE_ABI_VERSION
+            || candidate.cpu == 0
+        {
+            return None;
+        }
+        let mut request = *candidate;
+        request.lane = lane;
+        request.lane_count = plan.lane_count;
+        request.cache_lane = lane;
+        request.pinned_cpu = pinned_cpu;
+        request.stop = plan.stop;
+        request.flags &= !CPU_SLICE_FLAG_NATIVE_SERVICES;
+        if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+            request.flags |= CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        } else {
+            request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
+        }
+        Some(LaneRun {
+            entry: Some(entry),
+            request,
+            // SAFETY: slot is within the validated result array.
+            result: unsafe { plan.results.add(slot as usize) },
+            timing: std::ptr::null_mut(),
+            kind: kind as u8,
+            ready_slot: slot,
+            ticket,
+            elapsed_ns: 0,
+            consumed_work: 0,
+            continuation_slices: 0,
+            continuation_work: 0,
+            deadline: None,
+        })
+    }
+
+    // Claim a nonzero candidate status; zero kernel_task stays opaque.
+    // SAFETY: nonzero kernel_task is the round-borrowed live Rust Task.
+    unsafe fn claim_candidate_task(run: &LaneRun, kind: u32, preclaimed: bool) -> bool {
+        let request = &run.request;
+        if request.kernel_task == 0 || preclaimed {
+            return true;
+        }
+        // SAFETY: ABI/validation guarantee a live borrowed Task.
+        let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
+        let claimed = if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
+            task.status.claim_waiting()
+        } else {
+            task.status.claim_ready()
+        };
+        if !claimed {
+            write_failure_result(request, run.result);
+        }
+        claimed
+    }
+
+    // Invoke one slice entry and validate its result, writing failure on reject.
+    // SAFETY: entry/request/result follow the CPU slice ABI and stay live.
+    unsafe fn invoke_slice(
+        entry: SliceEntry,
+        request: &SliceRequest,
+        result: *mut SliceResult,
+    ) -> (bool, u64) {
+        let start = Instant::now();
+        let accepted = unsafe { entry(request as *const SliceRequest, result) };
+        let elapsed_ns = elapsed_since(start);
+        // SAFETY: result is the lent writable slot for this request.
+        let ok = accepted == 1 && result_valid(request, unsafe { &*result });
+        if !ok {
+            write_failure_result(request, result);
+        }
+        (ok, elapsed_ns)
+    }
+
+    // Worker result stop-bit publication (round atomics/stop handles only).
+    // SAFETY: nonzero handles are live atomic-u32 stops for the active round.
+    unsafe fn publish_worker_stop_atomics(
+        round_ptr: *const RoundState,
+        plan_mode: u32,
+        request: &SliceRequest,
+        result: &SliceResult,
+    ) {
+        if round_ptr.is_null() {
+            return;
+        }
+        // SAFETY: round is live for the active generation; only atomics are
+        // written by the worker.
+        let round = unsafe { &*round_ptr };
+        if (result.stop_requested & URGENT_INGRESS) != 0 || result.exit == CPU_SLICE_EXIT_STOP {
+            round.urgent_stop.store(true, Ordering::Release);
+            post_stop_bits(round.live_stop, URGENT_INGRESS);
+            post_stop_bits(request.stop, URGENT_INGRESS);
+        }
+        if plan_mode == FK_CPU_FOLLOWUP_READY_LEASE && primary_blocks_ready_followup(result) {
+            round.service_stop.store(true, Ordering::Release);
+            post_stop_bits(round.live_stop, SERVICE_STOP);
+        }
+    }
+
+    // Common primary/early-candidate slice call including stop publication.
+    // SAFETY: same ABI and round-borrowed handles as invoke_slice.
+    unsafe fn run_worker_slice(
+        round_ptr: *const RoundState,
+        plan_mode: u32,
+        entry: SliceEntry,
+        request: &SliceRequest,
+        result: *mut SliceResult,
+    ) -> (bool, u64) {
+        let (ok, elapsed_ns) = unsafe { invoke_slice(entry, request, result) };
+        if ok {
+            // SAFETY: result was accepted and belongs to this round.
+            unsafe {
+                publish_worker_stop_atomics(round_ptr, plan_mode, request, &*result);
+            }
+        }
+        (ok, elapsed_ns)
+    }
+
+    // Final early-switch admission under the Leases mutex (atomics only); a
+    // later stop/drain races with an already claimed job in the same ticket.
+    fn worker_switch_allowed(round: &RoundState, primary_stop: u64) -> bool {
+        round.initial_submitted.load(Ordering::Acquire)
+            && !round.draining.load(Ordering::Acquire)
+            && !round.failed.load(Ordering::Acquire)
+            && !round.urgent_stop.load(Ordering::Acquire)
+            && !round.service_stop.load(Ordering::Acquire)
+            && ((stop_requested_bits(round.live_stop) | stop_requested_bits(primary_stop))
+                & (SERVICE_STOP | URGENT_INGRESS))
+                == 0
+    }
+
+    // Run at most one owned Ready candidate inside this tracked job for an
+    // initial hosted AArch64 cooperative primary with an early_ready plan.
+    // SAFETY: job is worker-owned; its pointers are round-borrowed.
+    unsafe fn try_worker_switch(job: &mut LaneJob, lane: u32) {
+        if !job.accepted || job.round.is_null() {
+            return;
+        }
+        // SAFETY: round is live while this tracked job is outstanding.
+        let round = unsafe { &*job.round };
+        // Reject no-plan/ineligible rounds cheaply before copying the large run.
+        let Some(plan) = round.plan else {
+            return;
+        };
+        if !plan.early_ready
+            || job.run.kind != 0
+            || job.run.continuation_slices != 0
+            || job.run.ready_slot != u32::MAX
+            || job.run.request.kind != CPU_SLICE_KIND_AARCH64_COOPERATIVE
+            || !worker_switch_allowed(round, job.run.request.stop)
+        {
+            return;
+        }
+        let pinned_cpu = job.run.request.pinned_cpu;
+        if pinned_cpu >= 64 || plan.leases_generation == 0 {
+            return;
+        }
+        let Some(entry) = job.run.entry else {
+            return;
+        };
+        let primary_run = job.run;
+        let primary_elapsed_ns = job.elapsed_ns;
+        // SAFETY: primary result is this lane's lent result slot.
+        let primary_result = unsafe { &*primary_run.result };
+        // SAFETY: READY_LEASE validation guarantees a live Leases handle in
+        // `source` for the active round.
+        let leases = unsafe { &*(plan.source as usize as *const crate::leases::Leases) };
+        // Leases checks owned mode before the zero-arg predicate, so anonymous
+        // plans never read kernel_round; final stop/drain checks and
+        // result_pure_budget run once under the Leases lock.
+        let claimed = leases.claim_owned_filtered(
+            plan.leases_generation,
+            pinned_cpu,
+            || {
+                worker_switch_allowed(round, primary_run.request.stop)
+                    && result_pure_budget(&primary_run.request, primary_result)
+            },
+            |slot, binding| unsafe { ready_candidate_matches(&plan, slot, binding) },
+        );
+        let Some(slot) = claimed else {
+            return;
+        };
+        let Some(run) = (unsafe {
+            candidate_lane_run(
+                entry,
+                &plan,
+                slot as u32,
+                FK_CPU_FOLLOWUP_READY_LEASE,
+                lane,
+                pinned_cpu,
+                0,
+            )
+        }) else {
+            return; // Immutable Begin-validated envelope cannot fail here.
+        };
+        let entry_ran = unsafe { claim_candidate_task(&run, FK_CPU_FOLLOWUP_READY_LEASE, false) };
+        let (accepted, candidate_elapsed_ns) = if entry_ran {
+            unsafe { run_worker_slice(job.round, job.plan_mode, entry, &run.request, run.result) }
+        } else {
+            (false, 0)
+        };
+        job.run = run;
+        job.elapsed_ns = candidate_elapsed_ns;
+        job.accepted = accepted;
+        job.switch = Some(LaneSwitch {
+            primary_elapsed_ns,
+            entry_ran,
+        });
     }
 
     fn saturating_add_u64(a: u64, b: u64) -> u64 {
@@ -1534,6 +1808,7 @@ mod native {
             plan_mode,
             elapsed_ns: 0,
             accepted: false,
+            switch: None,
         };
         let job_ptr = unsafe { std::ptr::addr_of_mut!((*pool.lanes_job.get())[lane as usize]) };
         unsafe {
@@ -1600,6 +1875,7 @@ mod native {
             round.continuation_limit = 0;
             round.failed.store(false, Ordering::Release);
             round.draining.store(false, Ordering::Release);
+            round.initial_submitted.store(false, Ordering::Release);
             for lane in 0..MAX_LANES {
                 let state = lane_owner(pool, lane);
                 (*state).clear();
@@ -1738,16 +2014,8 @@ mod native {
                 return true;
             };
             // Reject owned out-of-bounds without consuming so the next best
-            // candidate can run, and bound-check before reading plan.requests.
-            if slot < 0 || slot as u32 >= plan.candidate_count {
-                return false;
-            }
-            // SAFETY: slot is within the validated candidate_count, so the
-            // borrowed request buffer (validated nonzero for candidates) is live.
-            let request = unsafe { &*plan.requests.add(slot as usize) };
-            request.task == binding.task
-                && request.cpu == binding.state
-                && (request.kernel_task == 0 || request.kernel_task == binding.task)
+            // candidate can run.
+            unsafe { ready_candidate_matches(&plan, slot, binding) }
         });
         let Some(slot) = claimed else {
             return Ok(None);
@@ -1841,72 +2109,25 @@ mod native {
             mark_round_failed(pool, owner);
             return false;
         };
-        // SAFETY: validated slot indexes candidate arrays.
-        let candidate = unsafe { &*plan.requests.add(slot as usize) };
-        if candidate.size != CPU_SLICE_REQUEST_SIZE as u32
-            || candidate.version != CPU_SLICE_ABI_VERSION
-            || candidate.cpu == 0
-        {
+        let Some(run) = (unsafe {
+            candidate_lane_run(
+                pool.entry,
+                &plan,
+                slot,
+                kind,
+                lane,
+                state.pinned_cpu,
+                ticket,
+            )
+        }) else {
+            mark_round_failed(pool, owner);
+            return false;
+        };
+        if !unsafe { claim_candidate_task(&run, kind, preclaimed) } {
+            let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, false) };
             mark_round_failed(pool, owner);
             return false;
         }
-        let mut request = *candidate;
-        request.lane = lane;
-        request.lane_count = plan.lane_count;
-        request.cache_lane = lane;
-        request.pinned_cpu = state.pinned_cpu;
-        request.stop = plan.stop;
-        request.flags &= !CPU_SLICE_FLAG_NATIVE_SERVICES;
-        if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
-            request.flags |= CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
-        } else {
-            request.flags &= !CPU_SLICE_FLAG_LOCAL_FUTEX_RESUME;
-        }
-        // SAFETY: validated slot indexes caller-owned result array.
-        let result_ptr = unsafe { plan.results.add(slot as usize) };
-        if request.kernel_task != 0 && !preclaimed {
-            // SAFETY: validation and ABI contract require a live Task.
-            let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
-            let claimed = if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
-                task.status.claim_waiting()
-            } else {
-                task.status.claim_ready()
-            };
-            if !claimed {
-                write_failure_result(&request, result_ptr);
-                let run = LaneRun {
-                    entry: Some(pool.entry),
-                    request,
-                    result: result_ptr,
-                    timing: std::ptr::null_mut(),
-                    kind: kind as u8,
-                    ready_slot: slot,
-                    ticket,
-                    elapsed_ns: 0,
-                    consumed_work: 0,
-                    continuation_slices: 0,
-                    continuation_work: 0,
-                    deadline: None,
-                };
-                let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, false) };
-                mark_round_failed(pool, owner);
-                return false;
-            }
-        }
-        let run = LaneRun {
-            entry: Some(pool.entry),
-            request,
-            result: result_ptr,
-            timing: std::ptr::null_mut(),
-            kind: kind as u8,
-            ready_slot: slot,
-            ticket,
-            elapsed_ns: 0,
-            consumed_work: 0,
-            continuation_slices: 0,
-            continuation_work: 0,
-            deadline: None,
-        };
         match unsafe { submit_lane_job(pool, lane, run) } {
             Some(ticket) => {
                 state.ticket = Some(ticket);
@@ -1954,8 +2175,10 @@ mod native {
         let all_lanes_outstanding =
             renewal_opt_in && started_lane_mask(pool) == full_lane_mask(pool.lanes);
         let state = unsafe { &mut *state_ptr };
+        // Preserve the original primary run while the tracked ticket is live;
+        // a switched job's descriptor carries only the early candidate.
+        let owner_job = state.job.take();
         state.ticket = None;
-        state.job = None;
         owner.trace_ticket_set(lane, false);
         if completion.phase() != CompletionPhase::Completed
             || completion.payload() as *const LaneJob != job_ptr
@@ -1973,6 +2196,31 @@ mod native {
         let round = unsafe { &*pool.round.get() };
         let plan = round.plan;
         let draining = round.draining.load(Ordering::Acquire);
+        if let Some(switch) = job.switch {
+            let Some(primary_run) = owner_job else {
+                mark_round_failed(pool, owner);
+                return;
+            };
+            state.lane_elapsed_ns =
+                saturating_add_u64(state.lane_elapsed_ns, switch.primary_elapsed_ns);
+            // SAFETY: saved primary result/timing slots stay lent until end.
+            let primary_result = unsafe { &mut *primary_run.result };
+            record_result_cause(owner, lane, 0, &primary_run.request, primary_result);
+            state.lane_consumed_work = saturating_add_u64(
+                state.lane_consumed_work,
+                primary_result.consumed_work as u64,
+            );
+            // SAFETY: original primary pointers remain live until end.
+            unsafe {
+                finalize_primary(pool, lane, state, &primary_run, true);
+            }
+            if !switch.entry_ran {
+                let run = job.run;
+                let _ = unsafe { retire_candidate(pool, owner, lane, state, &run, false) };
+                mark_round_failed(pool, owner);
+                return;
+            }
+        }
         if run.kind == 0 {
             state.lane_elapsed_ns = saturating_add_u64(state.lane_elapsed_ns, elapsed_ns);
         } else {
@@ -2606,41 +2854,22 @@ mod native {
         // pool-owned per-lane LaneJob for the active generation.
         unsafe {
             let job = &mut *(step.payload as *mut LaneJob);
-            let start = Instant::now();
             let Some(entry) = job.run.entry else {
                 job.accepted = false;
                 return crate::resident::StepOutcome::Complete;
             };
-            let accepted = entry(&job.run.request as *const SliceRequest, job.run.result);
-            job.elapsed_ns = elapsed_since(start);
-            let ok = accepted == 1 && result_valid(&job.run.request, &*job.run.result);
-            if !ok {
-                write_failure_result(&job.run.request, job.run.result);
-            }
+            let (ok, elapsed_ns) = run_worker_slice(
+                job.round,
+                job.plan_mode,
+                entry,
+                &job.run.request,
+                job.run.result,
+            );
+            job.elapsed_ns = elapsed_ns;
             job.accepted = ok;
-            if ok && !job.round.is_null() {
-                let round = &*job.round;
-                let result = &*job.run.result;
-                if (result.stop_requested & URGENT_INGRESS) != 0
-                    || result.exit == CPU_SLICE_EXIT_STOP
-                {
-                    round.urgent_stop.store(true, Ordering::Release);
-                    post_stop_bits(round.live_stop, URGENT_INGRESS);
-                    post_stop_bits(job.run.request.stop, URGENT_INGRESS);
-                }
-                if job.plan_mode == FK_CPU_FOLLOWUP_READY_LEASE
-                    && (result.exit == CPU_SLICE_EXIT_SERVICE
-                        || result.exit == CPU_SLICE_EXIT_FAULT
-                        || result.exit == CPU_SLICE_EXIT_WAIT
-                        || result.deferred_interrupts != 0
-                        || result.deferred_faults != 0
-                        || (result.stop_requested & SERVICE_STOP) != 0)
-                {
-                    round.service_stop.store(true, Ordering::Release);
-                    post_stop_bits(round.live_stop, SERVICE_STOP);
-                }
+            if ok && job.run.kind == 0 {
+                try_worker_switch(job, lane);
             }
-            let _ = lane;
         }
         crate::resident::StepOutcome::Complete
     }
@@ -2700,6 +2929,7 @@ mod native {
             continuation_limit: 0,
             failed: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            initial_submitted: AtomicBool::new(false),
         };
         let owners: [LaneOwnerState; MAX_LANES as usize] =
             std::array::from_fn(|_| LaneOwnerState::empty());
@@ -2841,6 +3071,7 @@ mod native {
                     continuation_limit,
                     failed: AtomicBool::new(false),
                     draining: AtomicBool::new(false),
+                    initial_submitted: AtomicBool::new(false),
                 },
             );
             for lane in 0..MAX_LANES {
@@ -2907,12 +3138,27 @@ mod native {
                 recorder.begin(generation, active_mask);
             });
         }
+        // Release only after every hosted primary submission succeeded. An
+        // early completing lane observing false skips the switch and retires
+        // through the ordinary owner follow-up path. Inline lane zero is
+        // submitted later and keeps this false, so inline never switches.
+        if !pool.inline_lane_zero {
+            // SAFETY: owner initializes this round state before releasing it.
+            unsafe {
+                (*pool.round.get())
+                    .initial_submitted
+                    .store(true, Ordering::Release);
+            }
+        }
         generation
     }
 
     /// Begin one independent-retirement split round with an optional owner
     /// continuation grant in consumed-work units (0 disables fresh BUDGET
-    /// continuation).
+    /// continuation). One tracked completion may include an initial hosted
+    /// primary plus one owned READY_LEASE candidate run by the worker before
+    /// Advance; owner handling still finalizes the primary separately from the
+    /// candidate's existing accounting.
     ///
     /// # Safety
     /// `pool` must be null or a live pointer returned by `fk_cpu_pool_new_v1`.
@@ -2937,7 +3183,10 @@ mod native {
     /// Any nonzero `stop` value in primary requests, candidate requests or the
     /// plan must be a real live atomic-u32 round-stop handle for that same
     /// lifetime, because lane handlers and advance mode 2 post stop bits to it;
-    /// zero is treated as no stop handle.
+    /// zero is treated as no stop handle. For any active request with
+    /// `kernel_enter != 0`, a nonzero `kernel_round` must remain a live Rust
+    /// `Round*` for that same lifetime (early owned eligibility and
+    /// continuation may inspect its activity after entry returns).
     #[no_mangle]
     pub unsafe extern "C" fn fk_cpu_pool_begin_v2(
         pool: *mut CpuPool,
@@ -3052,7 +3301,10 @@ mod native {
     /// Return values: -1 rejected (null/invalid mode/wrong generation; no
     /// mutation), 0 drained failed, 1 drained success, 2 pending without
     /// progress, 3 pending after one completed job (which may have resubmitted).
-    /// Only terminal 0/1 cleanup releases the active generation.
+    /// A completed tracked job may include an owned READY_LEASE candidate the
+    /// worker ran before this call; the owner finalizes the saved primary and
+    /// then applies the ordinary candidate accounting. Only terminal 0/1
+    /// cleanup releases the active generation.
     ///
     /// Mode 0 tries at most one completion nonblocking (hosted pools use
     /// take_any; inline lane zero runs at most one pending step). Mode 1 waits
@@ -3077,7 +3329,8 @@ mod native {
     /// the call until terminal 0 or 1 is returned; only terminal 0/1 releases
     /// the generation and ends that borrow. Nonzero stops must be real live
     /// atomic-u32 round-stop handles for that lifetime. Mode 2 requests urgent
-    /// stop on every nonzero lent stop handle and drains all started jobs
+    /// stop on every nonzero lent stop handle, drains all started jobs
+    /// (including any already claimed early candidate) and reports its result
     /// before returning. `-1` rejects without mutating the active generation.
     #[no_mangle]
     pub unsafe extern "C" fn fk_cpu_pool_advance_v1(
