@@ -711,6 +711,14 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 推进到 29 毫秒时，两条执行通道都保持空闲。推进到 30 毫秒时，第二个任务恢复并领取一次 `Expired`。取消剩余等待后，第一个任务恢复并领取一次 `Cancelled`。两次恢复都使用新的运行票据，无关通道始终没有收到通知。[Chrome 验收](../tests/browser/smp/run.py)要求每次运行恰好记录一次完整的探针结果。
 
+### B34w 普通 futex 的等待、唤醒与超时归属
+
+[现有 futex 表](../Fiberish.Kernel/src/futex.rs)按地址空间或后备对象标识、页和页内偏移区分等待队列。唤醒按队列顺序选择掩码有交集的等待者。即使没有选中任何等待者，唤醒也会改变桶的代次。[AArch64 快速路径](../Fiberish.Kernel/src/vcpu.rs)先记下代次，在锁外读取内存，登记前再检查代次，避免漏掉读取和登记之间发生的唤醒。该路径只直接处理不带超时的私有等待和对应的唤醒。
+
+[托管系统调用](../Fiberish.Core/Syscalls/SyscallHandlers.Thread.cs)会在入队后再次读取用户内存。[等待登记](../Fiberish.Core/Core/FutexManager.Native.cs)维护等待者、键引用和 Rust 票据的对应关系，并在重排后更新键。[任务等待](../Fiberish.Core/Core/FiberTaskSimpleSyscallWait.cs)仍参与超时、中断和检查点处理。
+
+受控调度器需要让一次带超时的等待共用一个任务操作编号、一个队列节点和一个定时器。唤醒、中断、超时或退出中的第一个处理者负责移除剩余登记。接入生产路径前，还要统一映射引用、内存访问故障、系统调用重启、时钟转换和检查点处理，同一笔等待只能交给一条路径。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
