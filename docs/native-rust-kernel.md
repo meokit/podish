@@ -639,8 +639,11 @@ window before admitting another compute slice. An admitted slice may
 finish past these limits. A stop request or pending service can end
 admission earlier.
 
-The Rust lease table checks the round generation and allowed CPU mask
-under a mutex, marks a slot claimed and releases the lock before executing.
+For each Native or Browser ready lease, the Rust lease table retains the
+registered task after checking its identity, epoch and queue position.
+Selection checks the round generation, CPU mask and executor metadata,
+then verifies that the task is still registered and Ready in that slot.
+The table marks the slot claimed and releases its mutex before execution.
 Urgent ingress and deferred primary service stop further dispatch when
 observed. The owner expires the generation after joining, sorts the
 claimed positions and removes only those tokens before completing any
@@ -664,11 +667,13 @@ workers also share [local dispatch queues](../Fiberish.Kernel/src/lanes.rs)
 scoped to the futex table. These queues live for one round and reuse their
 storage. The [owner](../Fiberish.Core/Core/KernelScheduler.LocalFutex.cs)
 builds a plan only when the global FIFO is empty and the active slices
-share a process and its MM. It checks the pending syscall and wait token,
-synchronizes each admitted engine and lends Rust the ticket, CPU mask,
-preferred CPU and rank. Managed roots stay in a reusable array. Scanning
-sleepers and preparing their engines costs time even on a round with no
-matching wake.
+share a process and its MM. It checks the pending syscall and wait token
+and synchronizes each admitted engine. Each route pairs a futex ticket
+with the 64-bit asynchronous operation ID for that wait. It also carries
+the task ID, registration epoch, task and CPU state identities, CPU mask,
+preferred CPU and rank. Rust retains the registered task for the round.
+Managed roots stay in a reusable array. Scanning sleepers and preparing
+their engines costs time even on a round with no matching wake.
 
 An untimed private wait becomes eligible two scheduler ticks after it arms.
 This lets short exchanges keep using the existing path without repeatedly
@@ -683,8 +688,15 @@ ordinary slice Rust may take up to eight tasks per lane. It stops on an
 empty queue, urgent ingress, callback failure or a replacement requiring
 owner service. Each selection prefers the highest rank
 and then local work. A worker can steal only within the task's CPU mask.
-It locks candidate queues in ascending CPU order and releases them before
-running guest code. Each slot can run once. The replacement uses the
+Rust locks candidate queues in ascending CPU order and releases them
+before checking the ticket, task and CPU state against the slice request.
+Under the task's async operation lock, Rust verifies that registration
+remains live, the task is unqueued and the same operation is still parked.
+It claims the Waiting task and marks that operation Claimed. A stale
+notification produces no run record. Selection continues with the next
+eligible candidate even when the slice has no Rust syscall entry.
+
+Each slot can run once. The replacement uses the
 worker's physical cache lane and a budget of 4,096 blocks. Rust can handle
 a following SVC, including a new wait. Managed services and faults defer
 to the owner. The optional continuation budget is off for these rounds.

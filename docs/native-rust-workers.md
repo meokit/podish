@@ -891,6 +891,20 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 验证真实执行路径时，用[切换测试](../tests/browser/smp/lease_switch.py)在 Native CLI 和 Browser 中运行同一个 AArch64 ELF。单核检查线程身份、绑核和校验和，2 至 4 核还要求主通道以外的执行通道在同一次提交中为两个不同线程完成实际工作。每条通道最多记录两个样本，日志中的样本数不能用作总切换次数。
 
+### B34 在 Native 本地唤醒时领取原来的等待操作
+
+同一任务可以在相同地址上连续等待两次。第一次唤醒留下的通知如果只核对任务编号和 `Waiting` 状态，就可能错误地恢复第二次等待。[本地候选计划](../Fiberish.Core/Core/KernelScheduler.LocalFutex.cs)把 futex 票据与[本次等待](../Fiberish.Core/Core/FiberTaskSimpleSyscallWait.cs)的 64 位异步操作编号配对，同时记录任务代次、任务实例和 CPU 状态地址。准备候选时保留原来的 `Ready` 或 `Waiting` 状态。
+
+[本地队列](../Fiberish.Kernel/src/lanes.rs)通过[退出协调器](../Fiberish.Kernel/src/exit.rs)取得已登记任务的强引用。线程唤醒等待者时，[futex 表](../Fiberish.Kernel/src/futex.rs)保留一份供轮次结束后回收的完成记录，并向候选队列发出一次通知。[执行池](../Fiberish.Kernel/src/resident/cpu.rs)取出通知，释放队列锁，核对计划中的票据、任务和 CPU 状态。即使请求没有启用 Rust 系统调用入口，也要通过这一步。
+
+最后一次检查和领取使用[任务](../Fiberish.Kernel/src/task.rs)已有的异步操作锁。任务仍有执行资格、未排入就绪队列且原操作仍在等待时，Rust 将任务从 `Waiting` 切换到 `Running`，并将[原操作](../Fiberish.Kernel/src/task/async_op.rs)从 `Parked` 改为 `Claimed`。先发生的关闭、取消或普通异步唤醒都会阻止本地恢复。领取成功后到达的异步唤醒无法再次调度该操作。
+
+执行池跳过失效通知，继续寻找下一个候选。跳过的任务没有执行记录，C# 仍能从 futex 表取回完成记录。C# 继续负责轮次推进和回收，只有实际执行的本地候选才会调用 `ConsumeLocalFutex`。
+
+[任务领取测试](../Fiberish.Kernel/src/exit/local_futex_pin.rs)用低 32 位相同的不同操作编号验证匹配范围，并让关闭或异步唤醒与领取同时发生。[队列测试](../Fiberish.Kernel/src/lanes/owned_acceptance.rs)让两个 CPU 争取同一次唤醒，验证只有一个能领取任务。所有已登记候选的引用都保留到计划结束，包括已领取和已跳过的候选。
+
+[执行池测试](../Fiberish.Kernel/src/resident/cpu/tests/owned_local_futex.rs)在同一地址排入两个等待者，交换计划里的票据后，两者都不能运行。若只关闭高优先级任务，另一个任务应执行一次。两种情况下都能取回两条完成记录，再次读取为空。完成队列按哈希桶组织，不同地址也可能共用同一条队列。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

@@ -19,6 +19,8 @@ pub(crate) mod dispatch;
 mod ffi_ownership;
 #[cfg(test)]
 mod lease_pin;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod local_futex_pin;
 
 // Match LaneStatus::READY.
 const TASK_STATUS_READY: i32 = 0;
@@ -68,6 +70,21 @@ impl ReadyLeasePin {
     /// Lock-free selection check for this pinned queued task.
     pub(crate) fn eligible(&self) -> bool {
         ready_lease_eligible(&self.task, self.ready_slot)
+    }
+}
+
+/// Validated Native local futex resume proof: exact retained Task allocation
+/// and parked operation id, owning its Arc and exposing no bare Task.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LocalFutexPin {
+    task: Arc<Task>,
+    operation: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalFutexPin {
+    pub(crate) fn try_claim(&self) -> bool {
+        self.task.try_claim_local_futex(self.operation)
     }
 }
 
@@ -219,6 +236,33 @@ impl ExitCoordinator {
         Some(ReadyLeasePin {
             task: Arc::clone(owned),
             ready_slot,
+        })
+    }
+
+    /// Coordinator -> task async lock order. `task` is an opaque numeric
+    /// allocation identity, never dereferenced; validate the live owned slot,
+    /// exact `Arc::as_ptr` identity, live binding, unqueued Waiting status and
+    /// exact positive unretired Parked operation before cloning the Arc.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pin_local_futex(
+        &self,
+        tid: i32,
+        epoch: u64,
+        task: u64,
+        operation: i64,
+    ) -> Option<LocalFutexPin> {
+        if tid <= 0 || epoch == 0 || task == 0 || operation <= 0 {
+            return None;
+        }
+        let state = self.lock();
+        let slot = state.live_slot(TaskKey { tid, epoch })?;
+        let owned = slot.task.as_ref()?;
+        if Arc::as_ptr(owned) as usize as u64 != task || !owned.local_futex_admissible(operation) {
+            return None;
+        }
+        Some(LocalFutexPin {
+            task: Arc::clone(owned),
+            operation,
         })
     }
 }

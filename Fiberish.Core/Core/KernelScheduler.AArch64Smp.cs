@@ -999,23 +999,14 @@ public partial class KernelScheduler
                 PinnedCpu = (uint)task.LastVirtualCpu
             };
             plan.Requests[slot] = request;
-            var previous = task.Status;
-            plan.PreviousStatus[slot] = previous;
             plan.Prepared[slot] = true;
-            task.Status = FiberTaskStatus.Running;
-            try
-            {
 #if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
-                if (task.CPU.IsAArch64)
-                    plan.KernelUsed[slot] = task.CPU.BeginStructuredAArch64Slice(task, stepping: false,
-                        mixedOwner: false, Engine.ParallelFaultMode.None, localFutex, ref plan.Requests[slot],
-                        ref plan.KernelRound(slot), plan.KernelRoundPointer(slot));
+            if (task.CPU.IsAArch64)
+                plan.KernelUsed[slot] = task.CPU.BeginStructuredAArch64Slice(task, stepping: false,
+                    mixedOwner: false, Engine.ParallelFaultMode.None, localFutex, ref plan.Requests[slot],
+                    ref plan.KernelRound(slot), plan.KernelRoundPointer(slot),
+                    preparingCandidate: true);
 #endif
-            }
-            finally
-            {
-                task.Status = previous;
-            }
         }
 
         private void PrepareRequest(NativeRoundBuffers buffers, int lane, int capacity, ulong submission,

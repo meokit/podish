@@ -2795,11 +2795,13 @@ public partial class FiberTask
         observed.Notify();
     }
 
-    private bool IsObservedSyscallWaiting(ValueTask<int> pending)
+    private long ParkedSyscallId(ValueTask<int> pending)
     {
         var observed = _observedAsyncSyscall;
-        return observed != null && PendingSyscall == pending && observed.Scalar == pending &&
-            NativeTask.fk_task_async_phase(NativeState, observed.Id) == AsyncSyscallPhaseParked;
+        return observed != null && observed.Id > 0 && PendingSyscall == pending && observed.Scalar == pending &&
+            NativeTask.fk_task_async_phase(NativeState, observed.Id) == AsyncSyscallPhaseParked
+                ? observed.Id
+                : 0;
     }
 
     internal void CompletePendingSyscall(long operationId)

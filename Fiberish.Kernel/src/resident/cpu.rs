@@ -699,6 +699,34 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct CandidateStart {
+        slot: u32,
+        kind: u32,
+        ticket: u64,
+        preclaimed: bool,
+    }
+
+    impl CandidateStart {
+        fn ready_lease(slot: u32) -> Self {
+            Self {
+                slot,
+                kind: FK_CPU_FOLLOWUP_READY_LEASE,
+                ticket: 0,
+                preclaimed: false,
+            }
+        }
+
+        fn local_futex(slot: u32, ticket: u64, preclaimed: bool) -> Self {
+            Self {
+                slot,
+                kind: FK_CPU_FOLLOWUP_LOCAL_FUTEX,
+                ticket,
+                preclaimed,
+            }
+        }
+    }
+
     #[derive(Default)]
     struct ValidationScratch {
         tasks: Vec<u64>,
@@ -1730,7 +1758,7 @@ mod native {
         Ok(Some(slot as u32))
     }
 
-    fn take_local_candidate(pool: &CpuPool, pinned_cpu: u32) -> Result<Option<(u32, u64)>, ()> {
+    fn take_local_candidate(pool: &CpuPool, pinned_cpu: u32) -> Result<Option<CandidateStart>, ()> {
         // SAFETY: owner reads round plan; validation guarantees live handles.
         let round = unsafe { &*pool.round.get() };
         let Some(plan) = round.plan else {
@@ -1741,16 +1769,57 @@ mod native {
         }
         // SAFETY: LOCAL_FUTEX validated the live table handle.
         let table = unsafe { &*(plan.source as usize as *const crate::futex::Table) };
-        let slot = crate::lanes::take(table, pinned_cpu);
-        if slot < 0 {
+        let Some(route) =
+            crate::lanes::take_route(table, pinned_cpu, |ready: &crate::lanes::OwnedReady| {
+                if ready.slot < 0 {
+                    return false;
+                }
+                let slot = ready.slot as u32;
+                if slot >= plan.candidate_count {
+                    return false;
+                }
+                // SAFETY: slot is within the validated candidate_count, so
+                // borrowed ticket/request storage is live.
+                let ticket = unsafe { *plan.tickets.add(slot as usize) };
+                if ticket != ready.ticket {
+                    return false;
+                }
+                let request = unsafe { &*plan.requests.add(slot as usize) };
+                request.size == CPU_SLICE_REQUEST_SIZE as u32
+                    && request.version == CPU_SLICE_ABI_VERSION
+                    && request.kind == CPU_SLICE_KIND_AARCH64_COOPERATIVE
+                    && request.cpu != 0
+                    && request.task != 0
+                    && request.stop == plan.stop
+                    && request.task == ready.task
+                    && request.cpu == ready.state
+                    && (request.kernel_task == 0 || request.kernel_task == ready.task)
+            })
+        else {
             return Ok(None);
+        };
+        match route {
+            crate::lanes::LocalRoute::Legacy { slot } => {
+                if slot < 0 {
+                    return Ok(None);
+                }
+                if slot as u32 >= plan.candidate_count {
+                    return Err(());
+                }
+                // SAFETY: plan validation validated tickets[slot] storage.
+                let ticket = unsafe { *plan.tickets.add(slot as usize) };
+                Ok(Some(CandidateStart::local_futex(
+                    slot as u32,
+                    ticket,
+                    false,
+                )))
+            }
+            crate::lanes::LocalRoute::Owned(ready) => Ok(Some(CandidateStart::local_futex(
+                ready.slot as u32,
+                ready.ticket,
+                true,
+            ))),
         }
-        if slot as u32 >= plan.candidate_count {
-            return Err(());
-        }
-        // SAFETY: plan validation validated tickets[slot] storage.
-        let ticket = unsafe { *plan.tickets.add(slot as usize) };
-        Ok(Some((slot as u32, ticket)))
     }
 
     unsafe fn start_candidate_job(
@@ -1758,10 +1827,14 @@ mod native {
         owner: &OwnerCall<'_>,
         lane: u32,
         state: &mut LaneOwnerState,
-        slot: u32,
-        kind: u32,
-        ticket: u64,
+        candidate_start: CandidateStart,
     ) -> bool {
+        let CandidateStart {
+            slot,
+            kind,
+            ticket,
+            preclaimed,
+        } = candidate_start;
         // SAFETY: owner reads round plan and writes candidate result slot.
         let round = unsafe { &*pool.round.get() };
         let Some(plan) = round.plan else {
@@ -1791,7 +1864,7 @@ mod native {
         }
         // SAFETY: validated slot indexes caller-owned result array.
         let result_ptr = unsafe { plan.results.add(slot as usize) };
-        if request.kernel_task != 0 {
+        if request.kernel_task != 0 && !preclaimed {
             // SAFETY: validation and ABI contract require a live Task.
             let task = unsafe { &*(request.kernel_task as usize as *const crate::task::Task) };
             let claimed = if kind == FK_CPU_FOLLOWUP_LOCAL_FUTEX {
@@ -1980,9 +2053,7 @@ mod native {
                                                 owner,
                                                 lane,
                                                 state,
-                                                slot,
-                                                FK_CPU_FOLLOWUP_READY_LEASE,
-                                                0,
+                                                CandidateStart::ready_lease(slot),
                                             )
                                         } {
                                             mark_round_failed(pool, owner);
@@ -1999,20 +2070,12 @@ mod native {
                         }
                         FK_CPU_FOLLOWUP_LOCAL_FUTEX if state.local_runs_done < plan.max_runs => {
                             match take_local_candidate(pool, state.pinned_cpu) {
-                                Ok(Some((slot, ticket))) => {
+                                Ok(Some(candidate)) => {
                                     unsafe {
                                         finalize_primary(pool, lane, state, &run, true);
                                     }
                                     if !unsafe {
-                                        start_candidate_job(
-                                            pool,
-                                            owner,
-                                            lane,
-                                            state,
-                                            slot,
-                                            FK_CPU_FOLLOWUP_LOCAL_FUTEX,
-                                            ticket,
-                                        )
+                                        start_candidate_job(pool, owner, lane, state, candidate)
                                     } {
                                         mark_round_failed(pool, owner);
                                     }
@@ -2109,9 +2172,7 @@ mod native {
                                 owner,
                                 lane,
                                 state,
-                                slot,
-                                FK_CPU_FOLLOWUP_READY_LEASE,
-                                0,
+                                CandidateStart::ready_lease(slot),
                             )
                         } {
                             mark_round_failed(pool, owner);
@@ -2164,22 +2225,12 @@ mod native {
                 && !round.failed.load(Ordering::Acquire);
             if local_chain && state.local_runs_done + 2 <= plan.max_runs {
                 match take_local_candidate(pool, state.pinned_cpu) {
-                    Ok(Some((slot, ticket))) => {
+                    Ok(Some(candidate)) => {
                         if !unsafe { retire_candidate(pool, owner, lane, state, &run, true) } {
                             mark_round_failed(pool, owner);
                             return;
                         }
-                        if !unsafe {
-                            start_candidate_job(
-                                pool,
-                                owner,
-                                lane,
-                                state,
-                                slot,
-                                FK_CPU_FOLLOWUP_LOCAL_FUTEX,
-                                ticket,
-                            )
-                        } {
+                        if !unsafe { start_candidate_job(pool, owner, lane, state, candidate) } {
                             mark_round_failed(pool, owner);
                         }
                         let _ = run_inline_if_inline(pool, lane);
@@ -8813,4 +8864,5 @@ mod tests {
     }
 
     mod owned_leases;
+    mod owned_local_futex;
 }

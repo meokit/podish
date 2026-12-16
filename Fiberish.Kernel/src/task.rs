@@ -2,6 +2,8 @@
 //! its process so late completions cannot observe a recycled process ID.
 mod async_op;
 use crate::lane_status::LaneStatus;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use async_op::{PHASE_CLAIMED, PHASE_NONE, PHASE_READY};
 pub(crate) use async_op::{PHASE_PARKED, PHASE_PUBLISHED};
 use std::sync::{
     atomic::{AtomicI32, AtomicU8, Ordering},
@@ -51,6 +53,10 @@ struct Wait {
     active: i64,
     reason: i32,
 }
+
+// Match LaneStatus::WAITING.
+#[cfg(not(target_arch = "wasm32"))]
+const TASK_STATUS_WAITING: i32 = 2;
 
 const BINDING_FREE: u8 = 0;
 const BINDING_BOUND: u8 = 1;
@@ -122,15 +128,54 @@ impl Task {
         debug_assert!(rolled.is_ok());
     }
 
-    // Called once by an owned TaskSlot before it releases its Arc reference.
-    // Release publishes revocation to the Acquire eligibility read.
+    // Called once by an owned TaskSlot before releasing its Arc reference.
+    // Native revocation takes the task async mutex first, matching the
+    // coordinator -> async order used by local futex admission and claims.
+    // Ready lease selection stays lock-free.
     pub(crate) fn revoke_dispatch_binding(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _serialized = self.async_op.lock().unwrap();
         self.binding.store(BINDING_REVOKED, Ordering::Release);
     }
 
     // Final lock-free eligibility read: Acquire observation of a live binding.
     pub(crate) fn dispatch_binding_live(&self) -> bool {
         self.binding.load(Ordering::Acquire) == BINDING_BOUND
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Task {
+    fn local_futex_eligible_locked(
+        &self,
+        state: &async_op::AsyncOperationState,
+        operation: i64,
+    ) -> bool {
+        self.dispatch_binding_live()
+            && self.ready_slot.load(Ordering::Acquire) < 0
+            && self.status.0.load(Ordering::Acquire) == TASK_STATUS_WAITING
+            && state.parked_for_claim(operation)
+    }
+
+    // Coordinator-validated admission of the exact parked operation.
+    pub(crate) fn local_futex_admissible(&self, operation: i64) -> bool {
+        let state = self.async_op.lock().unwrap();
+        self.local_futex_eligible_locked(&state, operation)
+    }
+
+    // Revalidate under the task async mutex, then claim Waiting -> Running and
+    // record Claimed only after that single CAS succeeds, leaving no failure
+    // post-CAS.
+    pub(crate) fn try_claim_local_futex(&self, operation: i64) -> bool {
+        let mut state = self.async_op.lock().unwrap();
+        if !self.local_futex_eligible_locked(&state, operation) {
+            return false;
+        }
+        if !self.status.claim_waiting() {
+            return false;
+        }
+        state.mark_claimed(operation);
+        true
     }
 }
 

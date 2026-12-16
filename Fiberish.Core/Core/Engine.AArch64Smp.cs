@@ -184,7 +184,8 @@ public partial class Engine
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
     internal bool BeginStructuredAArch64Slice(FiberTask task, bool stepping, bool mixedOwner,
         ParallelFaultMode faultMode, bool localResume, ref NativeSliceRequest request,
-        ref AArch64Native.KernelRound round, ulong roundPointer)
+        ref AArch64Native.KernelRound round, ulong roundPointer,
+        bool preparingCandidate = false)
     {
         AssertNotDisposed();
         _deferredGuestService = GuestService.None;
@@ -195,7 +196,8 @@ public partial class Engine
         var kernel = CanStageFutex && _taskInterruptHandler != null &&
             ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
             Owner is FiberTask owner && ReferenceEquals(owner, task) && ReferenceEquals(task.CPU, this) &&
-            NativeEntry.Address != 0 && task.Process.Syscalls.CanEnterNativeKernel(task, localResume);
+            NativeEntry.Address != 0 &&
+            task.Process.Syscalls.CanEnterNativeKernel(task, localResume, preparingCandidate);
         if (!kernel) return false;
         var memory = task.Process.Syscalls.Mem;
         round = new AArch64Native.KernelRound

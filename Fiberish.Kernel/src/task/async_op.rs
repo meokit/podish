@@ -161,6 +161,23 @@ impl AsyncOperationState {
         self.current.as_ref().map_or(0, |operation| operation.id)
     }
 
+    // Exact unretired Parked operation; a retired task still reports phase
+    // Parked until cancellation or the first refused publish/take discards it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn parked_for_claim(&self, id: i64) -> bool {
+        !self.retired && self.phase(id) == PHASE_PARKED
+    }
+
+    // Record the validated operation as Claimed; late wakes no longer match.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn mark_claimed(&mut self, id: i64) {
+        debug_assert!(self.parked_for_claim(id));
+        self.current
+            .as_mut()
+            .expect("validated parked local futex operation")
+            .phase = Phase::Claimed;
+    }
+
     pub(crate) fn phase(&self, id: i64) -> i32 {
         match self.current.as_ref() {
             Some(operation) if operation.id == id => match operation.phase {

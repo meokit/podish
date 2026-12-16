@@ -649,7 +649,6 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
     internal bool[] Prepared;
     internal bool[] FailedSlots;
     internal bool[] ClaimedSlots;
-    internal FiberTaskStatus[] PreviousStatus;
     private readonly NativePoolFollowup[] _plan = GC.AllocateArray<NativePoolFollowup>(1, pinned: true);
     private SafeHandle? _sourceHandle;
     private bool _sourceHeld;
@@ -667,7 +666,6 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
         Prepared = new bool[Math.Max(1, candidateCount)];
         FailedSlots = new bool[Math.Max(1, candidateCount)];
         ClaimedSlots = new bool[Math.Max(1, candidateCount)];
-        PreviousStatus = new FiberTaskStatus[Math.Max(1, candidateCount)];
 #if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
         KernelRounds = GC.AllocateArray<AArch64Native.KernelRound>(Math.Max(1, candidateCount), pinned: true);
 #endif
@@ -688,7 +686,6 @@ internal sealed unsafe class NativeFollowupPlan : IDisposable
             Prepared = new bool[candidateCount];
             FailedSlots = new bool[candidateCount];
             ClaimedSlots = new bool[candidateCount];
-            PreviousStatus = new FiberTaskStatus[candidateCount];
 #if FIBER_AARCH64_SMP && FIBER_GUEST_AARCH64
             KernelRounds = GC.AllocateArray<AArch64Native.KernelRound>(candidateCount, pinned: true);
 #endif

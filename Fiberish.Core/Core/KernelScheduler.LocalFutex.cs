@@ -1,4 +1,5 @@
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Fiberish.Memory;
 
@@ -6,25 +7,61 @@ namespace Fiberish.Core;
 
 public partial class KernelScheduler
 {
-    // The owner lends these roots for one round. Rust sees only the ticket
-    // and the index into this immutable array. Each slot can be claimed once.
+    // The owner lends these roots for one round. Rust sees only the ticket,
+    // opaque task/CPU identities and the exact observed operation. Each slot
+    // can be claimed once.
     private sealed class LocalFutexDispatch
     {
         [StructLayout(LayoutKind.Sequential)]
-        private readonly record struct Route(ulong Ticket, ulong Allowed, int Preferred, int Rank);
+        private readonly struct OwnedFutexRoute
+        {
+            internal readonly ulong Ticket;
+            internal readonly ulong Allowed;
+            internal readonly int Preferred;
+            internal readonly int Rank;
+            internal readonly ulong Epoch;
+            internal readonly ulong Task;
+            internal readonly ulong State;
+            internal readonly long Operation;
+            internal readonly int Tid;
+            internal readonly uint Reserved;
+
+            internal OwnedFutexRoute(FiberTask task, ulong ticket, ulong allowed, long operation)
+            {
+                Ticket = ticket;
+                Allowed = allowed;
+                Preferred = task.LastVirtualCpu;
+                Rank = task.EffectiveRank;
+                Epoch = task.LifecycleEpoch;
+                Task = (ulong)(nuint)task.NativeState.DangerousGetHandle();
+                State = (ulong)(nuint)task.CPU.State;
+                Operation = operation;
+                Tid = task.TID;
+                Reserved = 0;
+            }
+        }
+
+        static LocalFutexDispatch()
+        {
+            if (Unsafe.SizeOf<OwnedFutexRoute>() != 64)
+                throw new InvalidOperationException("Unexpected native owned local futex route layout.");
+        }
 
         [DllImport(NativeKernel.Library)]
-        private static extern unsafe int fk_lanes_begin(NativeFutex table, Route* routes, nuint count, uint cpus);
+        private static extern unsafe int fk_lanes_begin_owned(NativeFutex table, NativeExitCoordinator coord,
+            OwnedFutexRoute* routes, nuint count, uint cpus);
         [DllImport(NativeKernel.Library)]
         private static extern void fk_lanes_end(NativeFutex table);
 
         private NativeFutex? _table;
-        private Route[] _routes = [];
+        private OwnedFutexRoute[] _routes = [];
         private FiberTask?[] _roots = [];
         private int _count;
 
         public unsafe bool Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
+            if (_table != null || _count != 0)
+                throw new InvalidOperationException("A local futex dispatch plan is already active.");
             if (owner._runQueue.Count != 0) return false;
             Process? process = null;
             ulong active = 0;
@@ -51,32 +88,48 @@ public partial class KernelScheduler
             var memory = process.Mem;
             var identity = memory.AddressSpaceIdentity;
             var tick = owner.CurrentTick;
-            foreach (var task in process.Threads)
+            try
             {
-                var ticket = task.LocalFutexTicket(tick);
-                if (ticket == 0) continue;
-                ulong allowed = active & task.AllowedCpus;
-                if (allowed == 0 ||
-                    !task.CPU.CanRunBorrowedSlice || task.CPU.CurrentMmuIdentityInternal != identity ||
-                    !ReferenceEquals(task.CPU.Owner, task) || !ReferenceEquals(task.CommonKernel, owner)) continue;
-                ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
-                if (_count == _roots.Length)
+                foreach (var task in process.Threads)
                 {
-                    var length = Math.Max(4, _count * 2);
-                    Array.Resize(ref _roots, length);
-                    Array.Resize(ref _routes, length);
+                    var ticket = task.LocalFutexTicket(tick, out var operation);
+                    if (ticket == 0 || operation <= 0) continue;
+                    ulong allowed = active & task.AllowedCpus;
+                    if (allowed == 0 ||
+                        !task.CPU.CanRunBorrowedSlice || task.CPU.CurrentMmuIdentityInternal != identity ||
+                        !ReferenceEquals(task.CPU.Owner, task) || !ReferenceEquals(task.CommonKernel, owner)) continue;
+                    ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
+                    var route = new OwnedFutexRoute(task, ticket, allowed, operation);
+                    if (_count == _roots.Length)
+                    {
+                        var length = Math.Max(4, _count * 2);
+                        Array.Resize(ref _roots, length);
+                        Array.Resize(ref _routes, length);
+                    }
+                    _routes[_count] = route;
+                    _roots[_count++] = task;
                 }
-                _roots[_count] = task;
-                _routes[_count++] = new Route(ticket, allowed, task.LastVirtualCpu, task.EffectiveRank);
-            }
 
-            if (_count == 0) return false;
-            var table = process.Syscalls.Futex.NativeTable;
-            fixed (Route* items = _routes)
-                if (fk_lanes_begin(table, items, (nuint)_count, (uint)slices.Length) != 1)
-                    throw new InvalidOperationException("Invalid local futex dispatch plan.");
-            _table = table;
-            return true;
+                if (_count == 0) return false;
+                var table = process.Syscalls.Futex.NativeTable;
+                fixed (OwnedFutexRoute* items = _routes)
+                    if (fk_lanes_begin_owned(table, owner._exit, items, (nuint)_count, (uint)slices.Length) != 1)
+                        throw new InvalidOperationException("Invalid local futex dispatch plan.");
+                _table = table;
+                return true;
+            }
+            catch
+            {
+                _table = null;
+                ClearRoots();
+                throw;
+            }
+        }
+
+        private void ClearRoots()
+        {
+            if (_count > 0) Array.Clear(_roots, 0, _count);
+            _count = 0;
         }
 
         internal bool HasPlan => _table != null && _count != 0;
@@ -96,8 +149,7 @@ public partial class KernelScheduler
             if (_table == null) return;
             fk_lanes_end(_table);
             _table = null;
-            Array.Clear(_roots, 0, _count);
-            _count = 0;
+            ClearRoots();
         }
     }
 

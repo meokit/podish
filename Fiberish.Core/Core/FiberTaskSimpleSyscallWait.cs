@@ -34,13 +34,13 @@ public partial class FiberTask
     // admission. Avoid turning a racing pair into serial handoffs on one
     // lane. Two tick boundaries guarantee at least one full tick asleep.
     private long _localFutexAfter;
-    internal ulong LocalFutexTicket(long tick)
+    internal ulong LocalFutexTicket(long tick, out long operation)
     {
         const uint wait = LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT;
         const uint waitBitset = LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT_BITSET;
+        operation = 0;
         if (tick < _localFutexAfter || _simpleSyscallWait is not { } source || !_handlingAsyncSyscall ||
-            PendingSyscall == null || !IsObservedSyscallWaiting(PendingSyscall.GetValueOrDefault()) ||
-            PendingWideSyscall != null ||
+            PendingSyscall == null || PendingWideSyscall != null ||
             Status != FiberTaskStatus.Waiting || ExecutionMode != TaskExecutionMode.WaitingAsyncSyscall ||
             IsReadyQueued || Exited || IsRetiring || Continuation != null || _hasPendingAsyncSyscallCompletion ||
             _pendingFilePage != null || _pendingFaultFromInterrupt || _hasDeferredSignalMaskRestore ||
@@ -48,7 +48,7 @@ public partial class FiberTask
             SyscallNr != X86SyscallNumbers.futex_time64 || SyscallArg2 is not (wait or waitBitset) ||
             ((PendingSignals | Process.PendingProcessSignals) & ~SignalMask) != 0)
             return 0;
-        return source.LocalTicket();
+        return source.LocalTicket(out operation);
     }
 
     // The CPU has already advanced beyond the successful WAIT. Do not let
@@ -438,16 +438,20 @@ public partial class FiberTask
         }
 
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
-        internal ulong LocalTicket()
+        internal ulong LocalTicket(out long operation)
         {
+            operation = 0;
             if (!_busy || Timer != null || _waiter is not { IsCompleted: false, PiTask: null,
                     CheckpointSupported: true, Key.Kind: FutexKeyKind.Private } waiter ||
+                waiter.Ticket == 0 ||
                 !ReferenceEquals(waiter.Key.Identity, task.Process.Mem) ||
-                task.PendingSyscall == null ||
-                !task.IsObservedSyscallWaiting(new ValueTask<int>(this, _source.Version)) ||
-                _operation is not { IsActive: true } operation || !task.AsyncScope.HasOnlyCheckpointOperation(operation) ||
+                _operation is not { IsActive: true } operationHandle ||
+                !task.AsyncScope.HasOnlyCheckpointOperation(operationHandle) ||
                 task.GetWaitReason(_token) != WakeReason.None)
                 return 0;
+            var parked = task.ParkedSyscallId(new ValueTask<int>(this, _source.Version));
+            if (parked <= 0) return 0;
+            operation = parked;
             return waiter.Ticket;
         }
 
