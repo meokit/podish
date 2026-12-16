@@ -341,8 +341,9 @@ struct Startup {
 }
 
 /// Compact copy of one initial primary lane's immutable early-switch inputs.
-/// Written by the owner before initial submit, consumed and cleared by that
-/// lane's worker on its next step, and never shared with sibling lanes.
+/// Written by the owner before initial submit, kept in that lane's cell across
+/// a pre-execution pending/pump yield, and taken by the owning worker only when
+/// its step is actually about to execute. Never shared with sibling lanes.
 #[derive(Clone, Copy)]
 struct EarlySwitchInput {
     leases: usize,
@@ -381,11 +382,15 @@ struct LaneResult {
 }
 
 // SAFETY: the owner writes `input` before submitting that lane's tracked job;
-// the owning worker takes and clears it at step start, then overwrites
-// `output` before publishing the tracked completion. The owner reads `output`
-// only after consuming that completion (the pool completion mutex provides the
-// release/acquire edge) and clears `input` only while no job is outstanding or
-// after terminal/start-failure drain. No lane touches a sibling's cell.
+// the owning worker leaves it in place across a pre-execution pending/pump
+// yield, takes and clears it only immediately before executing that step, then
+// overwrites `output` before publishing the tracked completion. A yielded job
+// blocks further submits on that lane, and every terminal path clears inputs:
+// begin clears before staging a new generation and again on start failure,
+// terminal advance and destroy drain clear before a new round or join, and
+// partial startup never stages an input. The owner reads `output` only after
+// consuming that completion (the pool completion mutex provides the
+// release/acquire edge). No lane touches a sibling's cell.
 unsafe impl Sync for LaneResult {}
 
 struct BrowserPoolCore {
@@ -825,11 +830,8 @@ fn try_early_switch(
 }
 
 fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> StepAction {
-    let early = take_early_input(core, lane);
     store_output(core, lane, LaneOutput::default());
-    let mut pending_seen = false;
     if step.resume.is_none() && core.pending(lane) {
-        pending_seen = true;
         let id = reserve_binding(core, lane);
         let armed = core.pump(lane, id);
         if armed < 0 {
@@ -878,6 +880,10 @@ fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> Ste
         }
         cancel_binding(id);
     }
+    // Consume the initial primary's early input only once this step is about
+    // to execute: a pre-execution pending/pump yield above retains it in the
+    // lane cell for the validated resumed step, which never pumps a second time.
+    let early = take_early_input(core, lane);
 
     let mut result = BrowserStepResult::default();
     let ok = core.execute_v2(lane, step.payload, &mut result);
@@ -892,9 +898,11 @@ fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> Ste
         early: None,
     };
     if let Some(input) = &early {
-        if !pending_seen && step.resume.is_none() {
-            output.early = try_early_switch(core, lane, step.payload, input, &mut output.primary);
-        }
+        // Both a direct initial step and a validated resumed initial primary
+        // may attempt the switch; try_early_switch re-checks live pending work
+        // and every eligibility/identity gate, so resolved notifications no
+        // longer inherit a stale veto while still-live work blocks the lease.
+        output.early = try_early_switch(core, lane, step.payload, input, &mut output.primary);
     }
     store_output(core, lane, output);
     match core

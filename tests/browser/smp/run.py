@@ -210,6 +210,21 @@ try {
     require(sum(mark == worker_owned_switch_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust worker owned ready switch evidence: {worker_owned_switch_marker}; "
             f"log={rust_thread_marks}")
+    worker_owned_async_marker = (
+        "[b34] browser worker owned ready switch async ok cases=resolved,pending resolved_pumps=1 "
+        "owner_followup=3,1 owner_pump=none"
+    )
+    require(sum(mark == worker_owned_async_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust worker owned async switch evidence: {worker_owned_async_marker}; "
+            f"log={rust_thread_marks}")
+    guest_owned_switch_marker = (
+        "[b34] browser guest owned ready switch ok claims=1 lane=0 cpu=1 primary_x0=50000 "
+        "primary_work=100000 candidate_tid=201 candidate_x0=7 candidate_pc=+8 candidate_service=1 "
+        "trace_lane=0 trace_tid=201 owner_pump=none"
+    )
+    require(sum(mark == guest_owned_switch_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust guest owned ready switch evidence: {guest_owned_switch_marker}; "
+            f"log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

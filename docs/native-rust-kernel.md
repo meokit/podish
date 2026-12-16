@@ -676,8 +676,11 @@ the owner calls `Advance` once to collect both results for that round.
 
 A [Browser worker](../Fiberish.Kernel/src/resident/browser.rs) can also
 run one owned ready lease in its initial job. All initial submissions
-must have succeeded. The primary must finish synchronously with a clean
-budget exit and no pending module work. The worker releases the lease
+must have succeeded. If [channel setup](../libfibercpu/src/browser_smp.cpp)
+delays the first guest instruction, the lane keeps its initial scheduling
+inputs until the worker resumes and starts execution. No lease is claimed
+while waiting. The primary must exhaust its budget cleanly, and the worker
+checks for pending modules again before claiming a task. It releases the lease
 lock before entering the candidate. The owner collects both results on
 one ticket, including during drain. If candidate entry fails, the owner
 keeps the primary work count and reports round failure.
@@ -686,6 +689,12 @@ The [Chrome probe](../tests/browser/smp/probe.cpp) uses controlled entry
 callbacks on real Wasm pthreads. Independent atomics identify the thread
 that enters each callback before the first `Advance`. The probe reads
 the borrowed work records only after terminal completion.
+
+A second test starts a fresh pool and runs two AArch64 guests with
+the interpreter. The primary executes only arithmetic and a branch.
+Before calling `Advance`, the test observes the service bit set by the
+leased guest's syscall. A single completion reports both workloads and
+attributes the stop to the leased task on physical lane 0, virtual CPU 1.
 
 The owner can submit another job on a completed lane while other lanes
 are still busy. A ready lease or a local futex wake
