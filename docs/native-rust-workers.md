@@ -797,6 +797,16 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 受控测试可直接借用 Rust 原子变量。生产接入还要保证映射在操作期间有效、所有别名使用一致的原子访问方式，并把缺页、权限错误和任务恢复交给同一个执行路径。
 
+### B34 生产任务和执行权的生命周期
+
+[生产任务](../Fiberish.Core/Core/NativeTask.cs)、[内存生命周期](../Fiberish.Core/Memory/MemoryLifetime.cs)和[退出协调器](../Fiberish.Core/Core/NativeExitCoordinator.cs)各有一个托管 `SafeHandle`。调度器已向生产协调器登记任务和任务组的代次。[受控会话](../Fiberish.Kernel/src/exit/controlled.rs)自行创建协调器和内存对象。把同一 TID 再登记到受控会话会产生两份执行状态。接入时应沿用生产协调器中的任务代次，把同一个 Rust 任务和内存生命周期对象交给 [`bind_ready`](../Fiberish.Kernel/src/exit/dispatch.rs)。
+
+[Native 派发](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs)准备请求并持有内存访问保护。[Rust CPU 池](../Fiberish.Kernel/src/resident/cpu.rs)借用任务指针直到本轮最后一次 `Advance` 返回。请求里的 CPU 状态、停止字、可变轮次记录和输出缓冲区各有独立的借用期限。让 Rust 持有任务引用只能延长该任务对象的存活时间。
+
+[浏览器派发](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs)还借用 futex 表和文件描述符表。[Rust 工作线程](../Fiberish.Kernel/src/resident/browser.rs)执行切片后，[浏览器入口](../libfibercpu/src/browser_smp.cpp)仍要求创建线程推进轮次。要取消这个依赖，需把引擎及其资源绑定到单次执行权，由 Rust 在工作线程结束执行时核对代次、归还资源并交付结果。
+
+[现有 guest 测试](../Fiberish.Tests/Core/GuestStopBoundaryTests.cs)扣住一次设备回复，验证同一通道及另一通道的任务都能前进。完整切换还需在停止托管服务消费、禁止调度线程调用 `Advance` 的条件下，让真实 guest 线程完成任务切换和私有 futex 往返。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
