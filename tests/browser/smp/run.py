@@ -191,6 +191,12 @@ try {
     )
     require(sum(mark == private_futex_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust private futex probe evidence: {private_futex_marker}; log={rust_thread_marks}")
+    private_requeue_marker = (
+        "[b34] browser rust private requeue ok compare=mismatch,match "
+        "source=quiet target=once timeout=original owner_pump=none"
+    )
+    require(sum(mark == private_requeue_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust private requeue probe evidence: {private_requeue_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

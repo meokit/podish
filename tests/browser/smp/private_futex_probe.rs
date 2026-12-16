@@ -24,6 +24,7 @@ const MASK: u64 = 0b01;
 const RANK_A: i32 = 120;
 const RANK_I: i32 = 10;
 const ADDRESS: u64 = 0x7b40_0000;
+const TARGET: u64 = ADDRESS + (1u64 << 32);
 const WORD: u32 = 0x1234_5678;
 const MASK_EMPTY: u32 = 1;
 const MASK_TIMED: u32 = 2;
@@ -47,6 +48,7 @@ struct Shared {
     group: DispatchGroup,
     a: DispatchTask,
     i: DispatchTask,
+    word: AtomicU32,
     ticket30: OnceLock<FutexWaitTicket>,
     owner: ThreadId,
     abort: AtomicU32,
@@ -124,7 +126,7 @@ fn worker0(s: &Shared) -> WorkerResult {
             .group
             .wait_private_futex(run, ADDRESS, WORD, MASK_EMPTY, None, || {
                 reads += 1;
-                let snapshot = WORD;
+                let snapshot = s.word.load(Acquire);
                 s.stage.store(STAGE_WAKE_REQUESTED, Release);
                 if let Err(error) = await_stage(s, STAGE_WAKE_DONE, "worker1 empty wake") {
                     let _ = read_error.get_or_insert(error);
@@ -151,7 +153,7 @@ fn worker0(s: &Shared) -> WorkerResult {
             .group
             .wait_private_futex(run, ADDRESS, WORD, MASK_TIMED, Some(DEADLINE_90), || {
                 timed_reads += 1;
-                Some(WORD)
+                Some(s.word.load(Acquire))
             })
             .map_err(|error| format!("timed wait 90: {error}"))?;
         check(timed_reads == 1, "timed 90 read once")?;
@@ -192,7 +194,7 @@ fn worker0(s: &Shared) -> WorkerResult {
             .group
             .wait_private_futex(run, ADDRESS, WORD, MASK_TIMED, Some(DEADLINE_30), || {
                 reads += 1;
-                Some(WORD)
+                Some(s.word.load(Acquire))
             })
             .map_err(|error| format!("timed wait 30: {error}"))?;
         check(reads == 1, "timed 30 read once")?;
@@ -267,13 +269,46 @@ fn worker1(s: &Shared) -> WorkerResult {
         s.session.next_deadline() == Some(DEADLINE_90),
         "nonmatching wake keeps 90",
     )?;
+    let wrong = WORD.wrapping_add(1);
     check(
-        s.group.wake_private_futex(ADDRESS, MASK_TIMED, 1, NOW) == Ok(1),
-        "matching wake one",
+        s.group
+            .requeue_private_futex(ADDRESS, TARGET, 0, 1, Some((&s.word, wrong)), NOW)
+            == Err(-11),
+        "compare requeue mismatch",
+    )?;
+    check(
+        s.group.wake_private_futex(TARGET, MASK_TIMED, 1, NOW) == Ok(0),
+        "mismatch target wake zero",
+    )?;
+    check(
+        s.session.next_deadline() == Some(DEADLINE_90),
+        "mismatch keeps 90",
+    )?;
+    check(
+        s.group
+            .requeue_private_futex(ADDRESS, TARGET, 0, 1, Some((&s.word, WORD)), NOW)
+            == Ok(1),
+        "compare requeue move one",
     )?;
     check(
         s.group.wake_private_futex(ADDRESS, MASK_TIMED, 1, NOW) == Ok(0),
-        "duplicate wake zero",
+        "source quiet after move",
+    )?;
+    check(
+        s.group.wake_private_futex(TARGET, MASK_EMPTY, 1, NOW) == Ok(0),
+        "nonmatching target wake zero",
+    )?;
+    check(
+        s.session.next_deadline() == Some(DEADLINE_90),
+        "target nonmatching keeps 90",
+    )?;
+    check(
+        s.group.wake_private_futex(TARGET, MASK_TIMED, 1, NOW) == Ok(1),
+        "target matching wake one",
+    )?;
+    check(
+        s.group.wake_private_futex(TARGET, MASK_TIMED, 1, NOW) == Ok(0),
+        "target duplicate wake zero",
     )?;
     check(
         s.session.next_deadline().is_none(),
@@ -285,6 +320,16 @@ fn worker1(s: &Shared) -> WorkerResult {
     check(
         s.session.next_deadline() == Some(DEADLINE_30),
         "deadline 30 after retirement",
+    )?;
+    check(
+        s.group
+            .requeue_private_futex(ADDRESS, TARGET, 0, 1, None, NOW)
+            == Ok(1),
+        "unconditional requeue move one",
+    )?;
+    check(
+        s.session.next_deadline() == Some(DEADLINE_30),
+        "requeue keeps 30",
     )?;
     check(s.session.advance_deadlines(29) == 0, "advance 29 quiet")?;
     check(
@@ -301,7 +346,11 @@ fn worker1(s: &Shared) -> WorkerResult {
     )?;
     check(
         s.group.wake_private_futex(ADDRESS, MASK_TIMED, 1, NOW) == Ok(0),
-        "late matching wake zero",
+        "late source wake zero",
+    )?;
+    check(
+        s.group.wake_private_futex(TARGET, MASK_TIMED, 1, NOW) == Ok(0),
+        "late target wake zero",
     )?;
     let ticket30 = *s
         .ticket30
@@ -344,6 +393,7 @@ fn run_probe() -> Res<()> {
         group,
         a,
         i,
+        word: AtomicU32::new(WORD),
         ticket30: OnceLock::new(),
         owner: std::thread::current().id(),
         abort: AtomicU32::new(0),
@@ -365,6 +415,10 @@ fn run_probe() -> Res<()> {
         check(
             shared.group.wake_private_futex(ADDRESS, MASK_TIMED, 1, NOW) == Ok(0),
             "leftover futex waiter",
+        )?;
+        check(
+            shared.group.wake_private_futex(TARGET, MASK_TIMED, 1, NOW) == Ok(0),
+            "leftover futex waiter target",
         )?;
         check(shared.group.close() && !shared.group.close(), "group close")
     };
@@ -431,6 +485,9 @@ pub(super) fn run() -> Res<()> {
     run_probe()?;
     println!(
         "[b34] browser rust private futex ok workers=distinct retry=once masked=quiet wake=once timeout=once owner_pump=none"
+    );
+    println!(
+        "[b34] browser rust private requeue ok compare=mismatch,match source=quiet target=once timeout=original owner_pump=none"
     );
     Ok(())
 }

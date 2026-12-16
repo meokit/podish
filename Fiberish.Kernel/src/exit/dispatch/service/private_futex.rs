@@ -3,11 +3,14 @@
 //!
 //! A wait binds the live group epoch and full aligned address to one exact
 //! task async operation. The queue stores only the exact `TaskKey`; the shared
-//! operation id also names the optional single wheel timer, so the dispatch
-//! entry keeps one `ServiceLinkTicket::Futex` link without extra per-waiter
-//! state. Reads run outside every lock and without a provisional operation.
-//! Wake, interrupt, expiry and cleanup remove the opposite registration under
-//! the same coordinator lock before publishing a result, so exactly one wins.
+//! operation id also names the optional single wheel timer and remains the
+//! wait's identity across requeues, so the dispatch entry keeps one
+//! `ServiceLinkTicket::Futex` link without extra per-waiter state. Only the
+//! wait read callback runs outside the lock and without a provisional
+//! operation; requeue comparisons are atomic loads inside the coordinator
+//! lock. Wake, requeue, interrupt, expiry and cleanup remove the opposite
+//! registration under the same lock before publishing a result, so exactly
+//! one wins; only the woken subset loses timers.
 
 use super::super::Entry;
 use super::{
@@ -17,7 +20,9 @@ use crate::exit::{ExitCoordinator, State, TaskKey};
 use crate::futex::Key;
 use crate::resident::execution::RunTicket;
 use crate::task::fk_task_async_take;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+const OVERFLOW: i32 = -75;
 const FAULT: i32 = -14;
 const AGAIN: i32 = -11;
 const INTERRUPTED: i32 = -4;
@@ -30,23 +35,20 @@ const RESULT_INTERRUPTED: i64 = INTERRUPTED as i64;
 pub enum FutexWait {
     /// The word matched but the session-wide wait epoch advanced before
     /// enrollment. Re-read and retry; no wait or task state changed. Any
-    /// positive valid wake in this session advances that epoch, including on
-    /// another address or with no match, so this retry is conservative.
+    /// positive valid wake, or requeue with positive `moves` to a distinct key
+    /// in this session (even an empty source), advances that epoch, including
+    /// on another address or with no match, so this retry is conservative.
     Retry,
     /// Enrolled in the private futex queue. Return `Disposition::Park` and
     /// consume the result with `DispatchSession::take_futex_result`.
     Waiting(FutexWaitTicket),
 }
 
-/// Opaque ticket naming one exact pending controlled private futex wait. It
-/// binds the controlled group-epoch/address key and the task's global async
-/// operation, so stale, foreign and unrelated-session handles never alias a
-/// live wait.
+/// Opaque, globally unique pending private futex wait ticket. Its id is the
+/// task's global async operation, so stale, foreign and unrelated-session
+/// handles never alias a live wait and repeated requeues keep the ticket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FutexWaitTicket {
-    pub(super) key: Key,
-    pub(super) operation: i64,
-}
+pub struct FutexWaitTicket(pub(super) i64);
 
 /// Internal argument bundle for one controlled private futex compare-and-wait.
 pub(crate) struct WaitArgs {
@@ -57,6 +59,18 @@ pub(crate) struct WaitArgs {
     pub(crate) expected: u32,
     pub(crate) mask: u32,
     pub(crate) deadline: Option<i64>,
+}
+
+/// Internal argument bundle for one controlled private futex requeue.
+pub(crate) struct RequeueArgs<'a> {
+    pub(crate) tgid: i32,
+    pub(crate) group_epoch: u64,
+    pub(crate) source: u64,
+    pub(crate) target: u64,
+    pub(crate) wake: i32,
+    pub(crate) moves: i32,
+    pub(crate) compare: Option<(&'a AtomicU32, u32)>,
+    pub(crate) now: i64,
 }
 
 fn task_in_group(state: &State, tgid: i32, group_epoch: u64, key: TaskKey) -> bool {
@@ -122,10 +136,7 @@ fn finish_wait(
     let ticket = submit_link(
         entry,
         |operation| {
-            let ticket = FutexWaitTicket {
-                key: futex_key,
-                operation,
-            };
+            let ticket = FutexWaitTicket(operation);
             if !service
                 .futexes
                 .insert_masked(futex_key, operation, args.mask, key)
@@ -143,6 +154,21 @@ fn finish_wait(
         ServiceLinkTicket::Futex,
     )?;
     Ok(FutexWait::Waiting(ticket))
+}
+
+/// Remove the timers of one woken batch in a single deadline mutation, then
+/// publish `Ok(())` for each woken task. Caller holds the coordinator lock.
+fn publish_woken(state: &mut State, woken: Vec<(i64, TaskKey)>, now: i64) {
+    state
+        .dispatch
+        .as_deref_mut()
+        .expect("woken batch requires dispatch")
+        .service
+        .deadlines
+        .remove_timers(&woken);
+    for (operation, key) in woken {
+        publish_and_wake(state, key, operation, RESULT_OK, now);
+    }
 }
 
 impl ExitCoordinator {
@@ -184,18 +210,48 @@ impl ExitCoordinator {
             return Ok(0);
         }
         let key = Key::private(group_epoch, address);
-        let woken = {
-            let Some(dispatch) = state.dispatch.as_deref_mut() else {
-                return Ok(0);
-            };
-            let woken = dispatch.service.futexes.wake(key, mask, count);
-            dispatch.service.deadlines.remove_timers(&woken);
-            woken
+        let Some(dispatch) = state.dispatch.as_deref_mut() else {
+            return Ok(0);
         };
+        let woken = dispatch.service.futexes.wake(key, mask, count);
         let total = woken.len();
-        for (operation, task_key) in woken {
-            publish_and_wake(&mut state, task_key, operation, RESULT_OK, now);
+        publish_woken(&mut state, woken, now);
+        Ok(total)
+    }
+
+    pub(crate) fn requeue_private_futex(&self, args: RequeueArgs<'_>) -> Result<usize, i32> {
+        if args.source & 3 != 0
+            || args.target & 3 != 0
+            || args.target == 0
+            || args.wake < 0
+            || args.moves < 0
+        {
+            return Err(INVALID);
         }
+        let mut state = self.lock();
+        if !group_live(&state, args.tgid, args.group_epoch) {
+            return Err(INVALID);
+        }
+        if let Some((word, expected)) = args.compare {
+            // Single SeqCst load under the coordinator lock immediately before
+            // the queue operation; the caller supplies the stable controlled
+            // word and no copy callback or guest pointer runs here.
+            if word.load(Ordering::SeqCst) != expected {
+                return Err(AGAIN);
+            }
+        }
+        let source = Key::private(args.group_epoch, args.source);
+        let target = Key::private(args.group_epoch, args.target);
+        let Some(dispatch) = state.dispatch.as_deref_mut() else {
+            return Ok(0);
+        };
+        let batch = dispatch
+            .service
+            .futexes
+            .requeue(source, target, args.wake, args.moves)
+            .ok_or(OVERFLOW)?;
+        let total = batch.woken.len() + batch.moved;
+        publish_woken(&mut state, batch.woken, args.now);
         Ok(total)
     }
 
@@ -205,17 +261,13 @@ impl ExitCoordinator {
             let Some(dispatch) = state.dispatch.as_deref_mut() else {
                 return false;
             };
-            let Some(key) = dispatch
-                .service
-                .futexes
-                .remove(ticket.key, ticket.operation)
-            else {
+            let Some(key) = dispatch.service.futexes.remove_operation(ticket.0) else {
                 return false;
             };
-            dispatch.service.deadlines.remove_pending(ticket.operation);
+            dispatch.service.deadlines.remove_pending(ticket.0);
             key
         };
-        publish_and_wake(&mut state, key, ticket.operation, RESULT_INTERRUPTED, now);
+        publish_and_wake(&mut state, key, ticket.0, RESULT_INTERRUPTED, now);
         true
     }
 
@@ -237,7 +289,7 @@ impl ExitCoordinator {
         let ServiceLinkTicket::Futex(ticket) = link.ticket else {
             return None;
         };
-        if ticket.operation != link.operation {
+        if ticket.0 != link.operation {
             return None;
         }
         let mut stored = 0i64;

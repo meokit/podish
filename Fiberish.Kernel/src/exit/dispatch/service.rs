@@ -182,7 +182,7 @@ pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
                 service.deadlines.remove_pending(link.operation);
             }
             ServiceLinkTicket::Futex(ticket) => {
-                let _ = service.futexes.remove(ticket.key, link.operation);
+                let _ = service.futexes.remove_operation(ticket.0);
                 service.deadlines.remove_pending(link.operation);
             }
             ServiceLinkTicket::Binder(_) | ServiceLinkTicket::Pi(_) => {}

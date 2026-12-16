@@ -324,9 +324,9 @@ impl ExitCoordinator {
                         RESULT_EXPIRED
                     }
                     ServiceLinkTicket::Futex(ticket) => {
-                        assert_eq!(ticket.operation, operation, "expired futex operation");
+                        assert_eq!(ticket.0, operation, "expired futex operation");
                         assert_eq!(
-                            dispatch.service.futexes.remove(ticket.key, operation),
+                            dispatch.service.futexes.remove_operation(operation),
                             Some(key)
                         );
                         i64::from(TIMED_OUT)

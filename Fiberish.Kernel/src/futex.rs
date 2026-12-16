@@ -173,6 +173,38 @@ impl State {
         })
     }
 
+    fn move_first(
+        &mut self,
+        mut other: Option<&mut Self>,
+        source: Key,
+        target: Key,
+        limit: i32,
+        mut on_move: impl FnMut(Ticket),
+    ) -> (i32, bool, bool) {
+        // Both call paths exclude reserved lane nodes and keep the same
+        // ticket, mask and owner_only across the move.
+        debug_assert_ne!(source, target);
+        let mut moved = 0;
+        let mut drained = false;
+        let mut created = false;
+        while moved < limit {
+            let id = self.first(source);
+            if id == 0 {
+                break;
+            }
+            let node = &self.nodes[&id];
+            let (mask, owner_only) = (node.mask, node.owner_only);
+            drained |= self.remove(source, id).unwrap();
+            created |= other
+                .as_deref_mut()
+                .unwrap_or(self)
+                .enqueue(target, id, mask, owner_only);
+            on_move(id);
+            moved += 1;
+        }
+        (moved, drained, created)
+    }
+
     fn count(&self, key: Key) -> i32 {
         self.queues.get(&key).map_or(0, |q| q.count)
     }
@@ -255,22 +287,13 @@ impl State {
             if let Some(dest) = other.as_deref_mut() {
                 dest.invalidate();
             }
-            while batch.second < r.second {
-                let id = self.first(r.source);
-                if id == 0 {
-                    break;
-                }
-                let node = &self.nodes[&id];
-                let (mask, owner_only) = (node.mask, node.owner_only);
-                batch.drained |= self.remove(r.source, id).unwrap() as i32;
-                batch.target_created |= other
-                    .as_deref_mut()
-                    .unwrap_or(self)
-                    .enqueue(r.target, id, mask, owner_only)
-                    as i32;
-                *output.next().unwrap() = id;
-                batch.second += 1;
-            }
+            let (moved, drained, created) =
+                self.move_first(other, r.source, r.target, r.second, |id| {
+                    *output.next().unwrap() = id;
+                });
+            batch.second = moved;
+            batch.drained |= drained as i32;
+            batch.target_created |= created as i32;
         }
         batch
     }
@@ -286,6 +309,11 @@ pub(crate) struct WaitQueue<T, const PI: bool = false> {
 }
 
 pub(crate) type PiQueue<T> = WaitQueue<T, true>;
+
+pub(crate) struct RequeueBatch<T> {
+    pub(crate) woken: Vec<(i64, T)>,
+    pub(crate) moved: usize,
+}
 
 impl<T, const PI: bool> Default for WaitQueue<T, PI> {
     fn default() -> Self {
@@ -390,6 +418,51 @@ impl<T> WaitQueue<T, false> {
             woken.push((completion.ticket as i64, value));
         });
         woken
+    }
+
+    pub(crate) fn remove_operation(&mut self, operation: i64) -> Option<T> {
+        if operation <= 0 {
+            return None;
+        }
+        let key = self.state.nodes.get(&(operation as Ticket))?.key;
+        self.remove(key, operation)
+    }
+
+    pub(crate) fn requeue(
+        &mut self,
+        source: Key,
+        target: Key,
+        wake: i32,
+        moves: i32,
+    ) -> Option<RequeueBatch<T>> {
+        if wake < 0 || moves < 0 {
+            return None;
+        }
+        let moves_limit = if source == target {
+            0
+        } else {
+            let available = self.state.count(source);
+            let after_wake = available - wake.min(available);
+            let actual = moves.min(after_wake);
+            let target_count = self.state.count(target);
+            if actual > i32::MAX - target_count {
+                return None;
+            }
+            actual
+        };
+        let woken = self.wake(source, u32::MAX, wake);
+        if wake == 0 && source != target && moves > 0 {
+            self.state.invalidate();
+        }
+        let moved = if moves_limit > 0 {
+            let (moved, _, _) = self
+                .state
+                .move_first(None, source, target, moves_limit, |_| {});
+            moved as usize
+        } else {
+            0
+        };
+        Some(RequeueBatch { woken, moved })
     }
 }
 
@@ -1236,5 +1309,228 @@ mod tests {
         assert!(!q.is_empty());
         assert_eq!(q.remove(A, 12), Some(1));
         assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    fn insert_masked_three(q: &mut WaitQueue<u8>) {
+        for (operation, value) in [(10, 1), (20, 2), (30, 3)] {
+            assert!(q.insert_masked(A, operation, 1, value));
+        }
+    }
+
+    #[test]
+    fn wait_queue_requeue_preserves_masks_order_values_and_target_prefix() {
+        #[derive(Debug, PartialEq)]
+        struct NoDefault(u8);
+        let mut q: WaitQueue<NoDefault> = WaitQueue::default();
+        for (operation, mask, value) in [(10, 1, 10), (20, 2, 20), (30, 4, 30), (40, 8, 40)] {
+            assert!(q.insert_masked(A, operation, mask, NoDefault(value)));
+        }
+        assert!(q.insert_masked(B, 5, 16, NoDefault(50)));
+        let epoch = q.epoch();
+        let batch = q.requeue(A, B, 1, 2).unwrap();
+        assert_eq!(batch.woken, [(10, NoDefault(10))]);
+        assert_eq!(batch.moved, 2);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [40]);
+        assert_eq!(q.state.iter(B).collect::<Vec<_>>(), [5, 20, 30]);
+        assert_eq!(q.state.nodes[&20].key, B);
+        assert_eq!(q.state.nodes[&20].mask, 2);
+        assert_eq!(q.state.nodes[&30].key, B);
+        assert_eq!(q.state.nodes[&30].mask, 4);
+        assert_eq!(q.state.nodes[&40].key, A);
+        assert_eq!(q.state.nodes[&40].mask, 8);
+        assert_eq!(q.state.nodes[&5].mask, 16);
+        assert_eq!(q.values.len(), 4);
+        assert!(!q.values.contains_key(&10));
+        assert_eq!(q.values[&20], NoDefault(20));
+        assert_eq!(q.values[&40], NoDefault(40));
+        assert_eq!(q.wake(B, 4, 1), [(30, NoDefault(30))]);
+        assert_eq!(q.state.iter(B).collect::<Vec<_>>(), [5, 20]);
+    }
+
+    #[test]
+    fn wait_queue_requeue_repeats_moves_and_remove_operation_uses_current_key() {
+        let mut q: WaitQueue<u16> = WaitQueue::default();
+        assert!(q.insert_masked(A, 10, 1, 100));
+        assert!(q.insert_masked(A, 20, 2, 200));
+        assert!(q.insert_masked(A, 30, 4, 300));
+        let first = q.requeue(A, B, 0, 2).unwrap();
+        assert_eq!((first.woken.len(), first.moved), (0, 2));
+        assert_eq!(q.state.iter(B).collect::<Vec<_>>(), [10, 20]);
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [30]);
+        assert_eq!(q.remove_operation(10), Some(100));
+        assert_eq!(q.remove_operation(10), None);
+        let second = q.requeue(B, A, 0, 1).unwrap();
+        assert_eq!((second.woken.len(), second.moved), (0, 1));
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [30, 20]);
+        assert_eq!(q.state.iter(B).count(), 0);
+        assert!(!q.state.queues.contains_key(&B));
+        assert_eq!(q.remove_operation(20), Some(200));
+        assert_eq!(q.remove_operation(30), Some(300));
+        assert_eq!(
+            (
+                q.remove_operation(0),
+                q.remove_operation(-1),
+                q.remove_operation(999)
+            ),
+            (None, None, None)
+        );
+        assert!(
+            q.state.queues.is_empty()
+                && q.state.nodes.is_empty()
+                && q.values.is_empty()
+                && q.is_empty()
+        );
+    }
+
+    #[test]
+    fn wait_queue_requeue_rejects_negative_counts_before_mutation() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        assert!(q.insert_masked(A, 10, 1, 7));
+        let epoch = q.epoch();
+        for (source, target, wake, moves) in [
+            (A, B, -1, 1),
+            (A, B, 1, -1),
+            (A, B, i32::MIN, i32::MIN),
+            (A, A, -1, 0),
+            (A, A, 0, -1),
+        ] {
+            assert!(q.requeue(source, target, wake, moves).is_none());
+        }
+        assert_eq!(q.epoch(), epoch);
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [10]);
+        assert_eq!(q.values.len(), 1);
+        assert!(!q.state.queues.contains_key(&B));
+    }
+
+    #[test]
+    fn wait_queue_requeue_same_key_wakes_only_and_move_only_is_inert() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        insert_masked_three(&mut q);
+        let epoch = q.epoch();
+        let inert = q.requeue(A, A, 0, 5).unwrap();
+        assert!(inert.woken.is_empty());
+        assert_eq!(inert.moved, 0);
+        assert_eq!(q.epoch(), epoch);
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [10, 20, 30]);
+        let batch = q.requeue(A, A, 1, 5).unwrap();
+        assert_eq!(batch.woken, vec![(10, 1)]);
+        assert_eq!(batch.moved, 0);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [20, 30]);
+        assert_eq!(q.len(A), 2);
+        assert_eq!(q.state.queues.len(), 1);
+    }
+
+    #[test]
+    fn wait_queue_requeue_respects_i32_max_limits() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        insert_masked_three(&mut q);
+        let batch = q.requeue(A, B, i32::MAX, i32::MAX).unwrap();
+        assert_eq!(batch.woken, [(10, 1), (20, 2), (30, 3)]);
+        assert_eq!(batch.moved, 0);
+        assert!(q.state.queues.is_empty() && q.state.nodes.is_empty() && q.values.is_empty());
+        insert_masked_three(&mut q);
+        let batch = q.requeue(A, B, 0, i32::MAX).unwrap();
+        assert!(batch.woken.is_empty());
+        assert_eq!(batch.moved, 3);
+        assert_eq!(q.state.iter(B).collect::<Vec<_>>(), [10, 20, 30]);
+        assert!(!q.state.queues.contains_key(&A));
+        assert_eq!(q.values.len(), 3);
+    }
+
+    #[test]
+    fn wait_queue_requeue_rejects_capacity_overflow_before_any_mutation() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        insert_masked_three(&mut q);
+        q.state.queues.insert(
+            B,
+            Queue {
+                count: i32::MAX,
+                ..Queue::default()
+            },
+        );
+        let epoch = q.epoch();
+        assert!(q.requeue(A, B, 1, 1).is_none());
+        assert_eq!(q.epoch(), epoch);
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [10, 20, 30]);
+        assert_eq!(
+            (q.len(A), q.len(B), q.values.len()),
+            (3, i32::MAX as usize, 3)
+        );
+        q.state.queues.get_mut(&B).unwrap().count = i32::MAX - 1;
+        let batch = q.requeue(A, B, 1, 1).unwrap();
+        assert_eq!(batch.woken, [(10, 1)]);
+        assert_eq!(batch.moved, 1);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(q.state.queues[&B].count, i32::MAX);
+        assert_eq!(q.state.iter(B).collect::<Vec<_>>(), [20]);
+        assert_eq!(q.state.iter(A).collect::<Vec<_>>(), [30]);
+        assert_eq!(q.values.len(), 2);
+        let epoch = q.epoch();
+        let batch = q.requeue(A, B, 1, 1).unwrap();
+        assert_eq!(batch.woken, [(30, 3)]);
+        assert_eq!(batch.moved, 0);
+        assert_eq!(q.epoch(), epoch.wrapping_add(1));
+        assert_eq!(q.state.iter(B).collect::<Vec<_>>(), [20]);
+        assert!(!q.state.queues.contains_key(&A));
+        assert_eq!(q.values.len(), 1);
+    }
+
+    #[test]
+    fn wait_queue_requeue_invalidates_epoch_once_for_positive_activity_only() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        let initial = q.epoch();
+        for (source, target, wake, moves) in [(A, B, 0, 0), (A, A, 0, 5), (A, A, 0, 0)] {
+            let batch = q.requeue(source, target, wake, moves).unwrap();
+            assert!(batch.woken.is_empty());
+            assert_eq!(batch.moved, 0);
+        }
+        assert_eq!(q.epoch(), initial);
+        let cases = [(A, B, 0, 1), (A, B, 1, 0), (A, A, 1, 5), (A, B, 1, 1)];
+        for (index, (source, target, wake, moves)) in cases.into_iter().enumerate() {
+            let batch = q.requeue(source, target, wake, moves).unwrap();
+            assert!(batch.woken.is_empty());
+            assert_eq!(batch.moved, 0);
+            assert_eq!(q.epoch(), initial.wrapping_add(index as u64 + 1));
+        }
+        assert!(q.state.queues.is_empty() && q.state.nodes.is_empty() && q.values.is_empty());
+    }
+
+    #[test]
+    fn select_mixed_wake_and_move_preserves_owner_only_across_states() {
+        let mut source = State::default();
+        let mut target = State::default();
+        source.enqueue(A, 10, 1, false);
+        source.enqueue(A, 20, 2, true);
+        source.enqueue(A, 30, 4, false);
+        let mut ids = [0; 3];
+        let batch = source.select(Some(&mut target), request(A, B, 1, 1, 2), &mut ids);
+        assert_eq!(ids, [10, 20, 30]);
+        assert_eq!(
+            (
+                batch.first,
+                batch.second,
+                batch.drained,
+                batch.target_created
+            ),
+            (1, 2, 1, 1)
+        );
+        assert_eq!((source.epoch, target.epoch), (1, 1));
+        assert!(source.queues.is_empty() && source.nodes.is_empty());
+        assert_eq!(target.iter(B).collect::<Vec<_>>(), [20, 30]);
+        assert_eq!(target.nodes[&20].key, B);
+        assert_eq!(target.nodes[&20].mask, 2);
+        assert!(target.nodes[&20].owner_only);
+        assert_eq!(target.nodes[&30].key, B);
+        assert_eq!(target.nodes[&30].mask, 4);
+        assert!(!target.nodes[&30].owner_only);
+        assert_eq!(
+            (target.queues[&B].count, target.queues[&B].owner_only),
+            (2, 1)
+        );
+        assert_eq!(target.remove(B, 20), Some(false));
+        assert_eq!(target.remove(B, 30), Some(true));
+        assert!(target.queues.is_empty() && target.nodes.is_empty());
     }
 }

@@ -15,14 +15,16 @@ use crate::exit::dispatch::service::deadline::{
     self, DeadlineResult, DeadlineTicket, DeadlineWait,
 };
 use crate::exit::dispatch::service::pi::{self, DispatchPiFutex};
-use crate::exit::dispatch::service::private_futex::{FutexWait, FutexWaitTicket, WaitArgs};
+use crate::exit::dispatch::service::private_futex::{
+    FutexWait, FutexWaitTicket, RequeueArgs, WaitArgs,
+};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
 use crate::resident::execution::{InterruptReason, InterruptReceipt, InterruptSet, RunTicket};
 use crate::scheduler::ReadySpec;
 use crate::task::{fk_process_write, Process, Task};
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU32};
 use std::sync::{Arc, Weak};
 
 fn create_group_locked(coordinator: &ExitCoordinator, tgid: i32) -> Option<u64> {
@@ -322,12 +324,13 @@ impl DispatchSession {
 
     /// Interrupt one exact pending private futex wait with `Err(-4)` and
     /// wake its task with ready timestamp `now`. Only a ticket still queued
-    /// for its exact session/group/address/operation is pending; stale,
-    /// foreign, already-published and wrong-typed tickets return false without
-    /// side effects. The wait queue entry and any linked wheel timer are both
-    /// unlinked before publication, so wake, interrupt, deadline expiry and
-    /// cleanup cannot both win. `now` is a ready timestamp only: this never
-    /// advances the deadline watermark or session clock.
+    /// under its exact session/group/operation is pending, including after any
+    /// number of requeues; stale, foreign, already-published and wrong-typed
+    /// tickets return false without side effects. The wait queue entry at its
+    /// current key and any linked wheel timer are unlinked before publication,
+    /// so wake, interrupt, deadline expiry and cleanup cannot both win. `now`
+    /// is a ready timestamp only: this never advances the deadline watermark
+    /// or session clock.
     pub fn interrupt_futex(&self, ticket: FutexWaitTicket, now: i64) -> bool {
         self.coordinator.interrupt_futex(ticket, now)
     }
@@ -397,19 +400,21 @@ impl DispatchGroup {
     /// stale `-22`, occupied slot `-16`, `None` `-14`, mismatch `-11`. A
     /// matching word whose snapshot of the session-wide wait epoch changed
     /// returns `Retry` with no state change and no automatic retry; every
-    /// positive valid wake in the session advances that epoch even on another
-    /// key or with no match, so other-key wakes conservatively force `Retry`.
+    /// positive valid wake, or requeue with positive `moves` to a distinct key
+    /// in this session (even an empty source), advances that epoch even on
+    /// another key or with no match, so other-key activity conservatively
+    /// forces `Retry`.
     ///
     /// With a stable epoch, `Some(deadline)` is an absolute timestamp and a
     /// deadline at or before the session watermark returns `-110` without a
     /// wait; `None` registers no timer (an untimed wake or interrupt still
     /// probes the shared wheel by operation but has no timer entry). The
     /// watermark starts at zero and moves only in `advance_deadlines`; wake,
-    /// interrupt and `run_ready` never advance it. Otherwise the task joins
-    /// the FIFO queue with one global operation id and optional single timer,
-    /// notifying `arm_deadline_wait` when the minimum changes. Pending waits
-    /// force `Park`, reject external wake, and force `Requeue` after early
-    /// publication unless the result was taken inline.
+    /// interrupt, requeue and `run_ready` never advance it. Otherwise the task
+    /// joins the FIFO queue with one global operation id and optional single
+    /// timer, notifying `arm_deadline_wait` when the minimum changes. Pending
+    /// waits force `Park`, reject external wake, and force `Requeue` after
+    /// early publication unless the result was taken inline.
     pub fn wait_private_futex(
         &self,
         run: RunTicket,
@@ -439,7 +444,8 @@ impl DispatchGroup {
     /// `count` -> `-22`; `count == 0` -> `Ok(0)` without touching state or
     /// epoch. A positive valid wake advances the session-wide wait epoch even
     /// with no matches or waiters, conservatively forcing concurrent
-    /// compare-and-waits on other keys to `Retry`.
+    /// compare-and-waits on other keys to `Retry`, as does a requeue with
+    /// positive `moves` to a distinct key (even an empty source).
     ///
     /// Selected waiters' timers are removed first in one deadline batch, then
     /// `Ok(())` is published and the number woken returned. `now` is only the
@@ -455,6 +461,42 @@ impl DispatchGroup {
     ) -> Result<usize, i32> {
         self.coordinator
             .wake_private_futex(self.tgid, self.epoch, address, mask, count, now)
+    }
+
+    /// Requeue waiters between two 4-byte-aligned addresses of this live group.
+    /// Invalid/closed group, unaligned address, zero `target` or negative counts
+    /// -> `-22` before `compare`; mismatch -> `-11` even for zero counts or an
+    /// empty queue; destination count overflow -> `-75` before any mutation;
+    /// errors leave queue, timers and epoch intact. `compare` performs one
+    /// `SeqCst` load of the caller-supplied stable controlled word under the
+    /// coordinator lock before the queue operation (`None` unconditional).
+    ///
+    /// Wakes up to `wake` oldest source waiters regardless of mask, then moves
+    /// up to `moves` next to target's tail preserving FIFO, masks, deadlines
+    /// and tickets; returns woken plus moved. Woken tasks publish `Ok(())` and
+    /// lose timers in one batch; moved waits stay parked under the original
+    /// ticket. A positive wake or positive distinct-key move request advances
+    /// the session wait epoch even with an empty source; same-key move-only and
+    /// `(0, 0)` are inert. `now` only stamps ready; no clock/watermark advance.
+    pub fn requeue_private_futex(
+        &self,
+        source: u64,
+        target: u64,
+        wake: i32,
+        moves: i32,
+        compare: Option<(&AtomicU32, u32)>,
+        now: i64,
+    ) -> Result<usize, i32> {
+        self.coordinator.requeue_private_futex(RequeueArgs {
+            tgid: self.tgid,
+            group_epoch: self.epoch,
+            source,
+            target,
+            wake,
+            moves,
+            compare,
+            now,
+        })
     }
 
     /// Freeze admission for this exact group's memory lifetime. The pause owns

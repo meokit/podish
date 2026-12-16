@@ -1207,3 +1207,9 @@ mod private_futex_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod private_futex_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod private_requeue_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod private_requeue_races;
