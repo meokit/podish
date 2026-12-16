@@ -104,13 +104,22 @@ impl Task {
     }
 }
 
+// Each handle owns one Arc strong reference to the Task; the raw pointer
+// points at the Task payload, so the ABI pointer and layout are unchanged.
 #[no_mangle]
 pub extern "C" fn fk_task_new(process: &Process, tid: i32) -> *mut Task {
-    Box::into_raw(Box::new(Task::new(process, tid)))
+    Arc::into_raw(Arc::new(Task::new(process, tid))).cast_mut()
 }
+/// # Safety
+/// `ptr` must be a live pointer returned by `fk_task_new` (or an equivalent
+/// `Arc::into_raw`) that owns one strong reference not yet released. After
+/// this call the pointer is invalid for the caller; other Arc owners keep the
+/// Task allocation live.
 #[no_mangle]
 pub unsafe extern "C" fn fk_task_drop(ptr: *mut Task) {
-    drop(Box::from_raw(ptr));
+    // SAFETY: contract above; from_raw reclaims exactly the one strong
+    // reference created by fk_task_new without requiring exclusive ownership.
+    drop(unsafe { Arc::from_raw(ptr) });
 }
 
 #[no_mangle]
@@ -453,7 +462,7 @@ mod tests {
     #[test]
     fn owner_claim_requires_dequeue_and_cannot_revive_retired_tasks() {
         use crate::scheduler::{fk_ready_pop, fk_ready_push, ReadyQueue};
-        let task = unsafe { Box::from_raw(fk_task_new(&Process::default(), 9)) };
+        let task = unsafe { Arc::from_raw(fk_task_new(&Process::default(), 9)) };
         let mut queue = ReadyQueue::default();
         assert_eq!(fk_ready_push(&mut queue, &task), 0);
         assert_eq!(fk_task_claim_ready(&task), 0);
@@ -484,7 +493,7 @@ mod tests {
     fn late_wake_cannot_win_next_wait() {
         let process = Process::default();
         fk_process_write(&process, 0, 11);
-        let task = unsafe { Box::from_raw(fk_task_new(&process, 12)) };
+        let task = unsafe { Arc::from_raw(fk_task_new(&process, 12)) };
         drop(process);
         assert_eq!(fk_task_identity(&task, 0), 11);
         let id = fk_wait_begin(&task);
@@ -512,7 +521,8 @@ mod tests {
         let process = Process::default();
         assert_eq!(fk_process_write(&process, 0, 55), 0);
         let direct = Arc::new(Task::new(&process, 12));
-        let ffi = unsafe { Box::from_raw(fk_task_new(&process, 12)) };
+        let ffi = unsafe { Arc::from_raw(fk_task_new(&process, 12)) };
+
         assert!(Arc::ptr_eq(&process.0, &direct.process.0));
         assert!(Arc::ptr_eq(&process.0, &ffi.process.0));
         assert_eq!(fk_task_identity(&direct, 14), 12);

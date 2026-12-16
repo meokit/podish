@@ -62,11 +62,11 @@ fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
 #[test]
 fn differentiates_task_wait_yield_parked_driver_and_quiescence() {
     let process = Process::default();
-    // Box owns the fk_task_new allocation until Arc::from takes ownership.
-    let waiting_task: Arc<Task> =
-        Arc::from(unsafe { Box::from_raw(fk_task_new(&process, WAIT_TID)) });
-    let runnable_task: Arc<Task> =
-        Arc::from(unsafe { Box::from_raw(fk_task_new(&process, RUNNABLE_TID)) });
+    // Each factory handle owns exactly one Arc strong reference; take it
+    // directly instead of wrapping the allocation in a second owner.
+    let waiting_task: Arc<Task> = unsafe { Arc::from_raw(fk_task_new(&process, WAIT_TID)) };
+    let runnable_task: Arc<Task> = unsafe { Arc::from_raw(fk_task_new(&process, RUNNABLE_TID)) };
+
     let facts = Arc::new(Mutex::new(Facts::default()));
 
     let handler_waiting = Arc::clone(&waiting_task);

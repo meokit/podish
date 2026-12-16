@@ -7,7 +7,7 @@
 //! after every guard that could still hold a translation has left and the
 //! address space's published invalidation sequence has been acknowledged.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default, Clone, Copy)]
 struct SpaceInvalidation {
@@ -175,15 +175,20 @@ impl Drop for ExecutionGuard<'_> {
 
 #[no_mangle]
 pub extern "C" fn fk_mm_lifetime_new() -> *mut MemoryLifetime {
-    Box::into_raw(Box::new(MemoryLifetime::default()))
+    Arc::into_raw(Arc::new(MemoryLifetime::default())).cast_mut()
 }
 
 /// # Safety
-/// The pointer must be live and no longer used after this call.
+/// `lifetime` must be null or a live pointer returned by `fk_mm_lifetime_new`
+/// (or an equivalent `Arc::into_raw`) that owns one strong reference not yet
+/// released. After this call the pointer is invalid for the caller; other Arc
+/// owners keep the lifetime live.
 #[no_mangle]
 pub unsafe extern "C" fn fk_mm_lifetime_drop(lifetime: *mut MemoryLifetime) {
     if !lifetime.is_null() {
-        drop(unsafe { Box::from_raw(lifetime) });
+        // SAFETY: contract above; from_raw reclaims exactly the handle's one
+        // strong reference. Other Arc owners remain valid.
+        drop(unsafe { Arc::from_raw(lifetime) });
     }
 }
 

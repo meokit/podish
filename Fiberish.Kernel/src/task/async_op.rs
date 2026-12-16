@@ -185,10 +185,10 @@ mod tests {
         allocate_operation_id, PHASE_CLAIMED, PHASE_NONE, PHASE_PARKED, PHASE_PUBLISHED,
         PHASE_READY,
     };
-    use std::sync::{atomic::AtomicI64, Barrier};
+    use std::sync::{atomic::AtomicI64, Arc, Barrier};
 
-    fn new_task(process: &Process, tid: i32) -> Box<Task> {
-        unsafe { Box::from_raw(fk_task_new(process, tid)) }
+    fn new_task(process: &Process, tid: i32) -> Arc<Task> {
+        unsafe { Arc::from_raw(fk_task_new(process, tid)) }
     }
 
     fn take_result(task: &Task, id: i64) -> (i32, i64) {

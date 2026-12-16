@@ -807,6 +807,14 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 [现有 guest 测试](../Fiberish.Tests/Core/GuestStopBoundaryTests.cs)扣住一次设备回复，验证同一通道及另一通道的任务都能前进。完整切换还需在停止托管服务消费、禁止调度线程调用 `Advance` 的条件下，让真实 guest 线程完成任务切换和私有 futex 往返。
 
+### B34 生产句柄持有的 Rust 引用
+
+[任务](../Fiberish.Kernel/src/task.rs)、[内存生命周期](../Fiberish.Kernel/src/mm_lifetime.rs)和[退出协调器](../Fiberish.Kernel/src/exit.rs)的构造函数各交给调用方一个 `Arc` 强引用。托管句柄保存的仍是对象地址，释放函数只交还这一个引用。要在句柄释放后继续使用原对象，Rust 必须在其仍有效时取得独立的强引用。普通借用、栈对象和引擎指针不具备这种所有权。
+
+[所有权测试](../Fiberish.Kernel/src/exit/ffi_ownership.rs)用三个生产构造函数创建对象，在原协调器上登记任务，再将同一任务和内存对象交给 Rust 派发。工作线程停在执行回调期间，控制线程释放三个外部句柄。此时内存访问保护仍有效，关闭内存失败。执行结束后，任务代次失效，内存可以关闭，最后的引用释放后弱引用也无法再取得对象。
+
+这项改动保留现有 C ABI。托管层仍负责生产任务选择和轮次推进，Rust 持有的对象引用不延长 CPU 状态、表项或宿主缓冲区的借用期限。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

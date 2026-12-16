@@ -6,10 +6,12 @@
 //! reopened, and registration always allocates a fresh epoch.
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) mod controlled;
 pub(crate) mod dispatch;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod ffi_ownership;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TaskKey {
@@ -168,13 +170,20 @@ fn ensure_group_locked(state: &mut State, tgid: i32) -> Option<u64> {
 
 #[no_mangle]
 pub extern "C" fn fk_exit_new() -> *mut ExitCoordinator {
-    Box::into_raw(Box::new(ExitCoordinator::default()))
+    Arc::into_raw(Arc::new(ExitCoordinator::default())).cast_mut()
 }
 
+/// # Safety
+/// `ptr` must be null or a live pointer returned by `fk_exit_new` (or an
+/// equivalent `Arc::into_raw`) that owns one strong reference not yet released.
+/// After this call the pointer is invalid for the caller; other Arc owners keep
+/// the coordinator live.
 #[no_mangle]
 unsafe extern "C" fn fk_exit_free(ptr: *mut ExitCoordinator) {
     if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+        // SAFETY: contract above; from_raw reclaims exactly the handle's one
+        // strong reference. Retained coordinator Arcs remain valid.
+        drop(unsafe { Arc::from_raw(ptr) });
     }
 }
 

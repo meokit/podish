@@ -383,7 +383,8 @@ mod tests {
     fn membership_lasts_until_release_and_stale_snapshots_cannot_match_recycled_slots() {
         use crate::task::{fk_task_new, fk_task_ready_slot, Process};
         let process = Process::default();
-        let new_task = || unsafe { Box::from_raw(fk_task_new(&process, 17)) };
+        let new_task = || unsafe { Arc::from_raw(fk_task_new(&process, 17)) };
+
         let task = new_task();
         let replacement = new_task();
         let mut a = ReadyQueue::default();
