@@ -17,6 +17,8 @@ mod dispatch_probe;
 mod idle_probe;
 #[path = "page_probe.rs"]
 mod page_probe;
+#[path = "pi_probe.rs"]
+mod pi_probe;
 #[path = "priority_probe.rs"]
 mod priority_probe;
 #[path = "service_probe.rs"]
@@ -1218,6 +1220,7 @@ fn run_all() -> Result<(), String> {
     page_probe::run()?;
     binder_probe::run()?;
     priority_probe::run()?;
+    pi_probe::run()?;
     Ok(())
 }
 

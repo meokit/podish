@@ -11,6 +11,7 @@ use crate::binder::{
 use crate::exit::dispatch::idle::IdleWait;
 use crate::exit::dispatch::mm_pause::{self, MemoryPause};
 use crate::exit::dispatch::priority::{self, PriorityDonation};
+use crate::exit::dispatch::service::pi::{self, DispatchPiFutex};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
@@ -67,6 +68,13 @@ impl DispatchSession {
             device,
             clock,
         })
+    }
+
+    /// Create one controlled PI futex capability naming a distinct Rust-owned
+    /// aligned 32-bit lock word. The capability holds this session weakly and
+    /// samples `clock` only when publishing a completion.
+    pub fn create_pi_futex(&self, clock: Arc<AtomicI64>) -> Option<DispatchPiFutex> {
+        pi::create_pi_futex(&self.coordinator, clock)
     }
 
     #[cfg(test)]

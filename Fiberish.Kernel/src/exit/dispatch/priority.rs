@@ -67,15 +67,16 @@ impl PriorityState {
         Ok(Some(edge))
     }
 
-    #[cfg(test)]
-    pub(super) fn add_edge(
+    /// Allocate one additional priority inheritance edge. Returns `None` for
+    /// same endpoints or when checked edge tokens are exhausted.
+    pub(super) fn add_pi_edge(
         &mut self,
-        donor: TaskKey,
+        waiter: TaskKey,
         owner: TaskKey,
-        donor_base: i32,
+        waiter_base: i32,
         owner_base: i32,
     ) -> Option<u64> {
-        self.add_edge_checked(donor, owner, donor_base, owner_base)
+        self.add_edge_checked(waiter, owner, waiter_base, owner_base)
             .ok()
             .flatten()
     }
@@ -103,6 +104,85 @@ impl PriorityState {
         let previous = owner_node.incoming.insert(edge, donor);
         debug_assert!(previous.is_none(), "priority edge token is unique");
         self.recompute_from([owner]);
+    }
+
+    /// Retarget one granted edge and the remaining edges from the same futex
+    /// from `old_owner` to `new_owner` under the caller's coordinator lock.
+    ///
+    /// `granted_edge` is `new_owner -> old_owner`. Each remaining `(waiter,
+    /// token)` is `waiter -> old_owner` on that futex and moves to
+    /// `waiter -> new_owner` in place without allocating or replacing tokens.
+    /// All other edges stay attached to their exact endpoints. Isolated
+    /// endpoints are pruned, then the affected downstream closure is
+    /// recomputed once from both changed owners.
+    pub(super) fn transfer_pi(
+        &mut self,
+        old_owner: TaskKey,
+        new_owner: TaskKey,
+        granted_edge: u64,
+        remaining: impl IntoIterator<Item = (TaskKey, u64)>,
+    ) {
+        assert_ne!(old_owner, new_owner, "priority transfer owners distinct");
+        let granted_from_donor = self
+            .nodes
+            .get_mut(&new_owner)
+            .expect("new owner priority node")
+            .outgoing
+            .remove(&granted_edge);
+        assert_eq!(
+            granted_from_donor,
+            Some(old_owner),
+            "granted priority edge starts at new owner"
+        );
+        let granted_from_owner = self
+            .nodes
+            .get_mut(&old_owner)
+            .expect("old owner priority node")
+            .incoming
+            .remove(&granted_edge);
+        assert_eq!(
+            granted_from_owner,
+            Some(new_owner),
+            "granted priority edge ends at old owner"
+        );
+
+        for (waiter, token) in remaining {
+            let previous = std::mem::replace(
+                self.nodes
+                    .get_mut(&waiter)
+                    .expect("waiter priority node")
+                    .outgoing
+                    .get_mut(&token)
+                    .expect("remaining priority edge donor"),
+                new_owner,
+            );
+            assert_eq!(
+                previous, old_owner,
+                "remaining priority edge starts at waiter"
+            );
+            let removed = self
+                .nodes
+                .get_mut(&old_owner)
+                .expect("old owner priority node")
+                .incoming
+                .remove(&token);
+            assert_eq!(removed, Some(waiter), "remaining priority edge owner");
+            let previous = self
+                .nodes
+                .get_mut(&new_owner)
+                .expect("new owner priority node")
+                .incoming
+                .insert(token, waiter);
+            assert_eq!(previous, None, "priority edge token is unique");
+        }
+
+        self.prune_isolated(old_owner);
+        self.prune_isolated(new_owner);
+        let old_seed = self.nodes.contains_key(&old_owner).then_some(old_owner);
+        let new_seed = self.nodes.contains_key(&new_owner).then_some(new_owner);
+        if old_seed.is_some() || new_seed.is_some() {
+            self.recompute_from([old_seed, new_seed].into_iter().flatten());
+        }
     }
 
     pub(super) fn remove_edge(&mut self, donor: TaskKey, owner: TaskKey, edge: u64) {
@@ -136,22 +216,60 @@ impl PriorityState {
         let Some(node) = self.nodes.remove(&key) else {
             return;
         };
-        let mut owners = Vec::with_capacity(node.outgoing.len());
-        for (edge, owner) in node.outgoing {
-            let owner_node = self.nodes.get_mut(&owner).expect("priority edge owner");
-            let removed = owner_node.incoming.remove(&edge);
-            debug_assert!(removed.is_some(), "owner adjacency stays consistent");
-            owners.push(owner);
-        }
-        let mut donors = Vec::with_capacity(node.incoming.len());
+        let owners = self.unlink_outgoing(node.outgoing);
+        let mut donors = HashSet::new();
         for (edge, donor) in node.incoming {
             let donor_node = self.nodes.get_mut(&donor).expect("priority edge donor");
             let removed = donor_node.outgoing.remove(&edge);
             debug_assert!(removed.is_some(), "donor adjacency stays consistent");
-            donors.push(donor);
+            donors.insert(donor);
         }
+        let affected = self.prune_owners(owners);
+        for donor in donors {
+            self.prune_isolated(donor);
+        }
+        if !affected.is_empty() {
+            self.recompute_from(affected);
+        }
+    }
+
+    /// Detach every outgoing donation edge from a dying task while keeping
+    /// its incoming PI edges for the later handoff transfer. Owners that lost
+    /// a donor are recomputed in one pass, so a dead donor cannot bias
+    /// successor selection; later drops of stale guards are inert.
+    pub(super) fn remove_outgoing(&mut self, key: TaskKey) {
+        let Some(node) = self.nodes.get_mut(&key) else {
+            return;
+        };
+        if node.outgoing.is_empty() {
+            return;
+        }
+        let outgoing = std::mem::take(&mut node.outgoing);
+        let isolated = node.incoming.is_empty();
+        if isolated {
+            self.nodes.remove(&key);
+        }
+        let owners = self.unlink_outgoing(outgoing);
+        let affected = self.prune_owners(owners);
+        if !affected.is_empty() {
+            self.recompute_from(affected);
+        }
+    }
+
+    fn unlink_outgoing(&mut self, outgoing: HashMap<u64, TaskKey>) -> HashSet<TaskKey> {
+        let mut owners = HashSet::new();
+        for (edge, owner) in outgoing {
+            let owner_node = self.nodes.get_mut(&owner).expect("priority edge owner");
+            let removed = owner_node.incoming.remove(&edge);
+            debug_assert!(removed.is_some(), "owner adjacency stays consistent");
+            owners.insert(owner);
+        }
+        owners
+    }
+
+    fn prune_owners(&mut self, owners: HashSet<TaskKey>) -> Vec<TaskKey> {
         let mut affected = Vec::new();
-        for owner in owners.into_iter().collect::<HashSet<_>>() {
+        for owner in owners {
             let owner_node = self.nodes.get(&owner).expect("priority edge owner");
             if Self::isolated(owner_node) {
                 self.nodes.remove(&owner);
@@ -159,12 +277,7 @@ impl PriorityState {
                 affected.push(owner);
             }
         }
-        for donor in donors.into_iter().collect::<HashSet<_>>() {
-            self.prune_isolated(donor);
-        }
-        if !affected.is_empty() {
-            self.recompute_from(affected);
-        }
+        affected
     }
 
     fn ensure_node(&mut self, key: TaskKey, base: i32) {
@@ -414,7 +527,7 @@ mod tests {
         owner_base: i32,
     ) -> u64 {
         priority
-            .add_edge(donor, owner, donor_base, owner_base)
+            .add_pi_edge(donor, owner, donor_base, owner_base)
             .expect("edge token")
     }
 
@@ -429,7 +542,7 @@ mod tests {
         assert_eq!(priority.nodes.len(), 2);
 
         priority.next_edge = u64::MAX;
-        assert_eq!(priority.add_edge(b, c, 5, 80), None);
+        assert_eq!(priority.add_pi_edge(b, c, 5, 80), None);
         assert_eq!(priority.effective(b), Some(100));
         assert_eq!(priority.effective(c), None);
         assert_eq!(priority.nodes.len(), 2);
@@ -438,7 +551,7 @@ mod tests {
         let final_edge = connect(&mut priority, b, 5, c, 80);
         assert_eq!(final_edge, u64::MAX);
         assert_eq!(priority.effective(c), Some(100));
-        assert_eq!(priority.add_edge(a, b, 100, 5), None);
+        assert_eq!(priority.add_pi_edge(a, b, 100, 5), None);
         assert_eq!(priority.effective(c), Some(100));
         assert_eq!(priority.nodes.len(), 3);
 
@@ -619,5 +732,216 @@ mod tests {
         priority.remove_node(b);
         assert_eq!(priority.nodes.len(), 0);
         priority.remove_edge(a, b, live);
+    }
+
+    #[test]
+    fn transfer_retargets_exact_edges_and_preserves_unrelated_edges() {
+        let mut priority = PriorityState::default();
+        let old = key(10);
+        let new = key(20);
+        let w1 = key(30);
+        let w2 = key(40);
+        let donor = key(50);
+        let other = key(60);
+        let downstream = key(70);
+
+        let granted = connect(&mut priority, new, 20, old, 10);
+        let rem1 = connect(&mut priority, w1, 90, old, 10);
+        let rem2 = connect(&mut priority, w2, 80, old, 10);
+        let same_donor = connect(&mut priority, new, 20, other, 15);
+        let same_owner = connect(&mut priority, donor, 40, old, 10);
+        let same_pair = connect(&mut priority, w1, 90, old, 10);
+        let downstream_edge = connect(&mut priority, old, 10, downstream, 5);
+
+        assert_eq!(priority.effective(old), Some(90));
+        assert_eq!(priority.effective(new), Some(20));
+        assert_eq!(priority.effective(other), Some(20));
+        assert_eq!(priority.effective(downstream), Some(90));
+
+        priority.transfer_pi(old, new, granted, [(w1, rem1), (w2, rem2)]);
+
+        assert_eq!(priority.effective(new), Some(90));
+        assert_eq!(priority.effective(old), Some(90));
+        assert_eq!(priority.effective(downstream), Some(90));
+        assert_eq!(priority.effective(other), Some(90));
+        assert_eq!(priority.effective(w2), Some(80));
+        assert_eq!(priority.nodes.len(), 7);
+
+        let new_node = &priority.nodes[&new];
+        assert!(!new_node.outgoing.contains_key(&granted));
+        assert_eq!(new_node.outgoing.get(&same_donor), Some(&other));
+        assert_eq!(new_node.incoming.get(&rem1), Some(&w1));
+        assert_eq!(new_node.incoming.get(&rem2), Some(&w2));
+        assert!(!new_node.incoming.contains_key(&granted));
+        assert!(!new_node.incoming.contains_key(&same_pair));
+        let old_node = &priority.nodes[&old];
+        assert!(!old_node.incoming.contains_key(&granted));
+        assert!(!old_node.incoming.contains_key(&rem1));
+        assert!(!old_node.incoming.contains_key(&rem2));
+        assert_eq!(old_node.incoming.get(&same_pair), Some(&w1));
+        assert_eq!(old_node.incoming.get(&same_owner), Some(&donor));
+        assert_eq!(old_node.outgoing.get(&downstream_edge), Some(&downstream));
+        assert_eq!(priority.nodes[&w1].outgoing.get(&rem1), Some(&new));
+        assert_eq!(priority.nodes[&w1].outgoing.get(&same_pair), Some(&old));
+        assert_eq!(priority.nodes[&w2].outgoing.get(&rem2), Some(&new));
+        assert_eq!(priority.nodes[&donor].outgoing.get(&same_owner), Some(&old));
+
+        priority.remove_edge(w1, old, same_pair);
+        assert_eq!(priority.effective(old), Some(40));
+        assert_eq!(priority.effective(downstream), Some(40));
+        assert_eq!(priority.effective(new), Some(90));
+        assert_eq!(priority.effective(other), Some(90));
+
+        // The granted token is no longer live and cannot remove another edge.
+        priority.remove_edge(new, old, granted);
+        assert_eq!(priority.effective(new), Some(90));
+        assert_eq!(priority.effective(old), Some(40));
+
+        priority.remove_edge(w1, new, rem1);
+        assert_eq!(priority.effective(new), Some(80));
+        assert_eq!(priority.effective(other), Some(80));
+        assert_eq!(priority.effective(old), Some(40));
+        assert_eq!(priority.effective(downstream), Some(40));
+        assert_eq!(priority.effective(w1), None);
+
+        priority.remove_node(old);
+        assert_eq!(priority.effective(new), Some(80));
+        assert_eq!(priority.effective(other), Some(80));
+        assert_eq!(priority.effective(w2), Some(80));
+        assert_eq!(priority.effective(downstream), None);
+        assert_eq!(priority.effective(donor), None);
+        assert_eq!(priority.nodes.len(), 3);
+
+        priority.remove_edge(w2, new, rem2);
+        assert_eq!(priority.effective(new), Some(20));
+        assert_eq!(priority.effective(other), Some(20));
+        priority.remove_edge(new, other, same_donor);
+        assert!(priority.nodes.is_empty());
+    }
+
+    #[test]
+    fn transfer_with_empty_remaining_prunes_only_isolated_endpoints() {
+        let mut priority = PriorityState::default();
+        let old_one = key(10);
+        let new_one = key(20);
+        let keeper = key(30);
+        let downstream = key(40);
+        let granted_one = connect(&mut priority, new_one, 20, old_one, 10);
+        let keeper_edge = connect(&mut priority, keeper, 50, old_one, 10);
+        let downstream_edge = connect(&mut priority, old_one, 10, downstream, 5);
+
+        priority.transfer_pi(old_one, new_one, granted_one, []);
+        assert_eq!(priority.effective(new_one), None);
+        assert_eq!(priority.effective(old_one), Some(50));
+        assert_eq!(priority.effective(downstream), Some(50));
+        assert_eq!(priority.effective(keeper), Some(50));
+        assert_eq!(priority.nodes.len(), 3);
+
+        let old_two = key(50);
+        let new_two = key(60);
+        let other = key(70);
+        let granted_two = connect(&mut priority, new_two, 20, old_two, 10);
+        let other_edge = connect(&mut priority, new_two, 20, other, 15);
+        priority.transfer_pi(old_two, new_two, granted_two, []);
+        assert_eq!(priority.effective(old_two), None);
+        assert_eq!(priority.effective(new_two), Some(20));
+        assert_eq!(priority.effective(other), Some(20));
+        assert_eq!(priority.nodes.len(), 5);
+
+        priority.remove_edge(keeper, old_one, keeper_edge);
+        priority.remove_edge(old_one, downstream, downstream_edge);
+        priority.remove_edge(new_two, other, other_edge);
+        assert!(priority.nodes.is_empty());
+    }
+
+    #[test]
+    fn transfer_recomputes_manual_and_cyclic_donors() {
+        let mut priority = PriorityState::default();
+        let old = key(10);
+        let new = key(20);
+        let waiter = key(30);
+        let manual = key(40);
+        let granted = connect(&mut priority, new, 10, old, 20);
+        let cycle_edge = connect(&mut priority, old, 20, new, 10);
+        let rem = connect(&mut priority, waiter, 100, old, 20);
+        let manual_edge = connect(&mut priority, manual, 60, new, 10);
+        assert_eq!(priority.effective(old), Some(100));
+        assert_eq!(priority.effective(new), Some(100));
+        assert_eq!(priority.effective(waiter), Some(100));
+        assert_eq!(priority.effective(manual), Some(60));
+
+        priority.transfer_pi(old, new, granted, [(waiter, rem)]);
+        assert_eq!(priority.effective(old), Some(20));
+        assert_eq!(priority.effective(new), Some(100));
+        assert_eq!(priority.effective(waiter), Some(100));
+        assert_eq!(priority.effective(manual), Some(60));
+        assert_eq!(priority.nodes[&old].outgoing.get(&cycle_edge), Some(&new));
+        assert_eq!(priority.nodes[&waiter].outgoing.get(&rem), Some(&new));
+
+        priority.remove_edge(manual, new, manual_edge);
+        assert_eq!(priority.effective(new), Some(100));
+        assert_eq!(priority.effective(manual), None);
+
+        priority.remove_edge(waiter, new, rem);
+        assert_eq!(priority.effective(new), Some(20));
+        assert_eq!(priority.effective(old), Some(20));
+        assert_eq!(priority.effective(waiter), None);
+
+        priority.remove_edge(old, new, cycle_edge);
+        assert!(priority.nodes.is_empty());
+    }
+
+    #[test]
+    fn transfer_succeeds_at_checked_token_exhaustion() {
+        let mut priority = PriorityState::default();
+        let old = key(10);
+        let new = key(20);
+        let w1 = key(30);
+        let w2 = key(40);
+        let donor = key(50);
+        priority.next_edge = u64::MAX - 4;
+        let granted = connect(&mut priority, new, 20, old, 10);
+        let rem1 = connect(&mut priority, w1, 90, old, 10);
+        let rem2 = connect(&mut priority, w2, 80, old, 10);
+        let unrelated = connect(&mut priority, donor, 40, old, 10);
+        assert_eq!(priority.next_edge, u64::MAX);
+        assert_eq!(priority.add_pi_edge(new, old, 20, 10), None);
+        assert_eq!(priority.effective(old), Some(90));
+
+        priority.transfer_pi(old, new, granted, [(w1, rem1), (w2, rem2)]);
+        assert_eq!(priority.next_edge, u64::MAX);
+        assert_eq!(priority.effective(new), Some(90));
+        assert_eq!(priority.effective(old), Some(40));
+        assert_eq!(priority.nodes[&new].incoming.get(&rem1), Some(&w1));
+        assert_eq!(priority.nodes[&new].incoming.get(&rem2), Some(&w2));
+        assert_eq!(priority.nodes[&w1].outgoing.get(&rem1), Some(&new));
+        assert_eq!(priority.nodes[&w2].outgoing.get(&rem2), Some(&new));
+        assert_eq!(priority.nodes[&old].incoming.get(&unrelated), Some(&donor));
+
+        priority.remove_edge(w1, new, rem1);
+        priority.remove_edge(w2, new, rem2);
+        priority.remove_edge(donor, old, unrelated);
+        assert!(priority.nodes.is_empty());
+    }
+
+    #[test]
+    fn removing_cyclic_node_prunes_both_and_stale_tokens_are_inert() {
+        let mut priority = PriorityState::default();
+        let a = key(10);
+        let b = key(20);
+        let ab = connect(&mut priority, a, 10, b, 20);
+        let ba = connect(&mut priority, b, 20, a, 10);
+        assert_eq!(priority.effective(b), Some(20));
+        assert_eq!(priority.effective(a), Some(20));
+        assert_eq!(priority.nodes.len(), 2);
+
+        priority.remove_node(a);
+        assert_eq!(priority.effective(a), None);
+        assert_eq!(priority.effective(b), None);
+        assert!(priority.nodes.is_empty());
+
+        priority.remove_edge(a, b, ab);
+        priority.remove_edge(b, a, ba);
+        assert!(priority.nodes.is_empty());
     }
 }

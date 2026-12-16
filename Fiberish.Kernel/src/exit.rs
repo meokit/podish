@@ -62,6 +62,9 @@ impl State {
             tid,
             epoch: task.epoch,
         };
+        // Withdraw PI waits and transfer owned PI locks before the dispatch
+        // priority node is removed.
+        dispatch::service::pi::settle_task_pi(self, key);
         if let Some(dispatch) = self.dispatch.as_deref_mut() {
             dispatch.remove_task(key);
         }
@@ -79,6 +82,23 @@ impl State {
         self.remove_task(key.tid).is_some()
     }
 
+    // Remove only live membership for a task whose PI waits/ownership, entry
+    // and priority node were already settled by terminal cleanup.
+    fn remove_settled_task_if_epoch(&mut self, key: TaskKey) -> bool {
+        let Some(task) = self.tasks.get(&key.tid) else {
+            return false;
+        };
+        if task.epoch != key.epoch {
+            return false;
+        }
+        let tgid = task.tgid;
+        self.tasks.remove(&key.tid);
+        if let Some(group) = self.groups.get_mut(&tgid) {
+            group.members.remove(&key.tid);
+        }
+        true
+    }
+
     fn remove_group(&mut self, tgid: i32, expected_epoch: Option<u64>) -> Option<usize> {
         let Entry::Occupied(entry) = self.groups.entry(tgid) else {
             return None;
@@ -87,6 +107,20 @@ impl State {
             return None;
         }
         let group = entry.remove();
+        // Exclude dying group peers from PI handoff: when any PI waiter is
+        // active, withdraw every member's pending wait and outgoing donations
+        // before any member releases an owned lock.
+        if self
+            .dispatch
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.has_pi_waiters())
+        {
+            for tid in &group.members {
+                if let Some(key) = self.task_key(*tid) {
+                    dispatch::service::pi::withdraw_dying_task(self, key);
+                }
+            }
+        }
         let mut removed = 0;
         for tid in group.members {
             if self.remove_task(tid).is_some() {

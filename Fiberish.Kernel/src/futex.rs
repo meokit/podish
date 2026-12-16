@@ -1,7 +1,7 @@
 //! Address-keyed futex buckets. Tickets identify managed waiters. Guest memory
 //! reads, page faults, scheduler work and callbacks never run under a lock.
 use crate::lane_status::LaneStatus;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -273,6 +273,82 @@ impl State {
             }
         }
         batch
+    }
+}
+
+// Controlled dispatch holds the session coordinator mutex and owns one PiQueue.
+// The scheduler task's positive async operation is the queue ticket. The rank
+// callback is an internal pure lookup of cached metadata; it must not lock.
+pub(crate) struct PiQueue<T> {
+    state: State,
+    values: HashMap<Ticket, T>,
+}
+
+impl<T> Default for PiQueue<T> {
+    fn default() -> Self {
+        Self {
+            state: State::default(),
+            values: HashMap::new(),
+        }
+    }
+}
+
+impl<T> PiQueue<T> {
+    pub(crate) fn insert(&mut self, key: Key, operation: i64, value: T) -> bool {
+        if operation <= 0 || self.state.count(key) == i32::MAX {
+            return false;
+        }
+        let ticket = operation as Ticket;
+        let Entry::Vacant(slot) = self.values.entry(ticket) else {
+            return false;
+        };
+        self.state.enqueue(key, ticket, u32::MAX, true);
+        slot.insert(value);
+        true
+    }
+
+    pub(crate) fn remove(&mut self, key: Key, operation: i64) -> Option<T> {
+        if operation <= 0 {
+            return None;
+        }
+        let ticket = operation as Ticket;
+        self.state.remove(key, ticket)?;
+        Some(
+            self.values
+                .remove(&ticket)
+                .expect("PI queue metadata matches state node"),
+        )
+    }
+
+    pub(crate) fn len(&self, key: Key) -> usize {
+        self.state.count(key) as usize
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub(crate) fn iter(&self, key: Key) -> impl Iterator<Item = (i64, &T)> + '_ {
+        self.state
+            .iter(key)
+            .map(|ticket| (ticket as i64, &self.values[&ticket]))
+    }
+
+    pub(crate) fn highest(
+        &self,
+        key: Key,
+        mut rank: impl FnMut(&T) -> Option<i32>,
+    ) -> Option<(i64, &T)> {
+        let mut best: Option<(i64, i32, &T)> = None;
+        for (operation, value) in self.iter(key) {
+            let Some(current) = rank(value) else {
+                continue;
+            };
+            if best.is_none_or(|(_, best_rank, _)| current > best_rank) {
+                best = Some((operation, current, value));
+            }
+        }
+        best.map(|(operation, _, value)| (operation, value))
     }
 }
 
@@ -832,5 +908,127 @@ mod tests {
         let mut c = Completion::default();
         assert_eq!(unsafe { fk_futex_drain(&t, A, &mut c, 1) }, 1);
         assert_eq!((c.ticket, c.drained), (1, 1));
+    }
+
+    #[test]
+    fn pi_queue_isolates_private_keys_with_colliding_low_bits() {
+        let mut q: PiQueue<&'static str> = PiQueue::default();
+        let low = Key::private(1, 0x20);
+        let high = Key::private(1, 0x1_0000_0020);
+        assert_eq!((high.page, high.offset), (1u64 << 32, 0x20));
+        assert_eq!(
+            (low.page as u32, low.offset),
+            (high.page as u32, high.offset)
+        );
+        assert!(q.insert(low, 20, "low"));
+        assert!(q.insert(high, 10, "high"));
+        assert!(q.insert(B, 30, "owner"));
+        assert_eq!(q.len(low), 1);
+        assert_eq!(q.len(high), 1);
+        assert_eq!(q.len(B), 1);
+        assert_eq!(
+            q.iter(low).map(|(op, v)| (op, *v)).collect::<Vec<_>>(),
+            [(20, "low")]
+        );
+        assert_eq!(
+            q.iter(high).map(|(op, v)| (op, *v)).collect::<Vec<_>>(),
+            [(10, "high")]
+        );
+        assert_eq!(
+            q.iter(B).map(|(op, v)| (op, *v)).collect::<Vec<_>>(),
+            [(30, "owner")]
+        );
+    }
+
+    #[test]
+    fn pi_queue_rejects_invalid_duplicate_and_exhausted_operations() {
+        let mut q: PiQueue<&'static str> = PiQueue::default();
+        assert!(!q.insert(A, 0, "zero"));
+        assert!(!q.insert(A, -1, "negative"));
+        assert!(q.insert(A, 5, "one"));
+        assert!(!q.insert(A, 5, "duplicate"));
+        assert!(!q.insert(B, 5, "cross-key"));
+        assert_eq!(q.remove(B, 5), None);
+        assert_eq!(q.remove(A, 6), None);
+        assert_eq!(q.remove(A, 0), None);
+        assert_eq!(q.remove(A, -5), None);
+        assert_eq!(q.len(A), 1);
+        assert_eq!(q.len(B), 0);
+        assert_eq!(
+            q.iter(A).map(|(op, v)| (op, *v)).collect::<Vec<_>>(),
+            [(5, "one")]
+        );
+        assert_eq!(q.remove(A, 5), Some("one"));
+        assert!(q.insert(B, 5, "reused"));
+        assert_eq!(q.remove(B, 5), Some("reused"));
+
+        let mut full: PiQueue<u8> = PiQueue::default();
+        full.state.queues.insert(
+            A,
+            Queue {
+                count: i32::MAX,
+                ..Queue::default()
+            },
+        );
+        assert!(!full.insert(A, 1, 7));
+        assert_eq!(full.len(A), i32::MAX as usize);
+        assert!(full.values.is_empty() && full.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn pi_queue_highest_breaks_fifo_ties_and_reevaluates() {
+        let mut ranks = [Some(9), Some(9), None, Some(2)];
+        let mut q: PiQueue<usize> = PiQueue::default();
+        for (op, meta) in [(30, 0), (10, 1), (50, 2), (20, 3)] {
+            assert!(q.insert(A, op, meta));
+        }
+        assert_eq!(
+            q.iter(A).map(|(op, _)| op).collect::<Vec<_>>(),
+            [30, 10, 50, 20]
+        );
+        assert_eq!(q.highest(A, |&m| ranks[m]).map(|(op, _)| op), Some(30));
+        ranks = [Some(i32::MIN), Some(i32::MIN), None, Some(i32::MIN)];
+        assert_eq!(q.highest(A, |&m| ranks[m]).map(|(op, _)| op), Some(30));
+        ranks = [Some(5), Some(10), None, Some(7)];
+        assert_eq!(q.highest(A, |&m| ranks[m]).map(|(op, _)| op), Some(10));
+        assert_eq!(q.remove(A, 30), Some(0));
+        assert!(q.insert(A, 30, 0));
+        ranks = [Some(9), Some(9), None, None];
+        assert_eq!(q.highest(A, |&m| ranks[m]).map(|(op, _)| op), Some(10));
+        ranks[1] = None;
+        assert_eq!(q.highest(A, |&m| ranks[m]).map(|(op, _)| op), Some(30));
+        ranks = [None; 4];
+        assert!(q.highest(A, |&m| ranks[m]).is_none());
+    }
+
+    #[test]
+    fn pi_queue_removes_arbitrary_entries_and_cleans_key() {
+        struct NoDefault(u8);
+        let mut q: PiQueue<NoDefault> = PiQueue::default();
+        assert!(q.insert(A, 30, NoDefault(1)));
+        assert!(q.insert(A, 10, NoDefault(2)));
+        assert!(q.insert(A, 50, NoDefault(3)));
+        assert!(q.insert(B, 70, NoDefault(4)));
+        let state = &q.state.queues[&A];
+        assert_eq!((state.count, state.owner_only), (3, 3));
+        assert_eq!(q.remove(A, 10).map(|v| v.0), Some(2));
+        assert_eq!(
+            q.iter(A).map(|(op, v)| (op, v.0)).collect::<Vec<_>>(),
+            [(30, 1), (50, 3)]
+        );
+        assert!(q.insert(A, 10, NoDefault(5)));
+        assert_eq!(
+            q.iter(A).map(|(op, _)| op).collect::<Vec<_>>(),
+            [30, 50, 10]
+        );
+        assert_eq!(q.remove(A, 30).map(|v| v.0), Some(1));
+        assert_eq!(q.remove(A, 50).map(|v| v.0), Some(3));
+        assert_eq!(q.remove(A, 10).map(|v| v.0), Some(5));
+        assert_eq!(q.len(A), 0);
+        assert!(!q.state.queues.contains_key(&A));
+        assert_eq!(q.state.nodes.keys().copied().collect::<Vec<_>>(), [70]);
+        assert_eq!(q.state.nodes[&70].key, B);
+        assert_eq!(q.remove(B, 70).map(|v| v.0), Some(4));
+        assert!(q.state.queues.is_empty() && q.state.nodes.is_empty() && q.values.is_empty());
     }
 }

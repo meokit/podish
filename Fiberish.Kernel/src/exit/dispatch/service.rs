@@ -13,6 +13,7 @@
 
 mod binder;
 mod page;
+pub(crate) mod pi;
 
 pub use page::PageReadTicket;
 
@@ -26,6 +27,7 @@ use crate::task::{
     fk_task_async_publish, fk_task_async_take, fk_task_async_wake, Task, PHASE_PARKED,
     PHASE_PUBLISHED,
 };
+use pi::PiWaitTicket;
 use std::collections::BTreeMap;
 
 const INVALID: i32 = -22;
@@ -48,6 +50,7 @@ pub(super) enum ServiceLinkTicket {
     Scalar(ServiceTicket),
     Page(PageReadTicket),
     Binder(ThreadHandle),
+    Pi(PiWaitTicket),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +165,7 @@ pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
         match link.ticket {
             ServiceLinkTicket::Scalar(ticket) => service.cleanup(ticket),
             ServiceLinkTicket::Page(ticket) => service.pages.retire(ticket),
-            ServiceLinkTicket::Binder(_) => {}
+            ServiceLinkTicket::Binder(_) | ServiceLinkTicket::Pi(_) => {}
         }
         let _ = fk_task_async_cancel(&entry.task, link.operation);
     }

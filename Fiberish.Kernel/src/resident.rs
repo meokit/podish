@@ -20,6 +20,7 @@ pub use crate::exit::controlled::{DispatchBinder, DispatchGroup, DispatchSession
 pub use crate::exit::dispatch::idle::IdleWait;
 pub use crate::exit::dispatch::mm_pause::MemoryPause;
 pub use crate::exit::dispatch::priority::PriorityDonation;
+pub use crate::exit::dispatch::service::pi::{DispatchPiFutex, PiLock, PiWaitTicket};
 pub use crate::exit::dispatch::service::{PageReadTicket, ServiceTicket};
 pub use crate::exit::dispatch::Disposition;
 pub use crate::scheduler::ReadySpec;

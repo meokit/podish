@@ -173,6 +173,12 @@ try {
     )
     require(sum(mark == binder_priority_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust binder priority probe evidence: {binder_priority_marker}; log={rust_thread_marks}")
+    pi_futex_marker = (
+        "[b34] browser rust PI futex ok workers=distinct ranks=10,120,10 "
+        "order=low,medium,low grant=high owner_died=waiter owner_pump=none"
+    )
+    require(sum(mark == pi_futex_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust PI futex probe evidence: {pi_futex_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

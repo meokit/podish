@@ -87,10 +87,12 @@ pub(super) struct DispatchState {
     idle: idle::IdleRegistry,
     priority: priority::PriorityState,
     service: service::ServiceState,
+    pi: service::pi::PiState,
 }
 
 impl Drop for DispatchState {
     fn drop(&mut self) {
+        self.pi.abandon();
         let Self {
             entries,
             idle,
@@ -106,6 +108,10 @@ impl Drop for DispatchState {
 }
 
 impl DispatchState {
+    pub(super) fn has_pi_waiters(&self) -> bool {
+        self.pi.has_waiters()
+    }
+
     fn set_slot_in(slots: &mut Vec<Option<(TaskKey, u64)>>, ticket: ReadyTicket, key: TaskKey) {
         let Ok(index) = usize::try_from(ticket.slot) else {
             return;
@@ -221,8 +227,9 @@ impl DispatchState {
     }
 
     // Resolve a retired running entry in place. Returns true when it was
-    // re-admitted or parked; terminal outcomes converge on one removal and
-    // termination path here, leaving exact-key membership cleanup to the caller.
+    // re-admitted or parked. Terminal outcomes are left to the caller's
+    // finish_terminal path, which settles PI waits/ownership before removing
+    // the priority node and cleans entry and task membership exactly once.
     fn settle_entry(&mut self, key: TaskKey, now: i64, outcome: RunOutcome) -> bool {
         let mut published = None;
         let keep = {
@@ -278,16 +285,8 @@ impl DispatchState {
                     }
                 }
             };
-            if terminal {
-                service::cleanup_service(service, entry);
-                terminate(&entry.task);
-            }
             !terminal
         };
-        if !keep {
-            self.entries.remove(&key);
-            self.priority.remove_node(key);
-        }
         if let Some(ready) = published {
             self.notify_ready(ready);
         }
@@ -339,8 +338,21 @@ fn finalize_run(
         dispatch.settle_entry(key, now, outcome)
     };
     if !keep {
-        state.remove_task_if_epoch(key);
+        finish_terminal(&mut state, key);
     }
+}
+
+fn finish_terminal(state: &mut crate::exit::State, key: TaskKey) {
+    service::pi::settle_task_pi(state, key);
+    if let Some(dispatch) = state.dispatch.as_deref_mut() {
+        let entry = dispatch.entries.remove(&key);
+        if let Some(mut entry) = entry {
+            service::cleanup_service(&mut dispatch.service, &mut entry);
+            terminate(&entry.task);
+        }
+        dispatch.priority.remove_node(key);
+    }
+    state.remove_settled_task_if_epoch(key);
 }
 
 impl ExitCoordinator {
@@ -1176,3 +1188,9 @@ mod binder_priority_acceptance;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod binder_priority_races;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pi_acceptance;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pi_races;
