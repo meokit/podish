@@ -185,6 +185,12 @@ try {
     )
     require(sum(mark == deadline_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust deadline probe evidence: {deadline_marker}; log={rust_thread_marks}")
+    private_futex_marker = (
+        "[b34] browser rust private futex ok workers=distinct retry=once "
+        "masked=quiet wake=once timeout=once owner_pump=none"
+    )
+    require(sum(mark == private_futex_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust private futex probe evidence: {private_futex_marker}; log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

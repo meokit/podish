@@ -10,6 +10,7 @@
 //! hints only, and teardown offlines the doorbell so waiters observe `Offline`.
 
 use super::super::DispatchState;
+use super::private_futex::TIMED_OUT;
 use super::{publish_and_wake, running_entry, submit_link, ServiceLinkTicket, BUSY, INVALID};
 use crate::exit::{ExitCoordinator, TaskKey};
 use crate::resident::execution::RunTicket;
@@ -69,7 +70,7 @@ impl DeadlineState {
         result
     }
 
-    fn now(&self) -> i64 {
+    pub(super) fn now(&self) -> i64 {
         self.queue.now()
     }
 
@@ -83,6 +84,19 @@ impl DeadlineState {
 
     pub(super) fn remove_pending(&mut self, operation: i64) -> Option<TaskKey> {
         self.mutate(|queue| queue.remove(operation))
+    }
+
+    /// Remove the timers of a batch of already-woken futex waiters in one
+    /// deadline mutation so a clock consumer sees at most one minimum check.
+    pub(super) fn remove_timers(&mut self, woken: &[(i64, TaskKey)]) {
+        if woken.is_empty() {
+            return;
+        }
+        self.mutate(|queue| {
+            for (operation, _) in woken {
+                let _ = queue.remove(*operation);
+            }
+        });
     }
 
     pub(super) fn advance(&mut self, now: i64) -> Vec<(i64, TaskKey)> {
@@ -293,7 +307,34 @@ impl ExitCoordinator {
         };
         let count = expired.len();
         for (operation, key) in expired {
-            publish_and_wake(&mut state, key, operation, RESULT_EXPIRED, now);
+            let result = {
+                let dispatch = state
+                    .dispatch
+                    .as_deref_mut()
+                    .expect("expired deadline dispatch");
+                let link = dispatch
+                    .entries
+                    .get_mut(&key)
+                    .and_then(|entry| entry.service)
+                    .expect("expired deadline service link");
+                assert_eq!(link.operation, operation, "expired deadline operation");
+                match link.ticket {
+                    ServiceLinkTicket::Deadline(ticket) => {
+                        assert_eq!(ticket.0, operation, "expired deadline ticket");
+                        RESULT_EXPIRED
+                    }
+                    ServiceLinkTicket::Futex(ticket) => {
+                        assert_eq!(ticket.operation, operation, "expired futex operation");
+                        assert_eq!(
+                            dispatch.service.futexes.remove(ticket.key, operation),
+                            Some(key)
+                        );
+                        i64::from(TIMED_OUT)
+                    }
+                    _ => unreachable!("expired deadline link kind"),
+                }
+            };
+            publish_and_wake(&mut state, key, operation, result, now);
         }
         count
     }

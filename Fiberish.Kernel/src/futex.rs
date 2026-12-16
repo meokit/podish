@@ -276,15 +276,18 @@ impl State {
     }
 }
 
-// Controlled dispatch holds the session coordinator mutex and owns one PiQueue.
-// The scheduler task's positive async operation is the queue ticket. The rank
-// callback is an internal pure lookup of cached metadata; it must not lock.
-pub(crate) struct PiQueue<T> {
+// Controlled dispatch holds the session coordinator mutex and owns one PI
+// WaitQueue; masked futex waits own a non-PI queue under the same coordinator.
+// The positive operation is the queue ticket, unique across every key. The
+// rank callback is an internal pure lookup of cached metadata; it must not lock.
+pub(crate) struct WaitQueue<T, const PI: bool = false> {
     state: State,
     values: HashMap<Ticket, T>,
 }
 
-impl<T> Default for PiQueue<T> {
+pub(crate) type PiQueue<T> = WaitQueue<T, true>;
+
+impl<T, const PI: bool> Default for WaitQueue<T, PI> {
     fn default() -> Self {
         Self {
             state: State::default(),
@@ -293,16 +296,23 @@ impl<T> Default for PiQueue<T> {
     }
 }
 
-impl<T> PiQueue<T> {
-    pub(crate) fn insert(&mut self, key: Key, operation: i64, value: T) -> bool {
-        if operation <= 0 || self.state.count(key) == i32::MAX {
+impl<T, const PI: bool> WaitQueue<T, PI> {
+    fn insert_node(
+        &mut self,
+        key: Key,
+        operation: i64,
+        mask: u32,
+        owner_only: bool,
+        value: T,
+    ) -> bool {
+        if operation <= 0 || mask == 0 || self.state.count(key) == i32::MAX {
             return false;
         }
         let ticket = operation as Ticket;
         let Entry::Vacant(slot) = self.values.entry(ticket) else {
             return false;
         };
-        self.state.enqueue(key, ticket, u32::MAX, true);
+        self.state.enqueue(key, ticket, mask, owner_only);
         slot.insert(value);
         true
     }
@@ -316,7 +326,7 @@ impl<T> PiQueue<T> {
         Some(
             self.values
                 .remove(&ticket)
-                .expect("PI queue metadata matches state node"),
+                .expect("wait queue metadata matches state node"),
         )
     }
 
@@ -326,6 +336,12 @@ impl<T> PiQueue<T> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+}
+
+impl<T> WaitQueue<T, true> {
+    pub(crate) fn insert(&mut self, key: Key, operation: i64, value: T) -> bool {
+        self.insert_node(key, operation, u32::MAX, true, value)
     }
 
     pub(crate) fn iter(&self, key: Key) -> impl Iterator<Item = (i64, &T)> + '_ {
@@ -349,6 +365,31 @@ impl<T> PiQueue<T> {
             }
         }
         best.map(|(operation, _, value)| (operation, value))
+    }
+}
+
+impl<T> WaitQueue<T, false> {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.state.epoch
+    }
+
+    pub(crate) fn insert_masked(&mut self, key: Key, operation: i64, mask: u32, value: T) -> bool {
+        self.insert_node(key, operation, mask, false, value)
+    }
+
+    pub(crate) fn wake(&mut self, key: Key, mask: u32, count: i32) -> Vec<(i64, T)> {
+        if mask == 0 || count <= 0 {
+            return Vec::new();
+        }
+        let values = &mut self.values;
+        let mut woken = Vec::new();
+        self.state.wake(key, mask, count, |_, completion| {
+            let value = values
+                .remove(&completion.ticket)
+                .expect("wait queue metadata matches state node");
+            woken.push((completion.ticket as i64, value));
+        });
+        woken
     }
 }
 
@@ -1030,5 +1071,170 @@ mod tests {
         assert_eq!(q.state.nodes[&70].key, B);
         assert_eq!(q.remove(B, 70).map(|v| v.0), Some(4));
         assert!(q.state.queues.is_empty() && q.state.nodes.is_empty() && q.values.is_empty());
+    }
+
+    #[test]
+    fn wait_queue_masked_defaults_without_value_default_and_rejects_invalid_operations() {
+        struct NoDefault(u8);
+        let mut q: WaitQueue<NoDefault> = WaitQueue::default();
+        assert!(!q.insert_masked(A, 0, 1, NoDefault(1)));
+        assert!(!q.insert_masked(A, -1, 1, NoDefault(2)));
+        assert!(!q.insert_masked(A, 5, 0, NoDefault(3)));
+        assert_eq!(
+            (
+                q.len(A),
+                q.is_empty(),
+                q.state.queues.len(),
+                q.state.nodes.len(),
+                q.values.len()
+            ),
+            (0, true, 0, 0, 0)
+        );
+        assert!(q.insert_masked(A, 5, 1, NoDefault(4)));
+        assert!(!q.insert_masked(A, 5, 2, NoDefault(5)));
+        assert!(!q.insert_masked(B, 5, 2, NoDefault(6)));
+        assert_eq!(q.len(A), 1);
+        assert_eq!(q.len(B), 0);
+        assert!(!q.state.queues.contains_key(&B));
+        assert_eq!(q.state.queues.len(), 1);
+        assert_eq!(q.state.nodes.len(), 1);
+        assert_eq!(q.values.len(), 1);
+        let node = &q.state.nodes[&5];
+        assert_eq!(
+            (node.key, node.mask, node.owner_only, node.lane.is_none()),
+            (A, 1, false, true)
+        );
+        assert_eq!(q.state.queues[&A].owner_only, 0);
+        assert!(q.remove(A, 0).is_none());
+        assert!(q.remove(A, -5).is_none());
+        assert!(q.remove(B, 5).is_none());
+        assert!(q.remove(A, 6).is_none());
+        assert_eq!(
+            (
+                q.len(A),
+                q.state.queues.len(),
+                q.state.nodes.len(),
+                q.values.len()
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(q.remove(A, 5).map(|v| v.0), Some(4));
+        assert!(q.state.queues.is_empty() && q.state.nodes.is_empty() && q.values.is_empty());
+        assert!(q.is_empty());
+
+        let mut full: WaitQueue<u8> = WaitQueue::default();
+        full.state.queues.insert(
+            A,
+            Queue {
+                count: i32::MAX,
+                ..Queue::default()
+            },
+        );
+        assert!(!full.insert_masked(A, 1, 1, 7));
+        assert_eq!(full.len(A), i32::MAX as usize);
+        assert!(full.values.is_empty() && full.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn wait_queue_masked_isolates_full_address_owner_and_operations() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        let low = Key::private(1, 0x20);
+        let high = Key::private(1, 0x1_0000_0020);
+        assert_eq!((high.page, high.offset), (1u64 << 32, 0x20));
+        assert_eq!(low.offset, high.offset);
+        assert_eq!(low.page as u32, high.page as u32);
+        assert!(q.insert_masked(low, 10, 1, 10));
+        assert!(q.insert_masked(high, 20, 2, 20));
+        assert!(q.insert_masked(B, 30, 4, 30));
+        assert_eq!((q.len(low), q.len(high), q.len(B)), (1, 1, 1));
+        assert!(!q.insert_masked(B, 10, 8, 40));
+        assert_eq!(q.values.len(), 3);
+        assert_eq!(q.remove(B, 10), None);
+        assert_eq!(q.remove(high, 10), None);
+        assert_eq!((q.len(low), q.len(B)), (1, 1));
+        assert_eq!(q.wake(B, 1, 1), Vec::new());
+        assert_eq!(q.wake(low, 4, 1), Vec::new());
+        assert_eq!(q.wake(A, 1, 1), Vec::new());
+        assert_eq!((q.len(low), q.len(high), q.len(B)), (1, 1, 1));
+        assert_eq!(q.wake(low, 1, 1), vec![(10, 10)]);
+        assert_eq!((q.len(low), q.len(high), q.len(B)), (0, 1, 1));
+        assert_eq!(q.wake(high, 2, 1), vec![(20, 20)]);
+        assert_eq!((q.len(high), q.len(B)), (0, 1));
+        assert_eq!(q.wake(B, 4, 1), vec![(30, 30)]);
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn wait_queue_masked_wake_oldest_match_skips_nonmatching_and_allows_cancel() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        for (operation, mask, value) in [
+            (30, 0b001, 1),
+            (10, 0b010, 2),
+            (20, 0b011, 3),
+            (50, 0b110, 4),
+            (40, 0b010, 5),
+        ] {
+            assert!(q.insert_masked(A, operation, mask, value));
+        }
+        assert_eq!(q.wake(A, 0b010, 1), vec![(10, 2)]);
+        assert_eq!(q.len(A), 4);
+        assert_eq!(q.remove(A, 30), Some(1));
+        assert_eq!(q.remove(A, 50), Some(4));
+        assert_eq!(q.remove(A, 30), None);
+        assert_eq!(q.remove(A, 50), None);
+        assert_eq!(q.len(A), 2);
+        assert_eq!(q.wake(A, 0b010, i32::MAX), vec![(20, 3), (40, 5)]);
+        assert_eq!(q.len(A), 0);
+        assert!(!q.state.queues.contains_key(&A));
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn wait_queue_masked_epoch_advances_only_on_valid_positive_wake() {
+        let mut q: WaitQueue<u8> = WaitQueue::default();
+        let initial = q.epoch();
+        assert!(q.wake(A, 0, 1).is_empty());
+        assert!(q.wake(A, 1, 0).is_empty());
+        assert!(q.wake(A, 1, -3).is_empty());
+        assert_eq!(q.epoch(), initial);
+        assert!(q.wake(A, 1, 1).is_empty());
+        let after_empty = q.epoch();
+        assert_ne!(after_empty, initial);
+        assert!(q.wake(A, 1, i32::MAX).is_empty());
+        let after_huge_empty = q.epoch();
+        assert_ne!(after_huge_empty, after_empty);
+        assert!(q.insert_masked(A, 9, 1, 9));
+        assert_eq!(q.wake(A, 2, 1), Vec::new());
+        let after_no_match = q.epoch();
+        assert_ne!(after_no_match, after_huge_empty);
+        assert_eq!(q.len(A), 1);
+        assert_eq!(q.wake(A, 1, 1), vec![(9, 9)]);
+        assert_ne!(q.epoch(), after_no_match);
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn pi_queue_flags_and_iteration_remain_intact() {
+        let mut q: PiQueue<u8> = PiQueue::default();
+        assert!(q.insert(A, 12, 1));
+        let node = &q.state.nodes[&12];
+        assert_eq!(
+            (node.key, node.mask, node.owner_only, node.lane.is_none()),
+            (A, u32::MAX, true, true)
+        );
+        assert_eq!(q.state.queues[&A].owner_only, 1);
+        assert_eq!(q.state.queues[&A].count, 1);
+        assert_eq!(
+            q.iter(A).map(|(op, v)| (op, *v)).collect::<Vec<_>>(),
+            [(12, 1)]
+        );
+        assert_eq!(
+            q.highest(A, |v| Some(*v as i32)).map(|(op, _)| op),
+            Some(12)
+        );
+        assert_eq!(q.len(A), 1);
+        assert!(!q.is_empty());
+        assert_eq!(q.remove(A, 12), Some(1));
+        assert!(q.is_empty() && q.state.queues.is_empty() && q.state.nodes.is_empty());
     }
 }

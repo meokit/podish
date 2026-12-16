@@ -15,6 +15,7 @@ mod binder;
 pub(crate) mod deadline;
 mod page;
 pub(crate) mod pi;
+pub(crate) mod private_futex;
 
 pub use page::PageReadTicket;
 
@@ -53,6 +54,7 @@ pub(super) enum ServiceLinkTicket {
     Binder(ThreadHandle),
     Pi(PiWaitTicket),
     Deadline(deadline::DeadlineTicket),
+    Futex(private_futex::FutexWaitTicket),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +78,7 @@ pub(super) struct ServiceState {
     waits: BTreeMap<i64, WaitingService>,
     pages: page::PageState,
     deadlines: deadline::DeadlineState,
+    futexes: crate::futex::WaitQueue<TaskKey>,
 }
 
 impl ServiceState {
@@ -176,6 +179,10 @@ pub(super) fn cleanup_service(service: &mut ServiceState, entry: &mut Entry) {
             ServiceLinkTicket::Scalar(ticket) => service.cleanup(ticket),
             ServiceLinkTicket::Page(ticket) => service.pages.retire(ticket),
             ServiceLinkTicket::Deadline(_) => {
+                service.deadlines.remove_pending(link.operation);
+            }
+            ServiceLinkTicket::Futex(ticket) => {
+                let _ = service.futexes.remove(ticket.key, link.operation);
                 service.deadlines.remove_pending(link.operation);
             }
             ServiceLinkTicket::Binder(_) | ServiceLinkTicket::Pi(_) => {}

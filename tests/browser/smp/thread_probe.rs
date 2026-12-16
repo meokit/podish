@@ -23,6 +23,8 @@ mod page_probe;
 mod pi_probe;
 #[path = "priority_probe.rs"]
 mod priority_probe;
+#[path = "private_futex_probe.rs"]
+mod private_futex_probe;
 #[path = "service_probe.rs"]
 mod service_probe;
 
@@ -1224,6 +1226,7 @@ fn run_all() -> Result<(), String> {
     priority_probe::run()?;
     pi_probe::run()?;
     deadline_probe::run()?;
+    private_futex_probe::run()?;
     Ok(())
 }
 

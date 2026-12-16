@@ -15,6 +15,7 @@ use crate::exit::dispatch::service::deadline::{
     self, DeadlineResult, DeadlineTicket, DeadlineWait,
 };
 use crate::exit::dispatch::service::pi::{self, DispatchPiFutex};
+use crate::exit::dispatch::service::private_futex::{FutexWait, FutexWaitTicket, WaitArgs};
 use crate::exit::dispatch::Disposition;
 use crate::exit::{fk_exit_group_close, fk_exit_task_close, fk_exit_task_register};
 use crate::mm_lifetime::MemoryLifetime;
@@ -294,14 +295,16 @@ impl DispatchSession {
     /// publish all newly expired waits in deadline then enrollment order using
     /// `now` as their ready timestamp. The watermark starts at 0 and changes
     /// only here; the caller explicitly drives expiry. Backward or repeated
-    /// timestamps return zero.
+    /// timestamps return zero. Timed private futex waits share this wheel and
+    /// watermark: an expired one publishes `Err(-110)` after unlinking its
+    /// futex queue entry, and counts toward the returned total.
     pub fn advance_deadlines(&self, now: i64) -> usize {
         self.coordinator.advance_deadlines(now)
     }
 
     /// Absolute minimum pending deadline in scheduler milliseconds, or `None`
     /// when no unresolved wait is queued. Expired and canceled waits do not
-    /// contribute.
+    /// contribute. Timed private futex timers participate in the same minimum.
     pub fn next_deadline(&self) -> Option<i64> {
         self.coordinator.next_deadline()
     }
@@ -310,9 +313,32 @@ impl DispatchSession {
     /// lane. Returns `None` while a registration exists; notification is only a
     /// retry hint, and the registration stays occupied after a notification
     /// until the guard is dropped. Drop and rearm to capture the new minimum.
-    /// Final coordinator teardown reports `Offline`.
+    /// Timed private futex insertions and batch timer removals notify this
+    /// consumer when the minimum changes. Final coordinator teardown reports
+    /// `Offline`.
     pub fn arm_deadline_wait(&self) -> Option<DeadlineWait> {
         deadline::arm_wait(&self.coordinator)
+    }
+
+    /// Interrupt one exact pending private futex wait with `Err(-4)` and
+    /// wake its task with ready timestamp `now`. Only a ticket still queued
+    /// for its exact session/group/address/operation is pending; stale,
+    /// foreign, already-published and wrong-typed tickets return false without
+    /// side effects. The wait queue entry and any linked wheel timer are both
+    /// unlinked before publication, so wake, interrupt, deadline expiry and
+    /// cleanup cannot both win. `now` is a ready timestamp only: this never
+    /// advances the deadline watermark or session clock.
+    pub fn interrupt_futex(&self, ticket: FutexWaitTicket, now: i64) -> bool {
+        self.coordinator.interrupt_futex(ticket, now)
+    }
+
+    /// Consume the published private futex result exactly once for this exact
+    /// live current execution. Wrong-typed, stale, foreign, closing and
+    /// non-running takes are inert and leave any other link untouched. A
+    /// wake publishes `Ok(())`, an interrupt publishes `Err(-4)` and deadline
+    /// expiry publishes `Err(-110)`.
+    pub fn take_futex_result(&self, run: RunTicket) -> Option<(FutexWaitTicket, Result<(), i32>)> {
+        self.coordinator.take_futex_result(run)
     }
 }
 
@@ -356,6 +382,79 @@ impl DispatchGroup {
     /// not report whether the group or task is still live.
     pub fn binder_identity(&self) -> ProcessIdentity {
         ProcessIdentity::new(self.tgid, self.epoch).expect("live group identity is nonzero")
+    }
+
+    /// Compare an aligned private futex word and enroll this exact running
+    /// task when it matches `expected`. The key is the exact live group epoch
+    /// plus the full 4-byte-aligned address, isolating reused TGIDs and other
+    /// sessions.
+    ///
+    /// Errors in order: invalid/closed group, stale/foreign/closing run,
+    /// non-member task, unaligned address or zero mask -> `-22`; occupied
+    /// async slot including unread results -> `-16` before `read`. `read`
+    /// runs once with no lock and no provisional operation; its captures drop
+    /// outside every lock on all paths. After `read`, revalidation returns
+    /// stale `-22`, occupied slot `-16`, `None` `-14`, mismatch `-11`. A
+    /// matching word whose snapshot of the session-wide wait epoch changed
+    /// returns `Retry` with no state change and no automatic retry; every
+    /// positive valid wake in the session advances that epoch even on another
+    /// key or with no match, so other-key wakes conservatively force `Retry`.
+    ///
+    /// With a stable epoch, `Some(deadline)` is an absolute timestamp and a
+    /// deadline at or before the session watermark returns `-110` without a
+    /// wait; `None` registers no timer (an untimed wake or interrupt still
+    /// probes the shared wheel by operation but has no timer entry). The
+    /// watermark starts at zero and moves only in `advance_deadlines`; wake,
+    /// interrupt and `run_ready` never advance it. Otherwise the task joins
+    /// the FIFO queue with one global operation id and optional single timer,
+    /// notifying `arm_deadline_wait` when the minimum changes. Pending waits
+    /// force `Park`, reject external wake, and force `Requeue` after early
+    /// publication unless the result was taken inline.
+    pub fn wait_private_futex(
+        &self,
+        run: RunTicket,
+        address: u64,
+        expected: u32,
+        mask: u32,
+        deadline: Option<i64>,
+        read: impl FnOnce() -> Option<u32>,
+    ) -> Result<FutexWait, i32> {
+        self.coordinator.wait_private_futex(
+            WaitArgs {
+                tgid: self.tgid,
+                group_epoch: self.epoch,
+                run,
+                address,
+                expected,
+                mask,
+                deadline,
+            },
+            read,
+        )
+    }
+
+    /// Wake up to `count` oldest waiters in FIFO enrollment order on this
+    /// exact live group epoch and 4-byte-aligned address whose mask intersects
+    /// `mask`, ignoring ranks. Invalid group, alignment, zero mask or negative
+    /// `count` -> `-22`; `count == 0` -> `Ok(0)` without touching state or
+    /// epoch. A positive valid wake advances the session-wide wait epoch even
+    /// with no matches or waiters, conservatively forcing concurrent
+    /// compare-and-waits on other keys to `Retry`.
+    ///
+    /// Selected waiters' timers are removed first in one deadline batch, then
+    /// `Ok(())` is published and the number woken returned. `now` is only the
+    /// ready timestamp and never advances the watermark or session clock.
+    /// Untimed waits register no timer, though waking still probes the wheel
+    /// by operation.
+    pub fn wake_private_futex(
+        &self,
+        address: u64,
+        mask: u32,
+        count: i32,
+        now: i64,
+    ) -> Result<usize, i32> {
+        self.coordinator
+            .wake_private_futex(self.tgid, self.epoch, address, mask, count, now)
     }
 
     /// Freeze admission for this exact group's memory lifetime. The pause owns
