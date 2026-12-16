@@ -317,23 +317,128 @@ public class SignalLifecycleTests
     public void CoordinatorRejectsStaleEpochAfterTidReuse()
     {
         using var exit = new NativeExitCoordinator();
+        using var process = new NativeProcess();
+        process[NativeProcess.Field.TGID] = 900;
         var group = exit.RegisterGroup(900);
         Assert.NotEqual(0UL, group);
-        var first = exit.RegisterTask(901, 900, group);
+        using var firstTask = new NativeTask(process, 901);
+        var first = exit.RegisterTask(901, 900, group, firstTask);
         var captured = exit.TaskEpoch(901);
         Assert.NotEqual(0UL, first);
         Assert.Equal(first, captured);
         Assert.True(exit.TaskValid(901, captured));
         Assert.True(exit.CloseTask(901, first));
+        Assert.False(exit.CloseTask(901, first));
         Assert.False(exit.TaskValid(901, captured));
+        Assert.Equal(0UL, exit.RegisterTask(901, 900, group, firstTask));
 
-        var second = exit.RegisterTask(901, 900, group);
+        using var secondTask = new NativeTask(process, 901);
+        var second = exit.RegisterTask(901, 900, group, secondTask);
+        Assert.NotEqual(0UL, second);
         Assert.NotEqual(first, second);
         Assert.False(exit.TaskValid(901, captured));
+        Assert.True(exit.TaskValid(901, second));
+        Assert.False(exit.CloseTask(901, first));
         Assert.True(exit.TaskValid(901, second));
         Assert.Equal(1, exit.CloseGroup(900, group));
         Assert.False(exit.GroupValid(900, group));
         Assert.False(exit.TaskValid(901, second));
+        using var replacement = new NativeTask(process, 901);
+        Assert.Equal(0UL, exit.RegisterTask(901, 900, group, replacement));
+        Assert.Equal(0UL, exit.TaskEpoch(901));
+    }
+
+    [Fact]
+    public void CoordinatorRejectsTaskIdentityMismatchThenRegistersOnRetry()
+    {
+        using var exit = new NativeExitCoordinator();
+        using var process = new NativeProcess();
+        process[NativeProcess.Field.TGID] = 910;
+        var group = exit.RegisterGroup(910);
+        Assert.NotEqual(0UL, group);
+        using var task = new NativeTask(process, 912);
+
+        Assert.Equal(0UL, exit.RegisterTask(911, 910, group, task));
+        Assert.Equal(0UL, exit.RegisterTask(912, 911, group, task));
+        Assert.Equal(0UL, exit.RegisterTask(912, 910, group + 1, task));
+        Assert.Equal(0UL, exit.TaskEpoch(912));
+        process[NativeProcess.Field.TGID] = 911;
+        Assert.Equal(0UL, exit.RegisterTask(912, 910, group, task));
+        process[NativeProcess.Field.TGID] = 910;
+
+        var epoch = exit.RegisterTask(912, 910, group, task);
+        Assert.NotEqual(0UL, epoch);
+        Assert.Equal(epoch, exit.TaskEpoch(912));
+        Assert.True(exit.TaskValid(912, epoch));
+        Assert.True(exit.CloseTask(912, epoch));
+
+        // A task that captured a different PID cannot claim this group even when
+        // its current TGID matches the request.
+        using var movedProcess = new NativeProcess();
+        movedProcess[NativeProcess.Field.TGID] = 921;
+        using var movedTask = new NativeTask(movedProcess, 922);
+        var movedGroup = exit.RegisterGroup(920);
+        Assert.NotEqual(0UL, movedGroup);
+        movedProcess[NativeProcess.Field.TGID] = 920;
+        Assert.Equal(0UL, exit.RegisterTask(922, 920, movedGroup, movedTask));
+        movedProcess[NativeProcess.Field.TGID] = 921;
+        var liveGroup = exit.RegisterGroup(921);
+        Assert.NotEqual(0UL, liveGroup);
+        var movedEpoch = exit.RegisterTask(922, 921, liveGroup, movedTask);
+        Assert.NotEqual(0UL, movedEpoch);
+        Assert.True(exit.TaskValid(922, movedEpoch));
+        Assert.True(exit.CloseTask(922, movedEpoch));
+    }
+
+    [Fact]
+    public void CoordinatorRejectsDuplicateAndCrossCoordinatorTaskClaim()
+    {
+        using var firstExit = new NativeExitCoordinator();
+        using var secondExit = new NativeExitCoordinator();
+        using var process = new NativeProcess();
+        process[NativeProcess.Field.TGID] = 930;
+        using var task = new NativeTask(process, 931);
+        using var duplicate = new NativeTask(process, 931);
+        var firstGroup = firstExit.RegisterGroup(930);
+        var secondGroup = secondExit.RegisterGroup(930);
+        Assert.NotEqual(0UL, firstGroup);
+        Assert.NotEqual(0UL, secondGroup);
+        var epoch = firstExit.RegisterTask(931, 930, firstGroup, task);
+        Assert.NotEqual(0UL, epoch);
+
+        Assert.Equal(0UL, firstExit.RegisterTask(931, 930, firstGroup, task));
+        Assert.Equal(0UL, firstExit.RegisterTask(931, 930, firstGroup, duplicate));
+        Assert.Equal(0UL, secondExit.RegisterTask(931, 930, secondGroup, task));
+        Assert.True(firstExit.TaskValid(931, epoch));
+        Assert.Equal(epoch, firstExit.TaskEpoch(931));
+        Assert.Equal(0UL, secondExit.TaskEpoch(931));
+        Assert.True(firstExit.CloseTask(931, epoch));
+        Assert.Equal(0, firstExit.CloseGroup(930, firstGroup));
+        Assert.Equal(0, secondExit.CloseGroup(930, secondGroup));
+        Assert.False(firstExit.GroupValid(930, firstGroup));
+        Assert.False(secondExit.GroupValid(930, secondGroup));
+    }
+
+    [Fact]
+    public void DisposingOriginalTaskHandleKeepsRegisteredEpochValidUntilClose()
+    {
+        using var exit = new NativeExitCoordinator();
+        using var process = new NativeProcess();
+        process[NativeProcess.Field.TGID] = 950;
+        var group = exit.RegisterGroup(950);
+        Assert.NotEqual(0UL, group);
+        using var task = new NativeTask(process, 951);
+        var epoch = exit.RegisterTask(951, 950, group, task);
+        Assert.NotEqual(0UL, epoch);
+
+        task.Dispose();
+        Assert.True(task.IsClosed);
+        Assert.Equal(epoch, exit.TaskEpoch(951));
+        Assert.True(exit.TaskValid(951, epoch));
+        Assert.True(exit.CloseTask(951, epoch));
+        Assert.False(exit.TaskValid(951, epoch));
+        Assert.Equal(0, exit.CloseGroup(950, group));
+        Assert.False(exit.GroupValid(950, group));
     }
 
     private static bool DrainSchedulerEvents(KernelScheduler scheduler)

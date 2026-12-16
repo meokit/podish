@@ -62,8 +62,9 @@ pub struct Task {
     pub(crate) ready_slot: Arc<AtomicI32>,
     wait: Mutex<Wait>,
     async_op: Mutex<async_op::AsyncOperationState>,
-    // One logical scheduler assignment for this task handle's whole lifetime,
-    // including after the task leaves the ready queue or its session closes.
+    // One logical registration or scheduler binding claim for this task
+    // handle's whole lifetime, including after the task leaves the ready queue,
+    // its session closes or its owned slot closes.
     dispatch_bound: AtomicBool,
 }
 

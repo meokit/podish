@@ -391,7 +391,7 @@ public partial class KernelScheduler : IDisposable
             return false;
         }
 
-        var epoch = _exit.RegisterTask(t.TID, process.TGID, groupEpoch);
+        var epoch = _exit.RegisterTask(t.TID, process.TGID, groupEpoch, t.NativeState);
         if (epoch == 0)
             return false;
 

@@ -359,7 +359,9 @@ fn finish_terminal(state: &mut crate::exit::State, key: TaskKey) {
 impl ExitCoordinator {
     /// Bind one live task identity to a unique engine, memory lifetime and
     /// ready specification. The task must be unqueued, not running or parked,
-    /// and unassigned for its whole handle lifetime.
+    /// and unassigned for its whole handle lifetime. A slot registered by the
+    /// owned entry requires the exact retained Arc allocation, reuses its
+    /// prior registration claim and never rolls that claim back here.
     pub(crate) fn bind_ready(
         &self,
         key: TaskKey,
@@ -385,9 +387,14 @@ impl ExitCoordinator {
             || slot.tgid != task_tgid
             || slot.tgid != task_pid
             || !state.is_live(key)
+            || slot
+                .task
+                .as_ref()
+                .is_some_and(|owned| !Arc::ptr_eq(owned, &task))
         {
             return false;
         }
+        let claimed_here = slot.task.is_none();
         if task.status.0.load(Ordering::Acquire) != TASK_READY
             || task.ready_slot.load(Ordering::Acquire) != -1
         {
@@ -404,7 +411,9 @@ impl ExitCoordinator {
                 return false;
             }
         }
-        if !task.claim_dispatch_binding() {
+        // Owned registration already claimed the lifetime marker; reuse it
+        // and never roll it back if dispatch admission fails below.
+        if claimed_here && !task.claim_dispatch_binding() {
             return false;
         }
         let created = state.dispatch.is_none();
@@ -435,7 +444,9 @@ impl ExitCoordinator {
             None => None,
         };
         let Some(ticket) = admitted else {
-            task.rollback_dispatch_binding();
+            if claimed_here {
+                task.rollback_dispatch_binding();
+            }
             if created {
                 state.dispatch = None;
             }

@@ -845,6 +845,26 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 第一个工作线程用原始等待票据各领取一次成功结果。第二个工作线程检查两个队列都已清空，推进到 130 毫秒也没有额外超时。[测试驱动](../tests/browser/smp/run.py)要求每轮恰好出现一次成功标记。
 
+### 生产任务的身份与地址空间
+
+[任务构造函数](../Fiberish.Core/Core/FiberTask.cs)在登记前创建一次 `NativeTask`。[调度器](../Fiberish.Core/Core/KernelScheduler.cs)以任务编号和生命周期代次记录该实例。构造回滚会撤销登记，任务退出和进程组关闭也会移除相应的登记。恢复和克隆创建新的任务实例，复用编号时仍需新代次。
+
+任务存活期间，[execve](../Fiberish.Core/Core/Process.cs)会换入新的 `VMAManager`，同时沿用原来的 `MemoryRuntimeContext`。[fork](../Fiberish.Core/Memory/VMAManager.cs)创建的地址空间也可共享这个上下文。因此登记时只能固定任务对象。每次执行仍要检查当前地址空间，并在实际访问期间持有内存保护。[原生执行请求](../Fiberish.Core/Core/KernelScheduler.AArch64Smp.cs)携带当前 `AddressSpaceIdentity`，映射失效确认则使用 `MappingOwnerId`。
+
+### 登记时由 Rust 保留真实任务
+
+[生产登记入口](../Fiberish.Core/Core/NativeExitCoordinator.cs)把 `NativeTask` 作为 SafeHandle 传给 [Rust 退出协调器](../Fiberish.Kernel/src/exit.rs)。一次调用完成身份检查、领取代次和保留任务引用。登记前校验线程编号、创建时的 PID 和当前 TGID。在协调器锁内确认任务组代次、编号空闲和代次余量后，才尝试独占该任务实例。两个协调器竞争同一个任务时，只有成功的一方保留引用。
+
+登记成功后，任务槽独立持有一个 `Arc<Task>`。关闭任务、关闭任务组、终止执行或销毁协调器时释放该引用。关闭后同一实例不能再次登记，复用线程编号需要新实例和新代次。对于已持有任务引用的槽，[派发绑定](../Fiberish.Kernel/src/exit/dispatch.rs)还会核对对象地址，拒绝编号相同的其他实例。
+
+[托管测试](../Fiberish.Tests/Core/SignalLifecycleTests.cs)覆盖身份不符后重试、跨协调器重复登记、原句柄释放和编号复用。此时生产任务的就绪选择和轮次推进仍由托管调度器负责。
+
+### 验证任务引用的释放时机
+
+[原生所有权测试](../Fiberish.Kernel/src/exit/ffi_ownership.rs)让两个独立协调器同时尝试登记同一个任务，要求恰好一方成功。失败方不能占用编号，成功方关闭登记后，两边都不能重新登记这个实例。另一个测试用相同的线程编号和进程信息构造新任务，确认它不能替换已登记的实例。
+
+工作线程进入执行回调后，控制线程释放原始句柄和自己的强引用。此时任务槽、派发项和执行中的回调各持有一份任务引用。回调退出后，测试检查任务登记和内存保护均已撤销，最后一份测试引用释放后弱引用也无法再升级。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

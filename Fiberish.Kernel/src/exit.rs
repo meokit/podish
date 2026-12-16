@@ -4,6 +4,7 @@
 //! scheduler applies the queued work, so a recycled TID or TGID never receives
 //! an older task's signal. Closing is terminal: a closed epoch can never be
 //! reopened, and registration always allocates a fresh epoch.
+use crate::task::{fk_task_identity, Task};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,6 +23,9 @@ pub(crate) struct TaskKey {
 struct TaskSlot {
     tgid: i32,
     epoch: u64,
+    // Present when the production owned entry registered this task; holds one
+    // strong reference for the slot lifetime. Controlled entries leave it None.
+    task: Option<Arc<Task>>,
 }
 
 struct GroupSlot {
@@ -148,6 +152,41 @@ fn allocate(state: &mut State) -> Option<u64> {
     Some(next)
 }
 
+// Validate a task registration and return the next epoch without committing
+// it. Callers claim any task marker first and then commit the returned epoch.
+fn prepare_task_registration(state: &State, tid: i32, tgid: i32, group_epoch: u64) -> Option<u64> {
+    if tid <= 0 || tgid <= 0 || group_epoch == 0 {
+        return None;
+    }
+    let group = state.groups.get(&tgid)?;
+    if group.epoch != group_epoch {
+        return None;
+    }
+    // A live TID slot is not overwritten across groups. Managed re-registration
+    // of the same task instance is idempotent and does not call this entry.
+    if state.tasks.contains_key(&tid) {
+        return None;
+    }
+    state.next_epoch.checked_add(1)
+}
+
+fn commit_task_registration(
+    state: &mut State,
+    tid: i32,
+    tgid: i32,
+    epoch: u64,
+    task: Option<Arc<Task>>,
+) {
+    state.next_epoch = epoch;
+    state.tasks.insert(tid, TaskSlot { tgid, epoch, task });
+    state
+        .groups
+        .get_mut(&tgid)
+        .expect("validated live group")
+        .members
+        .insert(tid);
+}
+
 // Shared by the managed ensure entry and controlled Rust groups. The caller
 // rejects an existing group before calling this when creation must be unique.
 fn ensure_group_locked(state: &mut State, tgid: i32) -> Option<u64> {
@@ -245,31 +284,66 @@ pub extern "C" fn fk_exit_task_register(
     tgid: i32,
     group_epoch: u64,
 ) -> u64 {
-    if tid <= 0 || tgid <= 0 || group_epoch == 0 {
+    let mut state = coord.lock();
+    let Some(epoch) = prepare_task_registration(&state, tid, tgid, group_epoch) else {
+        return 0;
+    };
+    commit_task_registration(&mut state, tid, tgid, epoch, None);
+    epoch
+}
+
+/// Register one task lifetime and retain the caller's task allocation for the
+/// slot lifetime.
+///
+/// # Safety
+/// `task` may be null, which is rejected with `0`. Any non-null pointer must
+/// be the original pointer obtained from `fk_task_new` or `Arc::into_raw` for
+/// a live `Task`, with one raw strong reference kept live for the entire call;
+/// `Arc::as_ptr` is not allowed. On success the coordinator retains one
+/// additional strong reference to that exact Arc allocation until the slot is
+/// closed, its group closes or terminal removal drops it. The claim marker is
+/// permanent for the allocation lifetime after successful registration, not
+/// released on process teardown or by this entry.
+#[no_mangle]
+pub unsafe extern "C" fn fk_exit_task_register_owned(
+    coord: &ExitCoordinator,
+    tid: i32,
+    tgid: i32,
+    group_epoch: u64,
+    task: *const Task,
+) -> u64 {
+    if task.is_null() || tid <= 0 || tgid <= 0 || group_epoch == 0 {
+        return 0;
+    }
+    // SAFETY: the caller pins the allocation and its strong reference for the
+    // duration of this call; identity reads acquire no coordinator lock.
+    let task_ref = unsafe { &*task };
+    if fk_task_identity(task_ref, 14) != tid
+        || fk_task_identity(task_ref, 0) != tgid
+        || fk_task_identity(task_ref, 15) != tgid
+    {
         return 0;
     }
     let mut state = coord.lock();
-    let Some(group) = state.groups.get(&tgid) else {
+    // Calculate the next epoch before claiming so exhaustion leaves the task
+    // marker untouched and the live coordinator able to retry.
+    let Some(epoch) = prepare_task_registration(&state, tid, tgid, group_epoch) else {
         return 0;
     };
-    if group.epoch != group_epoch {
+    // The dispatch binding marker is the single permanent lifetime
+    // registration claim, shared with controlled bind_ready across sessions
+    // and after close.
+    if !task_ref.claim_dispatch_binding() {
         return 0;
     }
-    // A live TID slot is not overwritten across groups. Managed re-registration
-    // of the same task instance is idempotent and does not call this entry.
-    if state.tasks.contains_key(&tid) {
-        return 0;
-    }
-    let Some(epoch) = allocate(&mut state) else {
-        return 0;
+    // SAFETY: `task` is the original pointer from `Arc::into_raw`/`fk_task_new`
+    // and its raw strong reference is live for the call; each of these calls
+    // consumes or creates exactly one reference count.
+    let owned = unsafe {
+        Arc::increment_strong_count(task);
+        Arc::from_raw(task)
     };
-    state.tasks.insert(tid, TaskSlot { tgid, epoch });
-    state
-        .groups
-        .get_mut(&tgid)
-        .expect("validated live group")
-        .members
-        .insert(tid);
+    commit_task_registration(&mut state, tid, tgid, epoch, Some(owned));
     epoch
 }
 
@@ -316,6 +390,7 @@ pub extern "C" fn fk_exit_group_close(coord: &ExitCoordinator, tgid: i32, epoch:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::{fk_process_write, Process};
 
     #[test]
     fn task_exit_does_not_invalidate_live_group() {
@@ -588,6 +663,62 @@ mod tests {
             assert!(!state.tasks.contains_key(&tid));
             assert_eq!(state.task_key(tid), None);
         }
+    }
+
+    #[test]
+    fn owned_registration_exhaustion_does_not_retain_claim_or_ref_for_retry() {
+        let coord = ExitCoordinator::default();
+        let group = fk_exit_group_register(&coord, 1200);
+        assert_ne!(group, 0);
+        let process = Process::default();
+        assert_eq!(fk_process_write(&process, 0, 1200), 0);
+        let task = Arc::new(Task::new(&process, 1201));
+        // SAFETY: `raw` is the original `Arc::into_raw` pointer and owns one
+        // strong reference kept live until released exactly once below.
+        let raw = Arc::into_raw(Arc::clone(&task));
+        assert_eq!(Arc::strong_count(&task), 2);
+
+        let resume = {
+            let mut state = coord.lock();
+            let resume = state.next_epoch;
+            state.next_epoch = u64::MAX;
+            resume
+        };
+        // SAFETY: `raw` comes from `Arc::into_raw` and its raw strong
+        // reference stays live across the call; null/identity checks hold.
+        assert_eq!(
+            unsafe { fk_exit_task_register_owned(&coord, 1201, 1200, group, raw) },
+            0
+        );
+        assert_eq!(Arc::strong_count(&task), 2);
+        {
+            let state = coord.lock();
+            assert!(!state.tasks.contains_key(&1201));
+            assert!(state.groups.get(&1200).unwrap().members.is_empty());
+        }
+
+        coord.0.lock().unwrap().next_epoch = resume;
+        // SAFETY: `raw` still owns its raw strong reference for this retry.
+        let epoch = unsafe { fk_exit_task_register_owned(&coord, 1201, 1200, group, raw) };
+        assert_eq!(epoch, resume + 1);
+        assert_eq!(Arc::strong_count(&task), 3);
+        {
+            let state = coord.lock();
+            let slot = state.tasks.get(&1201).expect("owned task slot");
+            assert_eq!(slot.epoch, epoch);
+            assert!(slot
+                .task
+                .as_ref()
+                .is_some_and(|owned| Arc::ptr_eq(owned, &task)));
+            assert!(state.groups.get(&1200).unwrap().members.contains(&1201));
+        }
+
+        assert_eq!(fk_exit_task_close(&coord, 1201, epoch), 1);
+        assert_eq!(Arc::strong_count(&task), 2);
+        // SAFETY: releases the single raw strong reference from `Arc::into_raw`
+        // exactly once after the last use of `raw`.
+        drop(unsafe { Arc::from_raw(raw) });
+        assert_eq!(Arc::strong_count(&task), 1);
     }
 
     #[test]
