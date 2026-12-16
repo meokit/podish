@@ -167,9 +167,12 @@ impl Leases {
     }
 
     /// Claim one owned route under the existing state mutex: generation/open/
-    /// mode check once, pure zero-arg `primary_eligible`, then ranked pure
-    /// `accept`. Rejected/ineligible routes stay unclaimed and fall through;
-    /// the lock is released before return (no CPU entry under it).
+    /// mode check once, zero-arg `primary_eligible` once under that lock, then
+    /// ranked pure `accept`. `primary_eligible` must not invoke callbacks or
+    /// re-enter locks, but may perform this claim's single atomic reservation
+    /// (such as consuming a switch gate); `accept` stays a pure predicate.
+    /// Rejected/ineligible routes stay unclaimed and fall through; the lock is
+    /// released before return (no CPU entry under it).
     pub(crate) fn claim_owned_filtered(
         &self,
         generation: u64,

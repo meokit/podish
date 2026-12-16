@@ -679,11 +679,21 @@ run one owned ready lease in its initial job. All initial submissions
 must have succeeded. If [channel setup](../libfibercpu/src/browser_smp.cpp)
 delays the first guest instruction, the lane keeps its initial scheduling
 inputs until the worker resumes and starts execution. No lease is claimed
-while waiting. The primary must exhaust its budget cleanly, and the worker
-checks for pending modules again before claiming a task. It releases the lease
+while waiting. The primary may exhaust its budget cleanly or park on a
+private futex. In both cases the worker checks the round deadline and
+pending modules again before claiming a task. It releases the lease
 lock before entering the candidate. The owner collects both results on
 one ticket, including during drain. If candidate entry fails, the owner
 keeps the primary work count and reports round failure.
+
+The [Browser syscall handler](../Fiberish.Kernel/src/browser.rs) uses the
+same service code for a park and a wake. A park can grant one switch only
+when the result and slice agree, the kernel reports a wait ticket with a
+nonzero mask and no wakes, and the service bit is the only live stop bit.
+Under the lease lock the worker atomically closes admission before selecting
+a candidate. The gate stays closed even if no route matches. An urgent stop
+or drain that closes the gate first prevents the handoff. The worker keeps
+the service bit set and returns the original wait ticket to the owner.
 
 The [Chrome probe](../tests/browser/smp/probe.cpp) uses controlled entry
 callbacks on real Wasm pthreads. Independent atomics identify the thread
@@ -695,6 +705,13 @@ the interpreter. The primary executes only arithmetic and a branch.
 Before calling `Advance`, the test observes the service bit set by the
 leased guest's syscall. A single completion reports both workloads and
 attributes the stop to the leased task on physical lane 0, virtual CPU 1.
+
+When the primary executes `FUTEX_WAIT_PRIVATE`, the park itself sets
+the service bit. The probe instead observes a release store by the
+leased guest before the first `Advance`. After that call it checks that
+the trace identifies the waiting task, the guest PC points past the
+syscall, and X0 still holds the futex address. The probe then wakes the
+original ticket and drains its completion exactly once.
 
 The owner can submit another job on a completed lane while other lanes
 are still busy. A ready lease or a local futex wake

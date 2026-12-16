@@ -225,6 +225,15 @@ try {
     require(sum(mark == guest_owned_switch_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust guest owned ready switch evidence: {guest_owned_switch_marker}; "
             f"log={rust_thread_marks}")
+    guest_wait_park_switch_marker = (
+        "[b34] browser guest wait park ready switch ok claims=1 waiter=1 lane=0 cpu=1 "
+        "primary_work=200003 primary_pc=+20 primary_service=3 candidate_tid=201 "
+        "candidate_work=2 candidate_pc=+8 candidate_service=1 candidate_flag=0x5a5a1234 "
+        "trace=wait,0,101 stop=service owner_pump=none"
+    )
+    require(sum(mark == guest_wait_park_switch_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust guest wait park ready switch evidence: {guest_wait_park_switch_marker}; "
+            f"log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

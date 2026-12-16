@@ -452,6 +452,20 @@ impl BrowserPoolCore {
         self.switch_gate.load(Ordering::Acquire) == SWITCH_OPEN
     }
 
+    /// Consume the open early-switch gate for the round's first valid parked
+    /// WAIT primary. Runs as the owned primary predicate under the Leases
+    /// lock and only performs an atomic transition; no hook or target read.
+    fn consume_park_switch(&self) -> bool {
+        self.switch_gate
+            .compare_exchange(
+                SWITCH_OPEN,
+                SWITCH_BLOCKED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     fn switch_blocked(&self) -> bool {
         self.switch_gate.load(Ordering::Acquire) == SWITCH_BLOCKED
     }
@@ -709,6 +723,57 @@ fn browser_result_valid(
         && unsafe { slice_tid(target) == target_tid }
 }
 
+/// Verified result envelope for an initial owned Browser primary that parked
+/// in an untimed private futex WAIT. Common payload/target/identity checks
+/// already ran in `try_early_switch`; this reads only result fields and this
+/// lane's own target record. `futex_table` stays an opaque nonzero word and is
+/// never dereferenced, and kernel fields are not walked for pure-budget results.
+fn parked_wait_primary(
+    target: *mut u8,
+    input: &EarlySwitchInput,
+    primary: &BrowserStepResult,
+    raw_service: i32,
+) -> bool {
+    if primary.exit != CPU_SLICE_EXIT_SERVICE
+        || primary.service != 3
+        || raw_service != 3
+        || primary.stop_requested != GUEST_ROUND_SERVICE_STOP
+        || input.target_tid <= 0
+        || primary.consumed_work == 0
+        || primary.promoted != 0
+        || primary.deferred_interrupts != 0
+        || primary.deferred_faults != 0
+        || primary.interrupt_vector >= 0
+    {
+        return false;
+    }
+    unsafe {
+        let futex_table =
+            slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, futex_table));
+        let allowed = slice_allowed_cpus(target);
+        slice_enabled(target) == 1
+            && slice_kernel_cpu(target) == input.pinned_cpu
+            && (allowed == 0 || allowed & (1u64 << input.pinned_cpu) != 0)
+            && futex_table != 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, futexes)) > 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, ticket)) != 0
+            && slice_kernel_u32(target, std::mem::offset_of!(BrowserKernel, mask)) != 0
+            && slice_kernel_u64(target, std::mem::offset_of!(BrowserKernel, address)) & 3 == 0
+            && matches!(
+                slice_kernel_i32(target, std::mem::offset_of!(BrowserKernel, created)),
+                0 | 1
+            )
+            && slice_kernel_i32(target, std::mem::offset_of!(BrowserKernel, woken)) == 0
+    }
+}
+
+fn early_primary_payload(payload: usize, lane: u32, input: &EarlySwitchInput) -> bool {
+    let kind = payload & JOB_KIND_MASK;
+    let index = (payload >> JOB_INDEX_SHIFT) & 0xf;
+    let pinned = ((payload >> JOB_PINNED_SHIFT) & 0x3f) as u32;
+    kind == JOB_KIND_PRIMARY && index == lane as usize && pinned == input.pinned_cpu
+}
+
 fn early_leases(input: &EarlySwitchInput) -> &Leases {
     // SAFETY: the plan's Leases handle is live for the whole active round and
     // is only used for pure admission/claim under its own mutex.
@@ -740,75 +805,12 @@ fn early_candidate_matches(
     binding.tid == tid && binding.state == state
 }
 
-fn try_early_switch(
+fn run_early_lease(
     core: &Arc<BrowserPoolCore>,
     lane: u32,
-    payload: usize,
     input: &EarlySwitchInput,
-    primary: &mut BrowserStepResult,
-) -> Option<EarlySwitchDone> {
-    let kind = payload & JOB_KIND_MASK;
-    let index = (payload >> JOB_INDEX_SHIFT) & 0xf;
-    let pinned = ((payload >> JOB_PINNED_SHIFT) & 0x3f) as u32;
-    if kind != JOB_KIND_PRIMARY || index != lane as usize || pinned != input.pinned_cpu {
-        return None;
-    }
-    let target = input.target_ptr as *mut u8;
-    if target.is_null() || input.pinned_cpu >= 64 {
-        core.block_switch();
-        return None;
-    }
-    if !browser_result_valid(
-        target,
-        input.target_state as usize,
-        input.target_tid,
-        input.pinned_cpu,
-        primary,
-    ) || primary.stop_requested != 0
-        || unsafe { slice_service(target) != 0 }
-        || needs_owner_rendezvous(primary)
-    {
-        core.block_switch();
-        return None;
-    }
-    if !pure_budget_can_continue(primary)
-        || !unsafe { kernel_activity_clear(target) }
-        || input
-            .horizon
-            .is_some_and(|horizon| Instant::now() >= horizon)
-    {
-        return None;
-    }
-    if unsafe { slice_enabled(target) } != 0 {
-        let allowed = unsafe { slice_allowed_cpus(target) };
-        if allowed != 0 && allowed & (1u64 << input.pinned_cpu) == 0 {
-            return None;
-        }
-    }
-    // Live hooks stay outside every Rust lock. Pending module work or a live
-    // stop request makes this initial step ineligible for an early claim.
-    if core.pending(lane) {
-        return None;
-    }
-    let live_stop = core.stop_requested(lane);
-    if live_stop != 0 {
-        // On this pure-budget path the worker owns the only copy of the
-        // observed ambient stop. Carry exactly its SERVICE/URGENT bits so
-        // owner tracing does not have to re-read a transient hook.
-        primary.stop_requested |=
-            live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS);
-        core.block_switch();
-        return None;
-    }
-    let claimed = early_leases(input).claim_owned_filtered(
-        input.lease_generation,
-        input.pinned_cpu,
-        || core.switch_open(),
-        |slot, binding| early_candidate_matches(input, input.pinned_cpu, slot, binding),
-    );
-    let slot = claimed?;
-    debug_assert!(slot >= 0 && (slot as u32) < input.candidate_count);
-    let slot = slot as u32;
+    slot: u32,
+) -> EarlySwitchDone {
     let mut result = BrowserStepResult::default();
     let ok = core.execute_v2(
         lane,
@@ -826,7 +828,110 @@ fn try_early_switch(
     {
         core.block_switch();
     }
-    Some(EarlySwitchDone { slot, result })
+    EarlySwitchDone { slot, result }
+}
+
+fn try_early_switch(
+    core: &Arc<BrowserPoolCore>,
+    lane: u32,
+    payload: usize,
+    input: &EarlySwitchInput,
+    primary: &mut BrowserStepResult,
+) -> Option<EarlySwitchDone> {
+    if !early_primary_payload(payload, lane, input) {
+        if needs_owner_rendezvous(primary) || primary.stop_requested != 0 {
+            core.block_switch();
+        }
+        return None;
+    }
+    let target = input.target_ptr as *mut u8;
+    if target.is_null() || input.pinned_cpu >= 64 {
+        core.block_switch();
+        return None;
+    }
+    if !browser_result_valid(
+        target,
+        input.target_state as usize,
+        input.target_tid,
+        input.pinned_cpu,
+        primary,
+    ) {
+        core.block_switch();
+        return None;
+    }
+    let raw_service = unsafe { slice_service(target) };
+    let park = parked_wait_primary(target, input, primary, raw_service);
+    if !park {
+        if primary.stop_requested != 0 || raw_service != 0 || needs_owner_rendezvous(primary) {
+            core.block_switch();
+            return None;
+        }
+        if !pure_budget_can_continue(primary) || !unsafe { kernel_activity_clear(target) } {
+            return None;
+        }
+    }
+    // Both pure-budget and parked WAIT switches share the wall horizon. An
+    // expired park closes the gate permanently before completion; pure-budget
+    // expiry keeps its existing no-block result.
+    if input
+        .horizon
+        .is_some_and(|horizon| Instant::now() >= horizon)
+    {
+        if park {
+            core.block_switch();
+        }
+        return None;
+    }
+    if !park && unsafe { slice_enabled(target) } != 0 {
+        let allowed = unsafe { slice_allowed_cpus(target) };
+        if allowed != 0 && allowed & (1u64 << input.pinned_cpu) == 0 {
+            return None;
+        }
+    }
+    // Live hooks stay outside every Rust lock. Pending module work and a live
+    // stop make the initial step ineligible; park rejection closes the gate
+    // permanently while pure-budget keeps its existing result.
+    if core.pending(lane) {
+        if park {
+            core.block_switch();
+        }
+        return None;
+    }
+    let expected_stop = if park { GUEST_ROUND_SERVICE_STOP } else { 0 };
+    let live_stop = core.stop_requested(lane);
+    if live_stop != expected_stop {
+        // Carry exactly the observed SERVICE/URGENT bits so owner tracing does
+        // not have to re-read a transient hook; the service bit stays set.
+        primary.stop_requested |=
+            live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS);
+        core.block_switch();
+        return None;
+    }
+    let claimed = early_leases(input).claim_owned_filtered(
+        input.lease_generation,
+        input.pinned_cpu,
+        || {
+            if park {
+                // Only the first valid park consumes OPEN -> BLOCKED inside
+                // the existing owned primary predicate.
+                core.consume_park_switch()
+            } else {
+                core.switch_open()
+            }
+        },
+        |slot, binding| early_candidate_matches(input, input.pinned_cpu, slot, binding),
+    );
+    let Some(slot) = claimed else {
+        if park {
+            // A valid park leaves the gate blocked even when the owned primary
+            // predicate was skipped (closed/stale leases, no active CPU mask,
+            // staging or already-blocked gate) or no candidate route matched.
+            core.block_switch();
+        }
+        return None;
+    };
+    debug_assert!(slot >= 0 && (slot as u32) < input.candidate_count);
+    Some(run_early_lease(core, lane, input, slot as u32))
 }
 
 fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> StepAction {
@@ -890,18 +995,21 @@ fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> Ste
     if !ok || result.accepted == 0 {
         return fail_step(core, lane, step);
     }
-    if needs_owner_rendezvous(&result) || result.stop_requested != 0 {
-        core.block_switch();
-    }
     let mut output = LaneOutput {
         primary: result,
         early: None,
     };
+    if early.is_none()
+        && (needs_owner_rendezvous(&output.primary) || output.primary.stop_requested != 0)
+    {
+        core.block_switch();
+    }
     if let Some(input) = &early {
         // Both a direct initial step and a validated resumed initial primary
-        // may attempt the switch; try_early_switch re-checks live pending work
-        // and every eligibility/identity gate, so resolved notifications no
-        // longer inherit a stale veto while still-live work blocks the lease.
+        // may attempt the switch (pure budget or a parked private WAIT);
+        // try_early_switch makes the single payload/identity/eligibility
+        // decision and closes the gate for every rendezvous/stop rejection,
+        // including invalid payload, elapsed horizon, pending work or stop.
         output.early = try_early_switch(core, lane, step.payload, input, &mut output.primary);
     }
     store_output(core, lane, output);
