@@ -423,6 +423,12 @@ public partial class KernelScheduler : IDisposable
         task.LifecycleEpoch = 0;
     }
 
+    internal bool TryClaimReady(FiberTask task)
+    {
+        if (_disposed) return false;
+        return _exit.TryClaimReady(task.LifecycleEpoch, task.NativeState);
+    }
+
     internal bool ValidateProcessLifecycle(Process process) =>
         process.LifecycleEpoch != 0 && _exit.GroupValid(process.TGID, process.LifecycleEpoch);
 

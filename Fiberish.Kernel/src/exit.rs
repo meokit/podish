@@ -4,11 +4,13 @@
 //! scheduler applies the queued work, so a recycled TID or TGID never receives
 //! an older task's signal. Closing is terminal: a closed epoch can never be
 //! reopened, and registration always allocates a fresh epoch.
-use crate::task::{fk_task_identity, Task};
+use crate::task::{fk_task_claim_ready, fk_task_identity, Task};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod claim_ready;
 pub(crate) mod controlled;
 pub(crate) mod dispatch;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -345,6 +347,38 @@ pub unsafe extern "C" fn fk_exit_task_register_owned(
     };
     commit_task_registration(&mut state, tid, tgid, epoch, Some(owned));
     epoch
+}
+
+// Claim one dequeued ready task owned by this coordinator slot. The coordinator
+// lock stays held across the dequeue check and READY -> RUNNING transition so a
+// concurrent close cannot observe the task as both ready and claimed.
+#[no_mangle]
+pub extern "C" fn fk_exit_task_claim_ready(
+    coord: &ExitCoordinator,
+    epoch: u64,
+    task: &Task,
+) -> i32 {
+    if epoch == 0 {
+        return 0;
+    }
+    let tid = fk_task_identity(task, 14);
+    let state = coord.lock();
+    let Some(slot) = state.tasks.get(&tid) else {
+        return 0;
+    };
+    if slot.epoch != epoch
+        || !state
+            .groups
+            .get(&slot.tgid)
+            .is_some_and(|group| group.members.contains(&tid))
+        || !slot
+            .task
+            .as_deref()
+            .is_some_and(|owned| std::ptr::eq(owned, task))
+    {
+        return 0;
+    }
+    fk_task_claim_ready(task)
 }
 
 #[no_mangle]

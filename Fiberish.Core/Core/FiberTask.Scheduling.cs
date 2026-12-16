@@ -25,7 +25,7 @@ public partial class FiberTask
     // execution uses a separate, generation-checked lease until join.
     internal bool TryClaimReady()
     {
-        if (NativeTask.fk_task_claim_ready(NativeState) == 0) return false;
+        if (!CommonKernel.TryClaimReady(this)) return false;
         RetainRealtimePosition = IsRealtime;
         return true;
     }

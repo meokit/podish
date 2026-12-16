@@ -22,6 +22,8 @@ internal sealed class NativeExitCoordinator : SafeHandleZeroOrMinusOneIsInvalid
     internal ulong TaskEpoch(int tid) => fk_exit_task_epoch(this, tid);
     internal bool TaskValid(int tid, ulong epoch) => fk_exit_task_valid(this, tid, epoch) != 0;
     internal bool CloseTask(int tid, ulong epoch) => fk_exit_task_close(this, tid, epoch) != 0;
+    internal bool TryClaimReady(ulong epoch, NativeTask task) =>
+        fk_exit_task_claim_ready(this, epoch, task) != 0;
     internal int CloseGroup(int tgid, ulong epoch) => fk_exit_group_close(this, tgid, epoch);
 
     [DllImport(Lib)] private static extern nint fk_exit_new();
@@ -34,5 +36,6 @@ internal sealed class NativeExitCoordinator : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern ulong fk_exit_task_epoch(NativeExitCoordinator coordinator, int tid);
     [DllImport(Lib)] private static extern int fk_exit_task_valid(NativeExitCoordinator coordinator, int tid, ulong epoch);
     [DllImport(Lib)] private static extern int fk_exit_task_close(NativeExitCoordinator coordinator, int tid, ulong epoch);
+    [DllImport(Lib)] private static extern int fk_exit_task_claim_ready(NativeExitCoordinator coordinator, ulong epoch, NativeTask task);
     [DllImport(Lib)] private static extern int fk_exit_group_close(NativeExitCoordinator coordinator, int tgid, ulong epoch);
 }

@@ -338,6 +338,64 @@ public class KernelSchedulerTests
     }
 
     [Fact]
+    public void ClaimReadyRejectsClosedTaskEpochAndAllowsFreshReplacement()
+    {
+        using var kernel = new KernelScheduler();
+        var process = CreateMockProcess(100);
+        kernel.RegisterProcess(process);
+        var stale = new FiberTask(101, process, new MockEngine(), kernel);
+        kernel.RestoreCheckpointRunQueues([], []);
+        var staleEpoch = stale.LifecycleEpoch;
+        kernel.DetachTask(stale);
+        stale.Status = FiberTaskStatus.Ready;
+        Assert.False(stale.TryClaimReady());
+        Assert.Equal(FiberTaskStatus.Ready, stale.Status);
+
+        var fresh = new FiberTask(101, process, new MockEngine(), kernel);
+        Assert.NotEqual(staleEpoch, fresh.LifecycleEpoch);
+        kernel.RestoreCheckpointRunQueues([], []);
+        Assert.True(fresh.TryClaimReady());
+        Assert.Equal(FiberTaskStatus.Running, fresh.Status);
+    }
+
+    [Fact]
+    public void ClaimReadyAfterSchedulerDisposeDoesNotReviveReadyTask()
+    {
+        using var kernel = new KernelScheduler();
+        var task = new FiberTask(101, CreateMockProcess(100), new MockEngine(), kernel);
+        kernel.RestoreCheckpointRunQueues([], []);
+        kernel.Dispose();
+        Assert.False(task.TryClaimReady());
+        Assert.Equal(FiberTaskStatus.Ready, task.Status);
+    }
+
+    [Fact]
+    public void ClaimReadyRejectsTaskHandleFromMirroredSchedulerWithSameEpochs()
+    {
+        using var left = new KernelScheduler();
+        using var right = new KernelScheduler();
+        var leftProcess = CreateMockProcess(100);
+        var rightProcess = CreateMockProcess(100);
+        left.RegisterProcess(leftProcess);
+        right.RegisterProcess(rightProcess);
+        var leftTask = new FiberTask(101, leftProcess, new MockEngine(), left);
+        var rightTask = new FiberTask(101, rightProcess, new MockEngine(), right);
+        Assert.NotEqual(0UL, leftTask.LifecycleEpoch);
+        Assert.Equal(leftTask.LifecycleEpoch, rightTask.LifecycleEpoch);
+        left.RestoreCheckpointRunQueues([], []);
+        right.RestoreCheckpointRunQueues([], []);
+
+        Assert.False(left.TryClaimReady(rightTask));
+        Assert.False(right.TryClaimReady(leftTask));
+        Assert.Equal(FiberTaskStatus.Ready, leftTask.Status);
+        Assert.Equal(FiberTaskStatus.Ready, rightTask.Status);
+        Assert.True(leftTask.TryClaimReady());
+        Assert.True(rightTask.TryClaimReady());
+        Assert.Equal(FiberTaskStatus.Running, leftTask.Status);
+        Assert.Equal(FiberTaskStatus.Running, rightTask.Status);
+    }
+
+    [Fact]
     public void ReadyTokensSurviveTidReuseAndCheckpointReordering()
     {
         using var kernel = new KernelScheduler();

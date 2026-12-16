@@ -865,6 +865,18 @@ ctest --test-dir build/tlb -R '^tlb_' --no-tests=error --output-on-failure
 
 工作线程进入执行回调后，控制线程释放原始句柄和自己的强引用。此时任务槽、派发项和执行中的回调各持有一份任务引用。回调退出后，测试检查任务登记和内存保护均已撤销，最后一份测试引用释放后弱引用也无法再升级。
 
+### 普通就绪领取与批量候选的区别
+
+[普通领取入口](../Fiberish.Core/Core/FiberTask.Scheduling.cs)在任务出队后运行。这时 `ready_slot` 已经为空，任务状态仍须为 `Ready`。该入口供单任务、AArch64、i386 和混合轮次的普通派发共用。
+
+[Native 候选](../Fiberish.Core/Core/KernelScheduler.ReadyLeases.cs)在运行过程中保留队列位置，[Rust 执行池](../Fiberish.Kernel/src/resident/cpu.rs)直接领取候选状态，本地 futex 恢复另从 `Waiting` 开始。[Browser 候选](../Fiberish.Core/Core/KernelScheduler.BrowserLeases.cs)在轮次结束后才移除已执行的队列位置。这些路径需要在各自的执行前校验候选身份。对仍在队列中的候选直接要求位置为空会拒绝合法执行。
+
+### 在 Rust 中核对已出队任务的执行资格
+
+[普通领取调用](../Fiberish.Core/Core/FiberTask.Scheduling.cs)经[生产调度器](../Fiberish.Core/Core/KernelScheduler.cs)向 [Rust 退出协调器](../Fiberish.Kernel/src/exit.rs)传递任务代次和 `NativeTask` 句柄。协调器读取任务固有的线程编号，锁定会话，核对代次、所在任务组的成员关系和登记时保留的对象地址。在同一临界区内，只有队列位置已清空且状态仍为 `Ready` 的任务可以原子切换到 `Running`。成功后，托管层才记录实时调度位置。
+
+[原生测试](../Fiberish.Kernel/src/exit/claim_ready.rs)覆盖重复领取、关闭竞争和编号复用。若关闭先完成，旧任务即使处于 `Ready` 也无法领取。若领取先完成，后续关闭撤销登记，已获得执行权的任务按现有流程收尾。[托管测试](../Fiberish.Tests/Core/KernelSchedulerTests.cs)还构造两套编号和代次相同的调度器，验证交换任务句柄时两边均拒绝领取且状态不变。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。
