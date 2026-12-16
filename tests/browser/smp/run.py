@@ -203,6 +203,13 @@ try {
     )
     require(sum(mark == private_wake_op_marker for mark in rust_thread_marks) == 1,
             f"Missing exact Rust private wake op probe evidence: {private_wake_op_marker}; log={rust_thread_marks}")
+    worker_owned_switch_marker = (
+        "[b34] browser worker owned ready switch ok cases=normal,close,service,stop,reject,drain "
+        "claims=1,0,0,0,1,1 owner_pump=none"
+    )
+    require(sum(mark == worker_owned_switch_marker for mark in rust_thread_marks) == 1,
+            f"Missing exact Rust worker owned ready switch evidence: {worker_owned_switch_marker}; "
+            f"log={rust_thread_marks}")
     for marker in (
         "[b23a] rust-tls-capability ",
         "[b23a] rust-thread-lifecycle ok",

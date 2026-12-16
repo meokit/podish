@@ -66,7 +66,6 @@ struct Entry {
 enum ClaimFilter {
     Any,
     AnonymousOnly,
-    #[cfg(not(target_arch = "wasm32"))]
     OwnedOnly,
 }
 
@@ -98,7 +97,6 @@ impl State {
             .is_some_and(|entry| entry.owned.is_some());
         if match filter {
             ClaimFilter::AnonymousOnly => has_owned,
-            #[cfg(not(target_arch = "wasm32"))]
             ClaimFilter::OwnedOnly => !has_owned,
             _ => false,
         } {
@@ -172,7 +170,6 @@ impl Leases {
     /// mode check once, pure zero-arg `primary_eligible`, then ranked pure
     /// `accept`. Rejected/ineligible routes stay unclaimed and fall through;
     /// the lock is released before return (no CPU entry under it).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn claim_owned_filtered(
         &self,
         generation: u64,
@@ -192,6 +189,23 @@ impl Leases {
             primary_eligible,
             &mut |slot, binding| binding.is_some_and(|binding| accept(slot, binding)),
         )
+    }
+
+    /// Browser-only lookup: true once for a generation begun through
+    /// `fk_leases_begin_owned` while that generation is still open. Anonymous
+    /// plans return false without exposing any route or pin.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn owned_open(&self, generation: u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let state = self.state.lock().unwrap();
+        state.open
+            && state.generation == generation
+            && state
+                .entries
+                .first()
+                .is_some_and(|entry| entry.owned.is_some())
     }
 }
 

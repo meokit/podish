@@ -659,6 +659,19 @@ wakes that waiter. The resumed guest saves the return value and executes
 a second wake on the same address. The bucket epoch advances twice before
 the owner calls `Advance` once to collect both results for that round.
 
+A [Browser worker](../Fiberish.Kernel/src/resident/browser.rs) can also
+run one owned ready lease in its initial job. All initial submissions
+must have succeeded. The primary must finish synchronously with a clean
+budget exit and no pending module work. The worker releases the lease
+lock before entering the candidate. The owner collects both results on
+one ticket, including during drain. If candidate entry fails, the owner
+keeps the primary work count and reports round failure.
+
+The [Chrome probe](../tests/browser/smp/probe.cpp) uses controlled entry
+callbacks on real Wasm pthreads. Independent atomics identify the thread
+that enters each callback before the first `Advance`. The probe reads
+the borrowed work records only after terminal completion.
+
 The owner can submit another job on a completed lane while other lanes
 are still busy. A ready lease or a local futex wake
 takes precedence over another slice of the current task. For shared

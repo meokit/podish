@@ -188,6 +188,27 @@ struct ProbeLeaseRoute {
     int32_t rank;
 };
 static_assert(sizeof(ProbeLeaseRoute) == 16);
+
+// Local mirror of the 48-byte Rust OwnedRoute wasm32 ABI.
+struct ProbeOwnedLeaseRoute {
+    uint64_t allowed;
+    int32_t slot;
+    int32_t rank;
+    uint64_t epoch;
+    uint64_t task;
+    uint64_t state;
+    int32_t tid;
+    int32_t ready_slot;
+};
+static_assert(sizeof(ProbeOwnedLeaseRoute) == 48);
+static_assert(offsetof(ProbeOwnedLeaseRoute, allowed) == 0);
+static_assert(offsetof(ProbeOwnedLeaseRoute, slot) == 8);
+static_assert(offsetof(ProbeOwnedLeaseRoute, rank) == 12);
+static_assert(offsetof(ProbeOwnedLeaseRoute, epoch) == 16);
+static_assert(offsetof(ProbeOwnedLeaseRoute, task) == 24);
+static_assert(offsetof(ProbeOwnedLeaseRoute, state) == 32);
+static_assert(offsetof(ProbeOwnedLeaseRoute, tid) == 40);
+static_assert(offsetof(ProbeOwnedLeaseRoute, ready_slot) == 44);
 static_assert(sizeof(BrowserLeasePlan) == 72, "BrowserLeasePlan wasm32 ABI");
 static_assert(offsetof(BrowserLeasePlan, slot) == 40);
 static_assert(offsetof(BrowserLeasePlan, next_work) == 56);
@@ -287,7 +308,23 @@ int AArch64_BrowserStopTraceV1(BrowserSmpPool* pool, uint64_t ticket, void* out,
 void* fk_leases_new();
 void fk_leases_drop(void* leases);
 uint64_t fk_leases_begin(void* leases, const ProbeLeaseRoute* routes, size_t count, uint64_t active);
+uint64_t fk_leases_begin_owned(void* leases, void* coord, const ProbeOwnedLeaseRoute* routes, size_t count,
+                               uint64_t active);
 int32_t fk_leases_end(void* leases, uint64_t generation);
+void* fk_process_new();
+void fk_process_drop(void* process);
+int32_t fk_process_write(void* process, int32_t field, int32_t value);
+void* fk_exit_new();
+void fk_exit_free(void* coord);
+uint64_t fk_exit_group_register(void* coord, int32_t tgid);
+uint64_t fk_exit_task_register_owned(void* coord, int32_t tid, int32_t tgid, uint64_t group_epoch, void* task);
+int32_t fk_exit_task_close(void* coord, int32_t tid, uint64_t epoch);
+void* fk_task_new(void* process, int32_t tid);
+void fk_task_drop(void* task);
+int32_t fk_task_ready_slot(void* task);
+void* fk_ready_new();
+void fk_ready_drop(void* queue);
+int32_t fk_ready_push(void* queue, void* task);
 uint64_t AArch64_BeginBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget,
                                    uint32_t max_us, AArch64_RoundStop* stop, BrowserLeasePlan* plan);
 int AArch64_AdvanceBrowserRound(BrowserSmpPool* pool, uint64_t ticket, uint32_t mode);
@@ -427,6 +464,47 @@ struct ProbeRenewGate {
     }
 };
 
+constexpr uint32_t ProbeOwnedSwitchLane = 1;
+constexpr int32_t ProbeOwnedSwitchPrimaryTid = 101;
+constexpr int32_t ProbeOwnedSwitchCandidateTid = 201;
+constexpr uint32_t ProbeOwnedSwitchPrimaryWork = 7;
+constexpr uint32_t ProbeOwnedSwitchCandidateWork = 3;
+
+// Fresh per-case gate; immutable configuration stays alive through terminal.
+struct ProbeOwnedSwitchGate {
+    const int32_t stop_value;
+    const uint32_t primary_exit;
+    const uint32_t primary_service;
+    const bool reject_candidate;
+    std::atomic<uint32_t> calls{0};
+    std::atomic<uint32_t> primary_state{0}; // 0 idle, 1 entered, 2 returned
+    std::atomic<uint32_t> candidate_state{0};
+    std::atomic<unsigned> primary_thread{0};
+    std::atomic<unsigned> candidate_thread{0};
+    std::atomic<uint32_t> release_primary{0};
+    std::atomic<uint32_t> release_candidate{0};
+    std::atomic<uint32_t> failure{0}; // bit 0 watchdog timeout, higher bits hook violations
+
+    ProbeOwnedSwitchGate(int32_t stop, uint32_t exit, uint32_t service, bool reject)
+        : stop_value(stop)
+        , primary_exit(exit)
+        , primary_service(service)
+        , reject_candidate(reject) {}
+};
+
+// Shared bounded watchdog wait for hook gates and owner-side observations.
+static bool ProbeOwnedSwitchWait(std::atomic<uint32_t>& flag, std::atomic<uint32_t>& failure) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (flag.load(std::memory_order_acquire) == 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            failure.fetch_or(1u, std::memory_order_release);
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
 struct ProbePoolHookState {
     int bind[4]{};
     int pump[4]{};
@@ -442,6 +520,7 @@ struct ProbePoolHookState {
     unsigned close_thread[4]{};
     ProbeIndependentGate* independent = nullptr;
     ProbeRenewGate* renew = nullptr;
+    ProbeOwnedSwitchGate* owned = nullptr;
     int stop_requested_value = 0;
     int reentrant_armed = 0;
     int reentrant_fired = 0;
@@ -686,6 +765,56 @@ static int ProbeIndependentExecute(ProbePoolHookState* state, uint32_t lane, siz
     return 1;
 }
 
+static int ProbeOwnedSwitchExecute(ProbePoolHookState* state, uint32_t lane, size_t payload, BrowserStepResult* out) {
+    auto& gate = *state->owned;
+    if (!out || lane != ProbeOwnedSwitchLane) {
+        gate.failure.fetch_or(2u, std::memory_order_relaxed);
+        return 0;
+    }
+    *out = {};
+    const unsigned observed_thread = ProbeThreadId();
+    const uint32_t call = gate.calls.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    if (call == 1u) {
+        gate.primary_thread.store(observed_thread, std::memory_order_release);
+        if (payload != ProbeEncodedPrimaryPayload(lane))
+            gate.failure.fetch_or(4u, std::memory_order_relaxed);
+        gate.primary_state.store(1u, std::memory_order_release);
+        (void)ProbeOwnedSwitchWait(gate.release_primary, gate.failure);
+        gate.primary_state.store(2u, std::memory_order_release);
+        out->accepted = 1u;
+        out->exit = gate.primary_exit;
+        out->consumed_work = ProbeOwnedSwitchPrimaryWork;
+        out->service = static_cast<int32_t>(gate.primary_service);
+        out->interrupt_vector = -1;
+        out->tid = ProbeOwnedSwitchPrimaryTid;
+        out->pinned_cpu = lane;
+        return 1;
+    }
+    if (call == 2u) {
+        gate.candidate_thread.store(observed_thread, std::memory_order_release);
+        const size_t expected_lease = 1u | ((static_cast<size_t>(lane) & 0x3f) << 6);
+        if (payload != expected_lease)
+            gate.failure.fetch_or(8u, std::memory_order_relaxed);
+        gate.candidate_state.store(1u, std::memory_order_release);
+        (void)ProbeOwnedSwitchWait(gate.release_candidate, gate.failure);
+        gate.candidate_state.store(2u, std::memory_order_release);
+        out->accepted = gate.reject_candidate ? 0u : 1u;
+        out->exit = gate.reject_candidate ? 6u : 0u;
+        out->consumed_work = gate.reject_candidate ? 0u : ProbeOwnedSwitchCandidateWork;
+        out->interrupt_vector = -1;
+        out->tid = ProbeOwnedSwitchCandidateTid;
+        out->pinned_cpu = lane;
+        return gate.reject_candidate ? 0 : 1;
+    }
+    gate.failure.fetch_or(16u, std::memory_order_relaxed);
+    out->accepted = 0u;
+    out->exit = 6u;
+    out->interrupt_vector = -1;
+    out->tid = ProbeOwnedSwitchCandidateTid;
+    out->pinned_cpu = lane;
+    return 0;
+}
+
 extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t payload, BrowserStepResult* out) {
     if (out)
         *out = {};
@@ -694,6 +823,8 @@ extern "C" int ProbePoolExecuteV2Hook(void* context, uint32_t lane, size_t paylo
         ++state->execute[lane];
         state->execute_thread[lane] = ProbeThreadId();
     }
+    if (state && state->owned)
+        return ProbeOwnedSwitchExecute(state, lane, payload, out);
     if (state && state->independent)
         return ProbeIndependentExecute(state, lane, payload, out);
     if (state && state->renew)
@@ -746,6 +877,8 @@ extern "C" int ProbePoolStopRequestedHook(void* context, uint32_t lane) {
         state->stop_trace_set_rc = fk_browser_pool_set_stop_trace_v1(state->stop_trace_handle, 0);
         state->stop_trace_output = out;
     }
+    if (state->owned)
+        return static_cast<int>(state->owned->stop_value);
     return state->stop_requested_value;
 }
 
@@ -1856,6 +1989,257 @@ void TestBrowserLeases() {
     AArch64_DestroyRoundStop(stop);
     X86_DestroyRun(run);
     std::printf("[b23e] browser ready lease switch ok\n");
+}
+
+struct ProbeOwnedTaskRoots {
+    void* process = nullptr;
+    void* coord = nullptr;
+    void* queue = nullptr;
+    void* task = nullptr;
+    void* leases = nullptr;
+    uint64_t group_epoch = 0;
+    uint64_t task_epoch = 0;
+    int32_t tid = 0;
+    int32_t ready_slot = -1;
+    bool closed = false;
+
+    explicit ProbeOwnedTaskRoots(int32_t task_tid)
+        : tid(task_tid) {
+        constexpr int32_t Tgid = 40;
+        process = fk_process_new();
+        assert(process);
+        assert(fk_process_write(process, 0, Tgid) == 0);
+        coord = fk_exit_new();
+        assert(coord);
+        group_epoch = fk_exit_group_register(coord, Tgid);
+        assert(group_epoch != 0);
+        task = fk_task_new(process, tid);
+        assert(task);
+        task_epoch = fk_exit_task_register_owned(coord, tid, Tgid, group_epoch, task);
+        assert(task_epoch != 0);
+        queue = fk_ready_new();
+        assert(queue);
+        ready_slot = fk_ready_push(queue, task);
+        assert(ready_slot >= 0);
+        assert(fk_task_ready_slot(task) == ready_slot);
+    }
+    ~ProbeOwnedTaskRoots() {
+        // Clean lease pins, queue tokens and registration before dropping Task.
+        if (leases)
+            fk_leases_drop(leases);
+        if (queue)
+            fk_ready_drop(queue);
+        if (task && coord && !closed)
+            (void)fk_exit_task_close(coord, tid, task_epoch);
+        if (coord)
+            fk_exit_free(coord);
+        if (task)
+            fk_task_drop(task);
+        if (process)
+            fk_process_drop(process);
+    }
+    uint64_t begin_leases(uint64_t candidate_state) {
+        assert(!leases);
+        leases = fk_leases_new();
+        assert(leases);
+        ProbeOwnedLeaseRoute route{1ull << ProbeOwnedSwitchLane,
+                                   0,
+                                   0,
+                                   task_epoch,
+                                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(task)),
+                                   candidate_state,
+                                   tid,
+                                   ready_slot};
+        const uint64_t generation = fk_leases_begin_owned(leases, coord, &route, 1, 1ull << ProbeOwnedSwitchLane);
+        assert(generation != 0);
+        return generation;
+    }
+    void close_task() {
+        assert(!closed && task && coord);
+        assert(fk_exit_task_close(coord, tid, task_epoch) == 1);
+        closed = true;
+    }
+    int32_t end_leases(uint64_t generation) {
+        return fk_leases_end(leases, generation);
+    }
+};
+
+void TestBrowserWorkerOwnedReadySwitch() {
+    assert(ProbeLivePthreadCountJs() == 0);
+    ProbePoolHookState state{};
+    state.owner_thread = ProbeThreadId();
+    auto hooks = ProbePoolHooksFor(&state);
+    uint32_t threads[4]{};
+    int32_t status = -1;
+    void* pool = fk_browser_pool_create(2, &hooks, threads, &status);
+    assert(pool && status == 1);
+    assert(fk_browser_pool_set_stop_trace_v1(pool, 1) == 1);
+    assert(ProbeLivePthreadCountJs() == 2);
+    const unsigned owner_thread = ProbeThreadId();
+    uint64_t next_generation = 1;
+    auto init_slice = [](BrowserSmpSlice& s, uintptr_t state, int32_t tid) {
+        s = {};
+        s.state = reinterpret_cast<EmuState*>(state);
+        s.kernel.tid = tid;
+        s.kernel.cpu = ProbeOwnedSwitchLane;
+    };
+    enum class Kind { Normal, Close, Service, Stop, Drain, Reject };
+    struct Spec {
+        const char* name;
+        Kind kind;
+        uint32_t advance_mode;
+        int32_t stop_value;
+        uint32_t primary_exit;
+        uint32_t primary_service;
+        bool close_before_release;
+        bool reject;
+        int32_t terminal;
+        int32_t claims;
+    };
+    const Spec cases[] = {
+        {"normal", Kind::Normal, 1, 0, 0, 0, false, false, 1, 1},
+        {"close", Kind::Close, 1, 0, 0, 0, true, false, 1, 0},
+        {"service", Kind::Service, 1, 0, 3, 1, false, false, 1, 0},
+        {"stop", Kind::Stop, 1, 1, 0, 0, false, false, 1, 0},
+        {"drain", Kind::Drain, 2, 0, 0, 0, false, false, 1, 1},
+        {"reject", Kind::Reject, 1, 0, 0, 0, false, true, 0, 1},
+    };
+    for (const Spec& spec : cases) {
+        ProbeOwnedSwitchGate gate(spec.stop_value, spec.primary_exit, spec.primary_service, spec.reject);
+        ProbeOwnedTaskRoots roots(ProbeOwnedSwitchCandidateTid);
+        BrowserSmpSlice slices[2]{};
+        BrowserSmpSlice candidates[1]{};
+        BrowserLeasePlan plan{};
+        init_slice(slices[ProbeOwnedSwitchLane], 0x9000, ProbeOwnedSwitchPrimaryTid);
+        init_slice(candidates[0], 0xa000, ProbeOwnedSwitchCandidateTid);
+        plan.candidates = candidates;
+        plan.candidate_count = 1;
+        plan.reserved = 0;
+        for (uint32_t i = 0; i < 4; ++i)
+            plan.slot[i] = -1;
+        const uint64_t lease_generation = roots.begin_leases(reinterpret_cast<uintptr_t>(candidates[0].state));
+        plan.leases = roots.leases;
+        plan.generation = lease_generation;
+        state.owned = &gate;
+        const uint64_t ticket = fk_browser_pool_begin(pool, 1u << ProbeOwnedSwitchLane, 2u,
+                                                      reinterpret_cast<size_t>(slices), &plan, next_generation++);
+        assert(ticket != 0);
+        auto release_gates = [&] {
+            gate.release_primary.store(1u, std::memory_order_release);
+            gate.release_candidate.store(1u, std::memory_order_release);
+        };
+        auto require = [&](bool ok, const char* check) {
+            if (!ok) {
+                release_gates();
+                std::printf(
+                    "[b34] owned-switch-failure case=%s check=%s primary=%u candidate=%u calls=%u failure=0x%x\n",
+                    spec.name, check, gate.primary_state.load(std::memory_order_acquire),
+                    gate.candidate_state.load(std::memory_order_acquire), gate.calls.load(std::memory_order_acquire),
+                    gate.failure.load(std::memory_order_acquire));
+            }
+            assert(ok);
+        };
+        const bool expect_candidate =
+            spec.kind == Kind::Normal || spec.kind == Kind::Drain || spec.kind == Kind::Reject;
+        require(ProbeOwnedSwitchWait(gate.primary_state, gate.failure), "primary-gate");
+        require(gate.primary_state.load(std::memory_order_acquire) == 1u, "primary-gate-held");
+        if (spec.close_before_release)
+            roots.close_task();
+        if (!expect_candidate)
+            gate.release_candidate.store(1u, std::memory_order_release);
+        gate.release_primary.store(1u, std::memory_order_release);
+        if (expect_candidate) {
+            require(ProbeOwnedSwitchWait(gate.candidate_state, gate.failure), "candidate-before-advance");
+            const unsigned primary = gate.primary_thread.load(std::memory_order_acquire);
+            const unsigned candidate = gate.candidate_thread.load(std::memory_order_acquire);
+            require(primary != 0 && primary == candidate && primary == threads[ProbeOwnedSwitchLane] &&
+                        primary != owner_thread && candidate != owner_thread,
+                    "candidate-worker");
+            gate.release_candidate.store(1u, std::memory_order_release);
+        }
+        const int rc = fk_browser_pool_advance(pool, ticket, spec.advance_mode);
+        require(rc == spec.terminal, "terminal-advance");
+        ProbeStopTraceV1 trace{};
+        require(fk_browser_pool_stop_trace_v1(pool, ticket, &trace, ProbeStopTraceSize) == 1, "trace-snapshot");
+        if (spec.kind == Kind::Stop)
+            require(trace.phase == ProbeStopTracePhaseTerminal &&
+                        trace.terminal_state == ProbeStopTraceTerminalSuccess && trace.failed == 0 &&
+                        trace.reason == ProbeStopTraceReasonService && trace.observed_stop_bits == 1 &&
+                        trace.observed_lane == ProbeStopTraceLaneNone && trace.logical_tid == ProbeStopTraceTidNone &&
+                        trace.remaining_ticket_mask == 0,
+                    "stop-trace");
+        else if (spec.kind == Kind::Service)
+            require(trace.reason == ProbeStopTraceReasonService && trace.observed_lane == ProbeOwnedSwitchLane &&
+                        trace.logical_tid == ProbeOwnedSwitchPrimaryTid,
+                    "service-trace");
+        else if (spec.kind == Kind::Drain)
+            require(trace.phase == ProbeStopTracePhaseTerminal &&
+                        trace.terminal_state == ProbeStopTraceTerminalSuccess &&
+                        trace.reason == ProbeStopTraceReasonMode2,
+                    "drain-trace");
+        else if (spec.kind == Kind::Normal)
+            require(trace.phase == ProbeStopTracePhaseTerminal &&
+                        trace.terminal_state == ProbeStopTraceTerminalSuccess &&
+                        trace.reason == ProbeStopTraceReasonNormal,
+                    "normal-trace");
+        else if (spec.kind == Kind::Reject)
+            require(trace.phase == ProbeStopTracePhaseTerminal &&
+                        trace.terminal_state == ProbeStopTraceTerminalFailed && trace.failed == 1,
+                    "reject-trace");
+        require(fk_browser_pool_advance(pool, ticket, 1) == -1, "stale-advance");
+        require(gate.primary_state.load(std::memory_order_acquire) == 2u &&
+                    gate.primary_thread.load(std::memory_order_acquire) == threads[ProbeOwnedSwitchLane] &&
+                    gate.primary_thread.load(std::memory_order_acquire) != owner_thread,
+                "primary-worker");
+        require(gate.failure.load(std::memory_order_acquire) == 0u, "hook-health");
+        require(plan.slot[0] == -1 && plan.first_work[0] == 0 && plan.next_work[0] == 0 &&
+                    slices[0].executed_lane == 0 && slices[0].executed_work == 0,
+                "inactive-lane");
+        require(plan.first_work[1] == ProbeOwnedSwitchPrimaryWork &&
+                    slices[1].executed_lane == ProbeOwnedSwitchLane + 1 &&
+                    slices[1].executed_work == ProbeOwnedSwitchPrimaryWork &&
+                    slices[1].kernel.tid == ProbeOwnedSwitchPrimaryTid && slices[1].kernel.enabled == 0 &&
+                    slices[1].kernel.cpu == ProbeOwnedSwitchLane,
+                "primary-result");
+        require(candidates[0].kernel.tid == ProbeOwnedSwitchCandidateTid && candidates[0].kernel.enabled == 0 &&
+                    candidates[0].kernel.cpu == ProbeOwnedSwitchLane && candidates[0].service == 0,
+                "candidate-identity");
+        const int32_t claims = roots.end_leases(lease_generation);
+        require(claims == spec.claims, "claims");
+        if (expect_candidate) {
+            require(gate.calls.load(std::memory_order_acquire) == 2u &&
+                        gate.candidate_state.load(std::memory_order_acquire) == 2u &&
+                        gate.candidate_thread.load(std::memory_order_acquire) ==
+                            gate.primary_thread.load(std::memory_order_acquire),
+                    "candidate-hooks");
+        } else {
+            require(gate.calls.load(std::memory_order_acquire) == 1u &&
+                        gate.candidate_state.load(std::memory_order_acquire) == 0u &&
+                        gate.candidate_thread.load(std::memory_order_acquire) == 0u,
+                    "no-early-candidate");
+        }
+        if (spec.kind == Kind::Normal || spec.kind == Kind::Drain) {
+            require(plan.slot[1] == 0 && plan.next_work[1] == ProbeOwnedSwitchCandidateWork &&
+                        candidates[0].executed_lane == ProbeOwnedSwitchLane + 1 &&
+                        candidates[0].executed_work == ProbeOwnedSwitchCandidateWork,
+                    "candidate-result");
+        } else if (spec.kind == Kind::Reject) {
+            // Claimed candidate rejection still preserves the primary result.
+            require(plan.first_work[1] == ProbeOwnedSwitchPrimaryWork &&
+                        slices[1].executed_lane == ProbeOwnedSwitchLane + 1 &&
+                        slices[1].executed_work == ProbeOwnedSwitchPrimaryWork,
+                    "rejected-primary-preserved");
+        } else {
+            require(plan.slot[1] == -1 && plan.next_work[1] == 0 && candidates[0].executed_lane == 0 &&
+                        candidates[0].executed_work == 0,
+                    "no-candidate-result");
+        }
+        state.owned = nullptr;
+    }
+    assert(fk_browser_pool_destroy(pool) == 1);
+    assert(ProbeLivePthreadCountJs() == 0);
+    std::printf("[b34] browser worker owned ready switch ok cases=normal,close,service,stop,reject,drain "
+                "claims=1,0,0,0,1,1 owner_pump=none\n");
 }
 
 void TestBrowserIndependentLaneJobs() {
@@ -3753,6 +4137,7 @@ int main() {
     TestBrowserPoolRawRejectionAndReentrant();
     TestBrowserPoolProductionLifecycle();
     TestBrowserLeases();
+    TestBrowserWorkerOwnedReadySwitch();
     TestBrowserIndependentLaneJobs();
     TestBrowserPendingDispatch();
     TestBrowserActiveDestroy();

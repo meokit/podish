@@ -47,6 +47,18 @@ const CREATE_LIVE_PEER: i32 = 2;
 const GUEST_ROUND_SERVICE_STOP: u32 = 1;
 const GUEST_ROUND_URGENT_INGRESS: u32 = 2;
 const RESERVED_TICKET: u64 = u64::MAX;
+const SWITCH_DISABLED: u32 = 0;
+const SWITCH_STAGING: u32 = 1;
+const SWITCH_OPEN: u32 = 2;
+const SWITCH_BLOCKED: u32 = 3;
+// Owned rounds have at most MAX_LANES primary targets and candidates with
+// MAX_TARGET_CONTINUATIONS continuations each (mode-3 renewal is plan-less).
+// Each candidate's initial run is counted once whether the owner or the worker
+// claims it, so the round can never exceed fresh_cap or MAX_FRESH_JOBS.
+const _: () = assert!(
+    MAX_LANES * MAX_TARGET_CONTINUATIONS + MAX_LANES * (MAX_TARGET_CONTINUATIONS + 1)
+        <= MAX_FRESH_JOBS
+);
 static NEXT_SUBMISSION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_submission_id() -> Option<u64> {
@@ -328,13 +340,52 @@ struct Startup {
     failed: bool,
 }
 
-struct LaneResult {
-    cell: UnsafeCell<BrowserStepResult>,
+/// Compact copy of one initial primary lane's immutable early-switch inputs.
+/// Written by the owner before initial submit, consumed and cleared by that
+/// lane's worker on its next step, and never shared with sibling lanes.
+#[derive(Clone, Copy)]
+struct EarlySwitchInput {
+    leases: usize,
+    lease_generation: u64,
+    target_ptr: usize,
+    target_state: u64,
+    target_tid: i32,
+    pinned_cpu: u32,
+    candidate_states: [u64; MAX_LANES as usize],
+    candidate_tids: [i32; MAX_LANES as usize],
+    candidate_allowed: [u64; MAX_LANES as usize],
+    candidate_count: u32,
+    horizon: Option<Instant>,
 }
 
-// SAFETY: only the owning lane writes its slot before publishing a tracked
-// completion; the host reads it only after consuming that completion. The
-// pool completion mutex provides the release/acquire edge between them.
+#[derive(Clone, Copy, Default)]
+struct EarlySwitchDone {
+    slot: u32,
+    result: BrowserStepResult,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaneOutput {
+    primary: BrowserStepResult,
+    early: Option<EarlySwitchDone>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaneCell {
+    output: LaneOutput,
+    input: Option<EarlySwitchInput>,
+}
+
+struct LaneResult {
+    cell: UnsafeCell<LaneCell>,
+}
+
+// SAFETY: the owner writes `input` before submitting that lane's tracked job;
+// the owning worker takes and clears it at step start, then overwrites
+// `output` before publishing the tracked completion. The owner reads `output`
+// only after consuming that completion (the pool completion mutex provides the
+// release/acquire edge) and clears `input` only while no job is outstanding or
+// after terminal/start-failure drain. No lane touches a sibling's cell.
 unsafe impl Sync for LaneResult {}
 
 struct BrowserPoolCore {
@@ -347,11 +398,61 @@ struct BrowserPoolCore {
     failed_lane: AtomicI32,
     closing: AtomicBool,
     closed_mask: AtomicU32,
+    switch_gate: AtomicU32,
     results: [LaneResult; MAX_LANES as usize],
 }
 
 impl BrowserPoolCore {
+    fn reset_switch(&self, owned: bool) {
+        self.switch_gate.store(
+            if owned {
+                SWITCH_STAGING
+            } else {
+                SWITCH_DISABLED
+            },
+            Ordering::Release,
+        );
+    }
+
+    fn publish_switch(&self) -> bool {
+        self.switch_gate
+            .compare_exchange(
+                SWITCH_STAGING,
+                SWITCH_OPEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn block_switch(&self) {
+        let mut state = self.switch_gate.load(Ordering::Acquire);
+        loop {
+            if state != SWITCH_STAGING && state != SWITCH_OPEN {
+                return;
+            }
+            match self.switch_gate.compare_exchange_weak(
+                state,
+                SWITCH_BLOCKED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    fn switch_open(&self) -> bool {
+        self.switch_gate.load(Ordering::Acquire) == SWITCH_OPEN
+    }
+
+    fn switch_blocked(&self) -> bool {
+        self.switch_gate.load(Ordering::Acquire) == SWITCH_BLOCKED
+    }
+
     fn record_failure(&self, lane: u32) {
+        self.block_switch();
         let _ =
             self.failed_lane
                 .compare_exchange(-1, lane as i32, Ordering::AcqRel, Ordering::Acquire);
@@ -547,20 +648,188 @@ fn needs_owner_rendezvous(out: &BrowserStepResult) -> bool {
         || out.deferred_faults != 0
 }
 
-fn store_result(core: &Arc<BrowserPoolCore>, lane: u32, result: BrowserStepResult) {
+fn prep_early_input(core: &BrowserPoolCore, lane: u32, input: EarlySwitchInput) {
     if (lane as usize) < MAX_LANES as usize {
         unsafe {
-            *core.results[lane as usize].cell.get() = result;
+            (*core.results[lane as usize].cell.get()).input = Some(input);
         }
     }
 }
 
-fn load_result(core: &BrowserPoolCore, lane: usize) -> BrowserStepResult {
-    unsafe { *core.results[lane].cell.get() }
+fn clear_early_inputs(core: &BrowserPoolCore) {
+    for lane in 0..MAX_LANES as usize {
+        unsafe {
+            (*core.results[lane].cell.get()).input = None;
+        }
+    }
+}
+
+fn take_early_input(core: &BrowserPoolCore, lane: u32) -> Option<EarlySwitchInput> {
+    if (lane as usize) >= MAX_LANES as usize {
+        return None;
+    }
+    unsafe { (*core.results[lane as usize].cell.get()).input.take() }
+}
+
+fn store_output(core: &BrowserPoolCore, lane: u32, output: LaneOutput) {
+    if (lane as usize) < MAX_LANES as usize {
+        unsafe {
+            (*core.results[lane as usize].cell.get()).output = output;
+        }
+    }
+}
+
+fn load_output(core: &BrowserPoolCore, lane: usize) -> LaneOutput {
+    unsafe { (*core.results[lane].cell.get()).output }
+}
+
+fn result_identity_valid(out: &BrowserStepResult, target_tid: i32, pinned_cpu: u32) -> bool {
+    out.accepted != 0
+        && out.tid == target_tid
+        && target_tid >= 0
+        && out.pinned_cpu == pinned_cpu
+        && out.pinned_cpu < 64
+}
+
+fn browser_result_valid(
+    target: *mut u8,
+    target_state: usize,
+    target_tid: i32,
+    pinned_cpu: u32,
+    result: &BrowserStepResult,
+) -> bool {
+    result_identity_valid(result, target_tid, pinned_cpu)
+        && target_state != 0
+        && unsafe { slice_state(target) as usize == target_state }
+        && unsafe { slice_tid(target) == target_tid }
+}
+
+fn early_leases(input: &EarlySwitchInput) -> &Leases {
+    // SAFETY: the plan's Leases handle is live for the whole active round and
+    // is only used for pure admission/claim under its own mutex.
+    unsafe { &*(input.leases as *const Leases) }
+}
+
+fn early_candidate_matches(
+    input: &EarlySwitchInput,
+    cpu: u32,
+    slot: i32,
+    binding: crate::leases::OwnedBinding,
+) -> bool {
+    if slot < 0 || slot as u32 >= input.candidate_count {
+        return false;
+    }
+    let slot = slot as usize;
+    if slot >= MAX_LANES as usize {
+        return false;
+    }
+    let state = input.candidate_states[slot];
+    let tid = input.candidate_tids[slot];
+    if state == 0 || tid <= 0 {
+        return false;
+    }
+    let allowed = input.candidate_allowed[slot];
+    if allowed != 0 && allowed & (1u64 << cpu) == 0 {
+        return false;
+    }
+    binding.tid == tid && binding.state == state
+}
+
+fn try_early_switch(
+    core: &Arc<BrowserPoolCore>,
+    lane: u32,
+    payload: usize,
+    input: &EarlySwitchInput,
+    primary: &mut BrowserStepResult,
+) -> Option<EarlySwitchDone> {
+    let kind = payload & JOB_KIND_MASK;
+    let index = (payload >> JOB_INDEX_SHIFT) & 0xf;
+    let pinned = ((payload >> JOB_PINNED_SHIFT) & 0x3f) as u32;
+    if kind != JOB_KIND_PRIMARY || index != lane as usize || pinned != input.pinned_cpu {
+        return None;
+    }
+    let target = input.target_ptr as *mut u8;
+    if target.is_null() || input.pinned_cpu >= 64 {
+        core.block_switch();
+        return None;
+    }
+    if !browser_result_valid(
+        target,
+        input.target_state as usize,
+        input.target_tid,
+        input.pinned_cpu,
+        primary,
+    ) || primary.stop_requested != 0
+        || unsafe { slice_service(target) != 0 }
+        || needs_owner_rendezvous(primary)
+    {
+        core.block_switch();
+        return None;
+    }
+    if !pure_budget_can_continue(primary)
+        || !unsafe { kernel_activity_clear(target) }
+        || input
+            .horizon
+            .is_some_and(|horizon| Instant::now() >= horizon)
+    {
+        return None;
+    }
+    if unsafe { slice_enabled(target) } != 0 {
+        let allowed = unsafe { slice_allowed_cpus(target) };
+        if allowed != 0 && allowed & (1u64 << input.pinned_cpu) == 0 {
+            return None;
+        }
+    }
+    // Live hooks stay outside every Rust lock. Pending module work or a live
+    // stop request makes this initial step ineligible for an early claim.
+    if core.pending(lane) {
+        return None;
+    }
+    let live_stop = core.stop_requested(lane);
+    if live_stop != 0 {
+        // On this pure-budget path the worker owns the only copy of the
+        // observed ambient stop. Carry exactly its SERVICE/URGENT bits so
+        // owner tracing does not have to re-read a transient hook.
+        primary.stop_requested |=
+            live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS);
+        core.block_switch();
+        return None;
+    }
+    let claimed = early_leases(input).claim_owned_filtered(
+        input.lease_generation,
+        input.pinned_cpu,
+        || core.switch_open(),
+        |slot, binding| early_candidate_matches(input, input.pinned_cpu, slot, binding),
+    );
+    let slot = claimed?;
+    debug_assert!(slot >= 0 && (slot as u32) < input.candidate_count);
+    let slot = slot as u32;
+    let mut result = BrowserStepResult::default();
+    let ok = core.execute_v2(
+        lane,
+        encode_lease(slot as usize, input.pinned_cpu),
+        &mut result,
+    );
+    if !ok {
+        result.accepted = 0;
+    }
+    let candidate_tid = input.candidate_tids[slot as usize];
+    if !ok
+        || !result_identity_valid(&result, candidate_tid, input.pinned_cpu)
+        || result.stop_requested != 0
+        || needs_owner_rendezvous(&result)
+    {
+        core.block_switch();
+    }
+    Some(EarlySwitchDone { slot, result })
 }
 
 fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> StepAction {
+    let early = take_early_input(core, lane);
+    store_output(core, lane, LaneOutput::default());
+    let mut pending_seen = false;
     if step.resume.is_none() && core.pending(lane) {
+        pending_seen = true;
         let id = reserve_binding(core, lane);
         let armed = core.pump(lane, id);
         if armed < 0 {
@@ -596,6 +865,7 @@ fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> Ste
                 }
                 Ok(PoolFinish::Completed) | Ok(PoolFinish::Stopped) => {
                     cancel_binding(id);
+                    core.block_switch();
                     StepAction::Exited
                 }
                 Err(_) => {
@@ -611,16 +881,31 @@ fn step_action(core: &Arc<BrowserPoolCore>, lane: u32, step: StepContext) -> Ste
 
     let mut result = BrowserStepResult::default();
     let ok = core.execute_v2(lane, step.payload, &mut result);
-    store_result(core, lane, result);
     if !ok || result.accepted == 0 {
         return fail_step(core, lane, step);
     }
+    if needs_owner_rendezvous(&result) || result.stop_requested != 0 {
+        core.block_switch();
+    }
+    let mut output = LaneOutput {
+        primary: result,
+        early: None,
+    };
+    if let Some(input) = &early {
+        if !pending_seen && step.resume.is_none() {
+            output.early = try_early_switch(core, lane, step.payload, input, &mut output.primary);
+        }
+    }
+    store_output(core, lane, output);
     match core
         .pool
         .finish_step(lane as usize, step, StepOutcome::Complete)
     {
         Ok(PoolFinish::Completed) => StepAction::Continue,
-        Ok(PoolFinish::Stopped) => StepAction::Exited,
+        Ok(PoolFinish::Stopped) => {
+            core.block_switch();
+            StepAction::Exited
+        }
         Ok(PoolFinish::Failed) => {
             core.record_failure(lane);
             StepAction::Exited
@@ -842,8 +1127,9 @@ pub unsafe extern "C" fn fk_browser_pool_create(
         failed_lane: AtomicI32::new(-1),
         closing: AtomicBool::new(false),
         closed_mask: AtomicU32::new(0),
+        switch_gate: AtomicU32::new(SWITCH_DISABLED),
         results: std::array::from_fn(|_| LaneResult {
-            cell: UnsafeCell::new(BrowserStepResult::default()),
+            cell: UnsafeCell::new(LaneCell::default()),
         }),
     });
 
@@ -1405,6 +1691,7 @@ unsafe fn begin_round(
             (candidate_count as u32).saturating_mul(MAX_TARGET_CONTINUATIONS.saturating_add(1)),
         )
         .min(MAX_FRESH_JOBS);
+    clear_early_inputs(core);
     let mut lanes = [LaneJob::EMPTY; MAX_LANES as usize];
     let mut max_us = 0u32;
     let mut primary_states: [*mut c_void; MAX_LANES as usize] =
@@ -1555,6 +1842,22 @@ unsafe fn begin_round(
     }
     let all_lanes = (1u32 << count) - 1;
     let full_active = core.lanes >= 2 && count == core.lanes as u32 && active_mask == all_lanes;
+    // Anonymous and no-plan submissions stay entirely out of the early path.
+    let owned_early = if plan.is_null() {
+        None
+    } else {
+        let leases_ptr = unsafe { plan_leases(plan) };
+        let generation = unsafe { plan_generation(plan) };
+        if generation != 0
+            && !leases_ptr.is_null()
+            && unsafe { &*(leases_ptr as *const Leases) }.owned_open(generation)
+        {
+            Some((leases_ptr as *const Leases, generation))
+        } else {
+            None
+        }
+    };
+    core.reset_switch(owned_early.is_some());
     let mut round = BrowserRound {
         count,
         initial_active_mask: active_mask as u64,
@@ -1577,6 +1880,34 @@ unsafe fn begin_round(
         fresh_jobs: 0,
         renewal_closed: false,
     };
+    if let Some((leases, lease_generation)) = owned_early {
+        let leases = leases as usize;
+        let candidate_states: [u64; MAX_LANES as usize] =
+            std::array::from_fn(|slot| round.candidate_states[slot] as usize as u64);
+        for lane in 0..count as usize {
+            if active_mask & (1u32 << lane) == 0 {
+                continue;
+            }
+            let job = round.lanes[lane];
+            prep_early_input(
+                core,
+                lane as u32,
+                EarlySwitchInput {
+                    leases,
+                    lease_generation,
+                    target_ptr: job.target_ptr as usize,
+                    target_state: job.target_state as usize as u64,
+                    target_tid: job.target_tid,
+                    pinned_cpu: job.job_pinned_cpu,
+                    candidate_states,
+                    candidate_tids: round.candidate_tids,
+                    candidate_allowed: round.candidate_allowed,
+                    candidate_count: round.candidate_count,
+                    horizon: round.horizon,
+                },
+            );
+        }
+    }
     trace.begin(generation, active_mask as u64);
     let mut failed_start_lane = None;
     for lane in 0..count as usize {
@@ -1599,6 +1930,7 @@ unsafe fn begin_round(
         }
     }
     if round.failed {
+        core.block_switch();
         if let Some(lane) = failed_start_lane {
             let tid =
                 if (lane as usize) < MAX_LANES as usize && (lane as usize) < round.count as usize {
@@ -1612,10 +1944,119 @@ unsafe fn begin_round(
             core.pool.stop();
             let _ = drain_started_tickets(core, round.running);
         }
+        clear_early_inputs(core);
         finish_trace(trace, generation, true);
         return None;
     }
+    if owned_early.is_some() {
+        let _ = core.publish_switch();
+    }
     Some(round)
+}
+
+fn apply_result_accounting(
+    round: &mut BrowserRound,
+    lane: usize,
+    target: *mut u8,
+    result: &BrowserStepResult,
+) {
+    let previous_work = unsafe { slice_u32(target, SLICE_EXECUTED_WORK) };
+    unsafe {
+        write_slice_u32(target, SLICE_EXECUTED_LANE, lane as u32 + 1);
+        write_slice_u32(
+            target,
+            SLICE_EXECUTED_WORK,
+            accumulate_work(previous_work, result.consumed_work),
+        );
+    }
+    if !round.plan.is_null() {
+        unsafe {
+            let field = if round.lanes[lane].is_primary_target {
+                plan_first_work(round.plan, lane)
+            } else {
+                plan_next_work(round.plan, lane)
+            };
+            let previous = field.read();
+            field.write(accumulate_work(previous, result.consumed_work));
+        }
+    }
+}
+
+fn record_lane_lease(round: &mut BrowserRound, lane: usize, slot: usize, cpu: u32) -> bool {
+    if slot >= MAX_LANES as usize
+        || slot >= round.candidate_count as usize
+        || round.plan.is_null()
+        || round.candidate_claimed & (1u32 << slot) != 0
+    {
+        return false;
+    }
+    let target = unsafe { candidate_slice(round.cand_base, slot) };
+    let state = round.candidate_states[slot];
+    let tid = round.candidate_tids[slot];
+    round.candidate_claimed |= 1u32 << slot;
+    let job = &mut round.lanes[lane];
+    job.target_ptr = target;
+    job.target_state = state;
+    job.target_tid = tid;
+    job.is_primary_target = false;
+    job.lease_slot = slot as u32;
+    job.job_pinned_cpu = cpu;
+    job.continuation_count = 0;
+    unsafe {
+        plan_slot(round.plan, lane).write(slot as i32);
+    }
+    true
+}
+
+fn fail_round(
+    core: &Arc<BrowserPoolCore>,
+    round: &mut BrowserRound,
+    trace: &mut StopTraceRecorder,
+    lane: Option<u32>,
+    tid: i32,
+    stop_bits: u32,
+) {
+    fail_round_trace(trace, round, lane, tid, stop_bits);
+    round.failed = true;
+    round.stop_new = true;
+    core.block_switch();
+    if core.pool.state() == PoolState::Running {
+        core.pool.stop();
+    }
+}
+
+fn settle_lane_result(
+    core: &Arc<BrowserPoolCore>,
+    round: &mut BrowserRound,
+    trace: &mut StopTraceRecorder,
+    lane: usize,
+    result: &BrowserStepResult,
+) -> bool {
+    let job = round.lanes[lane];
+    apply_result_accounting(round, lane, job.target_ptr, result);
+    if !browser_result_valid(
+        job.target_ptr,
+        job.target_state as usize,
+        job.target_tid,
+        job.job_pinned_cpu,
+        result,
+    ) {
+        fail_round(
+            core,
+            round,
+            trace,
+            Some(lane as u32),
+            job.target_tid,
+            result.stop_requested,
+        );
+        return false;
+    }
+    observe_browser_result(trace, round, lane, job.target_tid, job.target_ptr, result);
+    if needs_owner_rendezvous(result) {
+        round.stop_new = true;
+        core.block_switch();
+    }
+    true
 }
 
 /// Process one tracked completion for the actively owned round. The caller
@@ -1637,12 +2078,7 @@ fn process_completion(
         let tid = fail_lane
             .filter(|_| lane < round.count as usize)
             .map_or(-1, |_| round.lanes[lane].target_tid);
-        fail_round_trace(trace, round, fail_lane, tid, 0);
-        round.failed = true;
-        round.stop_new = true;
-        if core.pool.state() == PoolState::Running {
-            core.pool.stop();
-        }
+        fail_round(core, round, trace, fail_lane, tid, 0);
         return;
     }
     let all_lanes_mask = (1u32 << round.count) - 1;
@@ -1671,66 +2107,53 @@ fn process_completion(
     }
     if !envelope_valid || phase != CompletionPhase::Completed {
         let tid = round.lanes[lane].target_tid;
-        fail_round_trace(trace, round, Some(lane as u32), tid, 0);
-        round.failed = true;
-        round.stop_new = true;
-        if core.pool.state() == PoolState::Running {
-            core.pool.stop();
-        }
+        fail_round(core, round, trace, Some(lane as u32), tid, 0);
         return;
     }
-    let result = load_result(core, lane);
-    let target = round.lanes[lane].target_ptr;
-    let previous_work = unsafe { slice_u32(target, SLICE_EXECUTED_WORK) };
-    unsafe {
-        write_slice_u32(target, SLICE_EXECUTED_LANE, lane as u32 + 1);
-        write_slice_u32(
-            target,
-            SLICE_EXECUTED_WORK,
-            accumulate_work(previous_work, result.consumed_work),
-        );
-    }
-    if !round.plan.is_null() {
-        unsafe {
-            let field = if round.lanes[lane].is_primary_target {
-                plan_first_work(round.plan, lane)
-            } else {
-                plan_next_work(round.plan, lane)
-            };
-            let previous = field.read();
-            field.write(accumulate_work(previous, result.consumed_work));
-        }
-    }
-    let target_tid = round.lanes[lane].target_tid;
-    let result_valid = result.accepted != 0
-        && result.tid == target_tid
-        && target_tid >= 0
-        && unsafe { slice_state(target) } == round.lanes[lane].target_state
-        && unsafe { slice_tid(target) } == target_tid
-        && result.pinned_cpu == round.lanes[lane].job_pinned_cpu
-        && result.pinned_cpu < 64;
-    if !result_valid {
-        fail_round_trace(
-            trace,
-            round,
-            Some(lane as u32),
-            target_tid,
-            result.stop_requested,
-        );
-        round.failed = true;
-        round.stop_new = true;
-        if core.pool.state() == PoolState::Running {
-            core.pool.stop();
-        }
+    let LaneOutput { primary, early } = load_output(core, lane);
+    if !settle_lane_result(core, round, trace, lane, &primary) {
         return;
-    }
-    observe_browser_result(trace, round, lane, target_tid, target, &result);
-    if needs_owner_rendezvous(&result) {
-        round.stop_new = true;
     }
     if was_initial {
-        round.lanes[lane].available_cpu = result.pinned_cpu;
-        round.lanes[lane].allow_leases = primary_can_followup(&result);
+        round.lanes[lane].available_cpu = primary.pinned_cpu;
+        round.lanes[lane].allow_leases = primary_can_followup(&primary);
+    }
+    if early.is_some() && !was_initial {
+        fail_round(
+            core,
+            round,
+            trace,
+            Some(lane as u32),
+            round.lanes[lane].target_tid,
+            primary.stop_requested,
+        );
+        return;
+    }
+    let mut result = primary;
+    let mut target = round.lanes[lane].target_ptr;
+    if let Some(early) = early {
+        let slot = early.slot as usize;
+        debug_assert!(slot < round.candidate_count as usize && slot < MAX_LANES as usize);
+        if !record_lane_lease(round, lane, slot, primary.pinned_cpu) {
+            fail_round(
+                core,
+                round,
+                trace,
+                Some(lane as u32),
+                round.lanes[lane].target_tid,
+                primary.stop_requested,
+            );
+            return;
+        }
+        round.fresh_jobs = round.fresh_jobs.saturating_add(1);
+        if !settle_lane_result(core, round, trace, lane, &early.result) {
+            return;
+        }
+        result = early.result;
+        target = round.lanes[lane].target_ptr;
+    }
+    if core.switch_blocked() {
+        round.stop_new = true;
     }
     let mode3_live_stop = if allow_renewal {
         core.stop_requested(lane as u32)
@@ -1743,6 +2166,7 @@ fn process_completion(
         if mode3_live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS) != 0 {
             observe_ambient_stop_bits(trace, round, mode3_live_stop);
             round.stop_new = true;
+            core.block_switch();
             return;
         }
         if renewal_window
@@ -1773,10 +2197,7 @@ fn process_completion(
                 round.renewal_closed = prior_renewal_closed;
             } else {
                 let tid = round.lanes[lane].target_tid;
-                fail_round_trace(trace, round, Some(lane as u32), tid, 0);
-                round.failed = true;
-                round.stop_new = true;
-                core.pool.stop();
+                fail_round(core, round, trace, Some(lane as u32), tid, 0);
             }
             return;
         }
@@ -1796,6 +2217,7 @@ fn process_completion(
     if live_stop & (GUEST_ROUND_SERVICE_STOP | GUEST_ROUND_URGENT_INGRESS) != 0 {
         observe_ambient_stop_bits(trace, round, live_stop);
         round.stop_new = true;
+        core.block_switch();
         return;
     }
     let mut scheduled = false;
@@ -1810,6 +2232,9 @@ fn process_completion(
             // Selection runs this pure snapshot predicate before the final
             // lock-free owned-pin eligibility check under the Leases mutex.
             let claimed = leases.claim_filtered(generation, cpu, |slot, binding| {
+                if binding.is_some() && core.switch_blocked() {
+                    return false;
+                }
                 if !candidate_valid_at(round_ref, running_snapshot, slot, cpu) {
                     return false;
                 }
@@ -1821,39 +2246,12 @@ fn process_completion(
                     && round_ref.candidate_states[slot] as usize as u64 == binding.state
             });
             if let Some(slot) = claimed {
-                if slot < 0 || slot as u32 >= round.candidate_count {
+                if slot < 0 || !record_lane_lease(round, lane, slot as usize, cpu) {
                     let tid = round.lanes[lane].target_tid;
-                    fail_round_trace(trace, round, Some(lane as u32), tid, 0);
-                    round.failed = true;
-                    round.stop_new = true;
-                    core.pool.stop();
+                    fail_round(core, round, trace, Some(lane as u32), tid, 0);
                     return;
                 }
                 let slot = slot as usize;
-                if slot >= MAX_LANES as usize || round.candidate_claimed & (1u32 << slot) != 0 {
-                    let tid = round.lanes[lane].target_tid;
-                    fail_round_trace(trace, round, Some(lane as u32), tid, 0);
-                    round.failed = true;
-                    round.stop_new = true;
-                    core.pool.stop();
-                    return;
-                }
-                // Claim uniqueness is established before using the cached
-                // snapshot; no live candidate fields are read here.
-                let candidate = unsafe { candidate_slice(round.cand_base, slot) };
-                let state = round.candidate_states[slot];
-                let tid = round.candidate_tids[slot];
-                round.candidate_claimed |= 1u32 << slot;
-                round.lanes[lane].target_ptr = candidate;
-                round.lanes[lane].target_state = state;
-                round.lanes[lane].target_tid = tid;
-                round.lanes[lane].is_primary_target = false;
-                round.lanes[lane].lease_slot = slot as u32;
-                round.lanes[lane].job_pinned_cpu = cpu;
-                round.lanes[lane].continuation_count = 0;
-                unsafe {
-                    plan_slot(round.plan, lane).write(slot as i32);
-                }
                 let payload = encode_lease(slot, cpu);
                 if start_tracked_job(
                     core,
@@ -1868,10 +2266,7 @@ fn process_completion(
                     scheduled = true;
                 } else {
                     let tid = round.lanes[lane].target_tid;
-                    fail_round_trace(trace, round, Some(lane as u32), tid, 0);
-                    round.failed = true;
-                    round.stop_new = true;
-                    core.pool.stop();
+                    fail_round(core, round, trace, Some(lane as u32), tid, 0);
                 }
             }
         }
@@ -1911,10 +2306,7 @@ fn process_completion(
                 false,
             ) {
                 let tid = round.lanes[lane].target_tid;
-                fail_round_trace(trace, round, Some(lane as u32), tid, 0);
-                round.failed = true;
-                round.stop_new = true;
-                core.pool.stop();
+                fail_round(core, round, trace, Some(lane as u32), tid, 0);
             } else {
                 round.fresh_jobs = round.fresh_jobs.saturating_add(1);
                 round.renewal_closed = prior_renewal_closed;
@@ -1957,6 +2349,7 @@ fn wait_and_process_one(
         let remaining = round.running as u64;
         round.failed = true;
         round.stop_new = true;
+        core.block_switch();
         round.running = 0;
         observe_trace_failure(trace, None, -1, round.initial_active_mask, remaining, 0);
         return false;
@@ -1973,6 +2366,7 @@ fn drain_round(
     trace: &mut StopTraceRecorder,
 ) -> i32 {
     round.stop_new = true;
+    core.block_switch();
     while round.running != 0 {
         if !wait_and_process_one(core, round, false, trace) {
             break;
@@ -2144,6 +2538,8 @@ pub unsafe extern "C" fn fk_browser_pool_advance(
         }
         handle.active_ticket.store(ticket, Ordering::Release);
     } else {
+        handle.core.block_switch();
+        clear_early_inputs(&handle.core);
         finish_trace(trace, ticket, status != 1);
         handle.active_ticket.store(0, Ordering::Release);
     }
@@ -2161,6 +2557,8 @@ fn drain_reserved_round_for_destroy(
         return;
     };
     let status = drain_round(core, &mut round, trace);
+    core.block_switch();
+    clear_early_inputs(core);
     finish_trace(trace, generation, status != 1);
 }
 
